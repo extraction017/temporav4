@@ -9,8 +9,10 @@ import os
 from datetime import datetime
 from contextlib import contextmanager
 
-DB_FILE = "events.db"
-SCHEMA_FILE = "schema.sql"
+# Get the directory where this file is located (backend/)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.join(BASE_DIR, "events.db")
+SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
 
 
 class DatabaseManager:
@@ -46,7 +48,7 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.executescript(schema_sql)
         
-        print(f"✅ Database initialized: {self.db_path}")
+        print(f"Database initialized: {self.db_path}")
     
     def get_all_events(self):
         """Retrieve all events from database as list of dictionaries."""
@@ -99,8 +101,8 @@ class DatabaseManager:
         
         # Handle preferred_time: convert dict to JSON string if present
         preferred_time = event_dict.get('preferred_time')
-        if preferred_time and isinstance(preferred_time, dict):
-            preferred_time = json.dumps(preferred_time)
+        if isinstance(preferred_time, dict):
+            preferred_time = json.dumps(preferred_time) if preferred_time else None
         
         # Build SQL INSERT query
         query = """
@@ -584,6 +586,25 @@ class DatabaseManager:
             ))
         
         return self.get_user_preferences(user_id)
+    
+    def execute_query(self, query, params=None):
+        """
+        Execute a custom SQL query and return results as list of dictionaries.
+        
+        Args:
+            query: SQL query string
+            params: Tuple or list of parameters for the query (optional)
+        
+        Returns:
+            List of event dictionaries
+        """
+        with self.get_connection() as conn:
+            if params:
+                cursor = conn.execute(query, params)
+            else:
+                cursor = conn.execute(query)
+            rows = cursor.fetchall()
+            return [self._row_to_dict(row) for row in rows]
 
 
 # Global database instance

@@ -299,19 +299,19 @@ export default function HealthScore({ isOpen, onClose }) {
               <h3>📈 Weekly Summary</h3>
               <div className="stats-grid">
                 <div className="stat-item">
-                  <span className="stat-value">{scoreData.weekly_stats.total_work_hours}h</span>
+                  <span className="stat-value">{scoreData.weekly_stats.work_hours.toFixed(1)}h</span>
                   <span className="stat-label">Total Work</span>
                 </div>
                 <div className="stat-item">
-                  <span className="stat-value">{scoreData.weekly_stats.focus_hours}h</span>
+                  <span className="stat-value">{scoreData.weekly_stats.focus_time.toFixed(1)}h</span>
                   <span className="stat-label">Deep Focus</span>
                 </div>
                 <div className="stat-item">
-                  <span className="stat-value">{scoreData.weekly_stats.meeting_hours}h</span>
+                  <span className="stat-value">{scoreData.weekly_stats.meeting_hours.toFixed(1)}h</span>
                   <span className="stat-label">Meetings</span>
                 </div>
                 <div className="stat-item">
-                  <span className="stat-value">{scoreData.weekly_stats.long_days}</span>
+                  <span className="stat-value">{scoreData.details.work_life.long_days}</span>
                   <span className="stat-label">Long Days (&gt;10h)</span>
                 </div>
               </div>

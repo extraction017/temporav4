@@ -16,6 +16,7 @@ from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime
 from scheduling.recurring_handler import handle_recurring_event
 from scheduling.floating_handler import handle_floating_event
+from routes.history_routes import record_history
 
 
 def register_event_routes(app):
@@ -93,6 +94,12 @@ def register_event_routes(app):
         
         print(f"Event found: {event.get('title')} (type: {event.get('type')}, parent_id: {event.get('parent_id')})")
         
+        # Record history before deletion
+        try:
+            record_history(event_id, 'delete', event)
+        except Exception as e:
+            print(f"Warning: Failed to record history: {e}")
+        
         deleted_count = 0
         
         if mode == 'this_instance' and event['type'] == 'recurring_instance':
@@ -160,6 +167,12 @@ def register_event_routes(app):
         # Time fields - check for conflicts if changing times
         time_changed = False
         if "start" in data or "end" in data:
+            # Record history before update
+            try:
+                record_history(event_id, 'update', event)
+            except Exception as e:
+                print(f"Warning: Failed to record history: {e}")
+            
             time_changed = True
             # Use the API payload value if provided, otherwise fall back to the stored event fields
             new_start = data.get("start", event.get("start"))
@@ -252,6 +265,13 @@ def register_event_routes(app):
             if _check_conflicts(new_event):
                 return jsonify({"error": "Time slot is occupied"}), 409
             created_event = db.create_event(new_event)
+            
+            # Record history for new event
+            try:
+                record_history(created_event['id'], 'create', created_event)
+            except Exception as e:
+                print(f"Warning: Failed to record history: {e}")
+            
             return jsonify(created_event), 201
             
         elif event_type == "recurring":

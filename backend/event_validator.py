@@ -2,10 +2,12 @@
 Event Validator
 Provides real-time validation for event creation and editing.
 Detects conflicts, violations, and provides helpful warnings.
+Includes real-time score impact prediction.
 """
 
 from datetime import datetime, time, timedelta
 from typing import List, Dict, Optional
+from score_predictor import predict_score_impact
 
 
 class EventValidator:
@@ -169,6 +171,14 @@ class EventValidator:
         deep_work_warnings = self._check_deep_work_disruption(start, end, event_id)
         warnings.extend(deep_work_warnings)
         
+        # Predict score impact
+        score_impact = None
+        try:
+            score_impact = predict_score_impact(event, self.existing_events, self.preferences)
+        except Exception as e:
+            # Don't fail validation if score prediction fails
+            print(f"Score prediction error: {e}")
+        
         # Determine overall validity
         valid = len(errors) == 0
         
@@ -176,7 +186,8 @@ class EventValidator:
             'valid': valid,
             'errors': errors,
             'warnings': warnings,
-            'suggestions': suggestions
+            'suggestions': suggestions,
+            'score_impact': score_impact  # NEW: Include score predictions
         }
     
     def _check_meeting_load(self, start: datetime, end: datetime, duration_minutes: float, exclude_id: Optional[int] = None) -> List[Dict]:

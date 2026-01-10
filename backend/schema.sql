@@ -42,6 +42,43 @@ CREATE INDEX IF NOT EXISTS idx_time_range ON events(start_time, end_time);
 -- Type index for filtering recurring/floating events
 CREATE INDEX IF NOT EXISTS idx_type ON events(type);
 
+-- Search indexes for event search functionality
+CREATE INDEX IF NOT EXISTS idx_title ON events(title);
+CREATE INDEX IF NOT EXISTS idx_category ON events(category);
+CREATE INDEX IF NOT EXISTS idx_priority ON events(priority);
+
+-- Event history table for undo functionality
+CREATE TABLE IF NOT EXISTS event_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,           -- ID of the affected event
+    operation TEXT NOT NULL CHECK(operation IN ('create', 'update', 'delete', 'optimize', 'drag')),
+    
+    -- Snapshot of event state before operation
+    snapshot TEXT NOT NULL,              -- JSON snapshot of event data
+    
+    -- Metadata
+    timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+    user_id INTEGER DEFAULT 1,           -- For future multi-user support
+    
+    -- Optional operation details
+    operation_details TEXT               -- JSON with additional context (e.g., optimization parameters)
+);
+
+-- Index for quick history lookup (latest 50 operations)
+CREATE INDEX IF NOT EXISTS idx_history_timestamp ON event_history(timestamp DESC);
+
+-- Cleanup trigger to keep only last 50 history entries
+CREATE TRIGGER IF NOT EXISTS cleanup_old_history
+AFTER INSERT ON event_history
+BEGIN
+    DELETE FROM event_history
+    WHERE id NOT IN (
+        SELECT id FROM event_history
+        ORDER BY timestamp DESC
+        LIMIT 50
+    );
+END;
+
 -- User preferences table for smart scheduling
 CREATE TABLE IF NOT EXISTS user_preferences (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -57,6 +94,9 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     
     -- Scheduling preferences
     round_to_minutes INTEGER DEFAULT 5,  -- Round times to 5, 10, 15, or 30 minutes
+    
+    -- Score optimization priority (NEW for Phase 3)
+    optimization_priority TEXT DEFAULT 'balanced' CHECK(optimization_priority IN ('health', 'productivity', 'balanced')),
     
     -- Metadata
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,

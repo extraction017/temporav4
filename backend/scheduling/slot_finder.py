@@ -3,7 +3,8 @@ Slot Finder Module
 
 Finds available time slots for events and scores them by quality.
 Smart scheduling: collects multiple options, scores each, returns the BEST one.
-Scoring considers: work hours fit, spacing from other events, workload balance, time of day.
+Scoring considers: work hours fit, spacing from other events, workload balance, time of day,
+AND score impact (health/productivity).
 This prevents cramming all events together - creates healthy, balanced schedules.
 """
 
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta
 from utils.datetime_utils import parse_datetime, round_to_interval, parse_time_string
 from utils.time_validators import is_during_sleep, adjust_to_work_hours
 from database import db
+from score_predictor import predict_score_impact
 
 
 def find_available_slot(start_time, end_time, duration, interval_minutes=15):
@@ -97,18 +99,74 @@ def find_available_slot(start_time, end_time, duration, interval_minutes=15):
     if len(candidate_slots) == 1:
         return candidate_slots[0]
     
-    # Score all candidates and pick the best
+    # Score all candidates and pick the best (WITH SCORE IMPACT)
     scored_slots = []
     for slot_start, slot_end in candidate_slots:
-        score = score_slot_quality(slot_start, slot_end, all_events, prefs, work_start, work_end,
+        # Get base quality score
+        base_score = score_slot_quality(slot_start, slot_end, all_events, prefs, work_start, work_end,
                                     preferred_time_config=None, earliest_start=start_time)
-        scored_slots.append((score, slot_start, slot_end))
+        
+        # Add score impact component (NEW for Phase 3)
+        score_boost = calculate_score_boost(slot_start, slot_end, all_events, prefs)
+        
+        total_score = base_score + score_boost
+        scored_slots.append((total_score, slot_start, slot_end))
     
     # Sort by score (highest = best) and return winner
     scored_slots.sort(key=lambda x: x[0], reverse=True)
     best_score, best_start, best_end = scored_slots[0]
     
     return best_start, best_end
+
+
+def calculate_score_boost(slot_start, slot_end, all_events, prefs):
+    """
+    Calculate score boost based on health/productivity impact.
+    
+    Uses user's optimization priority preference:
+    - 'health': Prioritize health score improvements
+    - 'productivity': Prioritize productivity score improvements  
+    - 'balanced': Consider both equally
+    
+    Returns:
+        float: Score boost (0-20 points based on predicted impact)
+    """
+    optimization_priority = prefs.get('optimization_priority', 'balanced')
+    
+    # Create a mock event for this slot (category unknown, use Work as default)
+    mock_event = {
+        'title': 'Floating Event',
+        'start': slot_start.isoformat(),
+        'end': slot_end.isoformat(),
+        'category': 'Work',  # Assume work for floating events
+        'priority': 'medium'
+    }
+    
+    try:
+        impact = predict_score_impact(mock_event, all_events, prefs)
+        health_delta = impact['health_delta']
+        productivity_delta = impact['productivity_delta']
+        
+        # Apply priority weighting
+        if optimization_priority == 'health':
+            # Prioritize health improvements (70% health, 30% productivity)
+            boost = (health_delta * 0.7) + (productivity_delta * 0.3)
+        elif optimization_priority == 'productivity':
+            # Prioritize productivity improvements (70% productivity, 30% health)
+            boost = (productivity_delta * 0.7) + (health_delta * 0.3)
+        else:  # balanced
+            # Equal weighting
+            boost = (health_delta * 0.5) + (productivity_delta * 0.5)
+        
+        # Scale to 0-20 point range (cap at ±20)
+        # Positive impacts boost score, negative impacts reduce it
+        boost = max(-20, min(20, boost))
+        
+        return boost
+    except Exception as e:
+        # If prediction fails, return neutral boost
+        print(f"Score boost calculation error: {e}")
+        return 0
 
 
 def score_slot_quality(slot_start, slot_end, all_events, prefs, work_start, work_end, 

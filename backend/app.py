@@ -24,6 +24,9 @@ from routes.preference_routes import register_preference_routes
 from routes.score_routes import register_score_routes
 from routes.statistics_routes import register_statistics_routes
 from routes.optimization_routes import register_optimization_routes
+from routes.search_routes import search_bp
+from routes.history_routes import history_bp
+from routes.dev_routes import dev_bp
 
 # Create Flask app
 app = Flask(__name__)
@@ -60,6 +63,11 @@ register_preference_routes(app)
 register_score_routes(app)
 register_statistics_routes(app)
 register_optimization_routes(app)
+
+# Register blueprint routes
+app.register_blueprint(search_bp)
+app.register_blueprint(history_bp)
+app.register_blueprint(dev_bp)
 
 
 # Health check endpoint

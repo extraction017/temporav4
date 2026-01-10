@@ -1,6 +1,6 @@
 # 🏗️ TEMPORA - System Architecture
 
-**Complete System Structure** | Version 3.0
+**Complete System Structure** | Version 3.0 | Updated January 2026
 
 Clear breakdown of all components, data flow, and interactions.
 
@@ -66,19 +66,23 @@ The backend is organized into **modular files** for clarity and maintainability.
 
 ```
 backend/
-├── app.py                    # Main Flask app (118 lines)
-├── database.py               # SQLite interface
+├── app.py                    # Main Flask app (120 lines)
+├── database.py               # SQLite interface (593 lines)
 ├── event_validator.py        # Input validation
 ├── health_score.py           # Health scoring engine
 ├── productivity_score.py     # Productivity scoring
 ├── optimizations.py          # Schedule optimizer
+├── score_predictor.py        # ML-based score prediction
 │
-├── routes/                   # HTTP endpoints (5 files)
+├── routes/                   # HTTP endpoints (9 files)
 │   ├── event_routes.py       # Event CRUD
 │   ├── preference_routes.py  # User settings
 │   ├── score_routes.py       # Health & productivity
 │   ├── statistics_routes.py  # Analytics
-│   └── optimization_routes.py # Optimization
+│   ├── optimization_routes.py # Optimization
+│   ├── history_routes.py     # Event history
+│   ├── search_routes.py      # Event search
+│   └── dev_routes.py         # Test data generator & dev tools
 │
 ├── utils/                    # Helper functions (3 files)
 │   ├── datetime_utils.py     # Date/time parsing
@@ -126,6 +130,16 @@ What it does:
 
 **optimization_routes.py** - Schedule improvements
 - POST /apply-optimization → Apply one-click schedule reorganization
+
+**history_routes.py** - Event history
+- GET /api/history → Fetch event change history
+
+**search_routes.py** - Event search
+- GET /api/search → Search events by title, category, or date
+
+**dev_routes.py** - Development tools
+- POST /dev/generate-test-data → Generate realistic test events (7/14/30 days)
+- POST /dev/clear-all-events → Clear all events from database
 
 #### **utils/** - Helper Functions
 

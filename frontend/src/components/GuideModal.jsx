@@ -61,6 +61,20 @@ export default function GuideModal({ isOpen, onClose, guideType }) {
             'Current week is highlighted in the date display.',
             'All changes sync automatically with the backend.',
           ]
+        },
+        {
+          heading: 'Keyboard Shortcuts',
+          content: [
+            'Press **F** to create a new Fixed event.',
+            'Press **R** to create a new Recurring event.',
+            'Press **T** to create a new floaTing event.',
+            'Press **B** to open Balance/Reschedule tool.',
+            'Press **S** to open Settings.',
+            'Press **Ctrl+K** to open event Search.',
+            'Press **Ctrl+Z** to Undo the last operation (5-minute window).',
+            'Press **Escape** to close any open modal or form.',
+            '**Tip**: You can drag and drop events to reschedule them!',
+          ]
         }
       ]
     },
