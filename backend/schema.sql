@@ -105,3 +105,80 @@ CREATE TABLE IF NOT EXISTS user_preferences (
 
 -- Insert default preferences for user 1
 INSERT OR IGNORE INTO user_preferences (id, user_id) VALUES (1, 1);
+
+-- Score history table for tracking trends over time
+CREATE TABLE IF NOT EXISTS score_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date TEXT NOT NULL UNIQUE,           -- Date in YYYY-MM-DD format
+    health_score INTEGER NOT NULL,       -- Health score (0-100)
+    productivity_score INTEGER NOT NULL, -- Productivity score (0-100)
+    
+    -- Score components for detailed analysis
+    health_breakdown TEXT,               -- JSON with score breakdown
+    productivity_breakdown TEXT,         -- JSON with score breakdown
+    
+    -- Metadata
+    recorded_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    
+    -- Index for date lookups
+    CHECK(health_score >= 0 AND health_score <= 100),
+    CHECK(productivity_score >= 0 AND productivity_score <= 100)
+);
+
+CREATE INDEX IF NOT EXISTS idx_score_date ON score_history(date DESC);
+
+-- Goals table for user-defined targets
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER DEFAULT 1,
+    
+    -- Goal details
+    type TEXT NOT NULL CHECK(type IN ('health', 'productivity', 'custom')),
+    target_value INTEGER NOT NULL,       -- Target score (0-100)
+    current_value INTEGER,               -- Current progress
+    
+    -- Time frame
+    start_date TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    
+    -- Goal metadata
+    title TEXT NOT NULL,
+    description TEXT,
+    achieved INTEGER DEFAULT 0,          -- Boolean: 0 = in progress, 1 = achieved
+    achieved_at TEXT,
+    
+    -- Timestamps
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id, achieved);
+CREATE INDEX IF NOT EXISTS idx_goals_date ON goals(target_date);
+
+-- Event templates table for quick event creation
+CREATE TABLE IF NOT EXISTS event_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER DEFAULT 1,
+    
+    -- Template metadata
+    name TEXT NOT NULL,                  -- Template name (e.g., "Daily Standup")
+    description TEXT,                    -- Optional description
+    
+    -- Event properties
+    title TEXT NOT NULL,                 -- Default event title
+    priority TEXT NOT NULL DEFAULT 'medium' CHECK(priority IN ('high', 'medium', 'low')),
+    category TEXT NOT NULL DEFAULT 'Personal' CHECK(category IN ('Work', 'Meeting', 'Personal', 'Recreational', 'Meal')),
+    duration INTEGER NOT NULL,           -- Duration in minutes
+    notes TEXT,                          -- Default notes
+    
+    -- Usage tracking
+    use_count INTEGER DEFAULT 0,        -- How many times template has been used
+    last_used TEXT,                     -- Last time template was used
+    
+    -- Metadata
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_templates_user ON event_templates(user_id);
+CREATE INDEX IF NOT EXISTS idx_templates_name ON event_templates(name);

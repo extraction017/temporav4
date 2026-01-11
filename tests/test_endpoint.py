@@ -2,6 +2,11 @@
 Comprehensive test of the generate-test-data endpoint
 """
 import sys
+import os
+
+# Get project root directory
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(project_root)
 sys.path.insert(0, 'backend')
 
 from flask import Flask

@@ -181,3 +181,162 @@ def register_optimization_routes(app):
                 "error": "Failed to apply optimization",
                 "details": str(e)
             }), 500
+    
+    @app.route("/reoptimize-event/<int:event_id>", methods=["POST"])
+    def reoptimize_event(event_id):
+        """
+        Re-optimize a single floating event to find a better time slot.
+        Returns top 5 alternative slots ranked by score impact.
+        
+        Request body:
+            {
+                "apply": false  // Optional: true to apply best slot, false for preview
+            }
+        
+        Response:
+            {
+                "success": true,
+                "current_slot": {...},
+                "alternatives": [
+                    {
+                        "start": "2025-01-20T14:00:00",
+                        "end": "2025-01-20T15:00:00",
+                        "score": 85,
+                        "health_delta": 8,
+                        "productivity_delta": 5,
+                        "total_delta": 13,
+                        "reason": "Better workload balance"
+                    },
+                    ...
+                ],
+                "applied": false
+            }
+        """
+        from scheduling.slot_finder import find_available_slot, score_slot_quality
+        from score_predictor import predict_score_impact
+        from utils.datetime_utils import parse_datetime
+        
+        try:
+            data = request.json or {}
+            apply_best = data.get('apply', False)
+            
+            # Get the event
+            event = db.get_event_by_id(event_id)
+            if not event:
+                return jsonify({"error": "Event not found"}), 404
+            
+            # Only re-optimize floating events
+            if event.get('type') not in ['floating', 'floating_instance']:
+                return jsonify({"error": "Can only re-optimize floating events"}), 400
+            
+            # Get event details
+            event_start = parse_datetime(event['start'])
+            event_end = parse_datetime(event['end'])
+            duration = event_end - event_start
+            
+            # Get preferences and events
+            preferences = db.get_user_preferences()
+            all_events = [e for e in db.get_all_events() if e['id'] != event_id]  # Exclude current event
+            
+            # Find alternative slots (look 7 days ahead)
+            search_end = event_start + timedelta(days=7)
+            
+            # Find all possible slots
+            from utils.time_validators import parse_time_string
+            work_start = parse_time_string(preferences['work_start'])
+            work_end = parse_time_string(preferences['work_end'])
+            
+            alternatives = []
+            current_time = event_start
+            round_to = preferences['round_to_minutes']
+            
+            while current_time + duration <= search_end and len(alternatives) < 20:
+                # Skip sleep hours
+                from utils.time_validators import is_during_sleep
+                if is_during_sleep(current_time, preferences):
+                    from utils.time_validators import adjust_to_work_hours
+                    current_time = adjust_to_work_hours(current_time + timedelta(days=1), preferences)
+                    continue
+                
+                slot_end = current_time + duration
+                
+                # Check for conflicts
+                conflicts = db.check_conflicts(current_time.isoformat(), slot_end.isoformat(), exclude_id=event_id)
+                
+                if not conflicts:
+                    # Score this slot
+                    slot_score = score_slot_quality(
+                        current_time, slot_end, all_events, preferences,
+                        work_start, work_end
+                    )
+                    
+                    # Calculate score impact
+                    mock_event = {
+                        'title': event['title'],
+                        'start': current_time.isoformat(),
+                        'end': slot_end.isoformat(),
+                        'category': event.get('category', 'Work'),
+                        'priority': event.get('priority', 'medium')
+                    }
+                    
+                    impact = predict_score_impact(mock_event, all_events, preferences)
+                    
+                    alternatives.append({
+                        'start': current_time.isoformat(),
+                        'end': slot_end.isoformat(),
+                        'score': slot_score,
+                        'health_delta': impact['health_delta'],
+                        'productivity_delta': impact['productivity_delta'],
+                        'total_delta': impact['health_delta'] + impact['productivity_delta'],
+                        'reason': get_slot_reason(slot_score, impact)
+                    })
+                
+                current_time += timedelta(minutes=round_to)
+            
+            # Sort by total score impact (desc)
+            alternatives.sort(key=lambda x: x['total_delta'], reverse=True)
+            top_alternatives = alternatives[:5]
+            
+            # Apply best slot if requested
+            applied = False
+            if apply_best and top_alternatives:
+                best_slot = top_alternatives[0]
+                db.update_event(event_id, {
+                    'start_time': best_slot['start'],
+                    'end_time': best_slot['end']
+                })
+                applied = True
+            
+            return jsonify({
+                "success": True,
+                "current_slot": {
+                    "start": event['start'],
+                    "end": event['end']
+                },
+                "alternatives": top_alternatives,
+                "applied": applied
+            }), 200
+            
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return jsonify({
+                "error": "Failed to re-optimize event",
+                "details": str(e)
+            }), 500
+
+
+def get_slot_reason(slot_score, impact):
+    """Generate human-readable reason for slot recommendation."""
+    reasons = []
+    
+    if impact['health_delta'] > 5:
+        reasons.append("Better for health")
+    if impact['productivity_delta'] > 5:
+        reasons.append("Better for productivity")
+    if slot_score > 70:
+        reasons.append("Well-balanced schedule")
+    if not reasons:
+        reasons.append("Alternative time slot")
+    
+    return ", ".join(reasons)

@@ -1,10 +1,14 @@
-import React from 'react';
-import { Pie, Bar, Doughnut } from 'react-chartjs-2';
-import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend } from 'chart.js';
+import React, { useState, useEffect } from 'react';
+import { Pie, Bar, Doughnut, Line } from 'react-chartjs-2';
+import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, LineElement, PointElement, Tooltip, Legend } from 'chart.js';
+import axios from 'axios';
+import toast from 'react-hot-toast';
 import './Statistics.css';
 
 // Register Chart.js components
-ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, Tooltip, Legend);
+ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, LineElement, PointElement, Tooltip, Legend);
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
 // Chart color palette for statistics
 const CHART_COLORS = [
@@ -17,6 +21,77 @@ const CHART_COLORS = [
 ];
 
 const Statistics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
+  const [activeTab, setActiveTab] = useState('weekly');
+  const [scoreHistory, setScoreHistory] = useState([]);
+  const [goals, setGoals] = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [showGoalForm, setShowGoalForm] = useState(false);
+  const [newGoal, setNewGoal] = useState({
+    type: 'health',
+    target_value: 80,
+    title: '',
+    target_date: '',
+    description: ''
+  });
+
+  useEffect(() => {
+    if (activeTab === 'trends') {
+      fetchScoreHistory();
+      fetchGoals();
+    }
+  }, [activeTab]);
+
+  const fetchScoreHistory = async () => {
+    setLoadingHistory(true);
+    try {
+      const response = await axios.get(`${API_BASE_URL}/scores/history?days_back=30`);
+      setScoreHistory(response.data.history || []);
+    } catch (error) {
+      console.error('Error fetching score history:', error);
+      toast.error('Failed to load score history');
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const fetchGoals = async () => {
+    try {
+      const response = await axios.get(`${API_BASE_URL}/goals?active_only=true`);
+      setGoals(response.data.goals || []);
+    } catch (error) {
+      console.error('Error fetching goals:', error);
+    }
+  };
+
+  const handleCreateGoal = async () => {
+    if (!newGoal.title || !newGoal.target_date) {
+      toast.error('Please fill in title and target date');
+      return;
+    }
+
+    try {
+      await axios.post(`${API_BASE_URL}/goals`, newGoal);
+      toast.success('Goal created successfully');
+      setShowGoalForm(false);
+      setNewGoal({ type: 'health', target_value: 80, title: '', target_date: '', description: '' });
+      fetchGoals();
+    } catch (error) {
+      console.error('Error creating goal:', error);
+      toast.error('Failed to create goal');
+    }
+  };
+
+  const handleDeleteGoal = async (goalId) => {
+    try {
+      await axios.delete(`${API_BASE_URL}/goals/${goalId}`);
+      toast.success('Goal deleted');
+      fetchGoals();
+    } catch (error) {
+      console.error('Error deleting goal:', error);
+      toast.error('Failed to delete goal');
+    }
+  };
+
   // Category-specific colors matching our design system (muted palette)
   const CATEGORY_COLORS = {
     'Work': '#5d7a8c',        // Muted blue-grey
@@ -74,6 +149,57 @@ const Statistics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
     };
   };
 
+  // Line chart configuration for score history
+  const getLineChartConfig = (history, scoreType) => {
+    if (!history || history.length === 0) {
+      return {
+        labels: ['No data'],
+        datasets: [{
+          data: [0],
+          borderColor: '#5ba3b7',
+          backgroundColor: 'rgba(91, 163, 183, 0.1)'
+        }]
+      };
+    }
+
+    const dates = history.map(entry => {
+      const date = new Date(entry.date);
+      return `${date.getMonth() + 1}/${date.getDate()}`;
+    });
+
+    const healthScores = history.map(entry => entry.health_score);
+    const productivityScores = history.map(entry => entry.productivity_score);
+
+    const datasets = [];
+    
+    if (scoreType === 'both' || scoreType === 'health') {
+      datasets.push({
+        label: 'Health Score',
+        data: healthScores,
+        borderColor: '#7ba372',
+        backgroundColor: 'rgba(123, 163, 114, 0.1)',
+        tension: 0.4,
+        fill: true
+      });
+    }
+
+    if (scoreType === 'both' || scoreType === 'productivity') {
+      datasets.push({
+        label: 'Productivity Score',
+        data: productivityScores,
+        borderColor: '#5d7a8c',
+        backgroundColor: 'rgba(93, 122, 140, 0.1)',
+        tension: 0.4,
+        fill: true
+      });
+    }
+
+    return {
+      labels: dates,
+      datasets: datasets
+    };
+  };
+
   // STEP 4.2: Helper function to generate donut chart config for priority breakdown
   const getDonutChartConfig = (priorityDurations) => {
     if (!priorityDurations || Object.keys(priorityDurations).length === 0) {
@@ -127,33 +253,51 @@ const Statistics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
     <div className="statistics-overlay" onClick={handleOverlayClick}>
       <div className="statistics-modal">
         <div className="stats-header">
-          <h3>📊 Weekly Statistics</h3>
+          <h3>📊 Statistics & Trends</h3>
           <button className="close-button" onClick={onClose}>✕</button>
         </div>
-        
-        {/* Week Navigation */}
-        <div className="week-navigation">
+
+        {/* Tabs */}
+        <div className="stats-tabs">
           <button 
-            className="week-nav-button" 
-            onClick={() => onWeekChange(-1)}
-            title="Previous Week"
+            className={`stats-tab ${activeTab === 'weekly' ? 'active' : ''}`}
+            onClick={() => setActiveTab('weekly')}
           >
-            ← Previous Week
+            📅 Weekly Stats
           </button>
-          <p className="stats-date-range">
-            {weekOffset === 0 && <span className="current-week-badge">Current Week • </span>}
-            {weekOffset < 0 && <span className="past-week-badge">{Math.abs(weekOffset)} {Math.abs(weekOffset) === 1 ? 'week' : 'weeks'} ago • </span>}
-            {weekOffset > 0 && <span className="future-week-badge">{weekOffset} {weekOffset === 1 ? 'week' : 'weeks'} ahead • </span>}
-            {new Date(statistics.week_start).toLocaleDateString()} - {new Date(statistics.week_end).toLocaleDateString()}
-          </p>
           <button 
-            className="week-nav-button" 
-            onClick={() => onWeekChange(1)}
-            title="Next Week"
+            className={`stats-tab ${activeTab === 'trends' ? 'active' : ''}`}
+            onClick={() => setActiveTab('trends')}
           >
-            Next Week →
+            📈 Trends & Goals
           </button>
         </div>
+
+        {activeTab === 'weekly' && (
+          <>
+            {/* Week Navigation */}
+            <div className="week-navigation">
+              <button 
+                className="week-nav-button" 
+                onClick={() => onWeekChange(-1)}
+                title="Previous Week"
+              >
+                ← Previous Week
+              </button>
+              <p className="stats-date-range">
+                {weekOffset === 0 && <span className="current-week-badge">Current Week • </span>}
+                {weekOffset < 0 && <span className="past-week-badge">{Math.abs(weekOffset)} {Math.abs(weekOffset) === 1 ? 'week' : 'weeks'} ago • </span>}
+                {weekOffset > 0 && <span className="future-week-badge">{weekOffset} {weekOffset === 1 ? 'week' : 'weeks'} ahead • </span>}
+                {new Date(statistics.week_start).toLocaleDateString()} - {new Date(statistics.week_end).toLocaleDateString()}
+              </p>
+              <button 
+                className="week-nav-button" 
+                onClick={() => onWeekChange(1)}
+                title="Next Week"
+              >
+                Next Week →
+              </button>
+            </div>
       
       {/* Summary Cards */}
       {statistics.summary && (
@@ -345,8 +489,184 @@ const Statistics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
           </div>
         </div>
       </div>
+          </>
+        )}
+
+        {activeTab === 'trends' && (
+          <div className="trends-content">
+            {/* Score History Chart */}
+            <div className="trends-section">
+              <h4>📈 Score Trends (Last 30 Days)</h4>
+              {loadingHistory ? (
+                <div className="loading-trends">Loading history...</div>
+              ) : scoreHistory.length > 0 ? (
+                <div className="chart-wrapper-line">
+                  <Line
+                    data={getLineChartConfig(scoreHistory, 'both')}
+                    options={{
+                      responsive: true,
+                      maintainAspectRatio: false,
+                      plugins: {
+                        legend: { 
+                          position: 'top',
+                          labels: { 
+                            font: { family: 'Inter', size: 12 },
+                            color: '#e8ecf1'
+                          }
+                        },
+                        tooltip: {
+                          callbacks: {
+                            label: function(context) {
+                              return `${context.dataset.label}: ${context.parsed.y}/100`;
+                            }
+                          }
+                        }
+                      },
+                      scales: {
+                        y: {
+                          beginAtZero: true,
+                          max: 100,
+                          ticks: { color: '#a8b2c1' },
+                          grid: { color: 'rgba(61, 67, 80, 0.3)' }
+                        },
+                        x: {
+                          ticks: { color: '#a8b2c1' },
+                          grid: { color: 'rgba(61, 67, 80, 0.3)' }
+                        }
+                      }
+                    }}
+                  />
+                </div>
+              ) : (
+                <div className="no-trends-data">
+                  <p>No historical data available yet. Keep using TEMPORA to build your trends!</p>
+                  <button 
+                    onClick={async () => {
+                      try {
+                        await axios.post(`${API_BASE_URL}/scores/backfill`, { days_back: 30 });
+                        toast.success('Historical data backfilled');
+                        fetchScoreHistory();
+                      } catch (error) {
+                        toast.error('Failed to backfill data');
+                      }
+                    }}
+                    className="backfill-button"
+                  >
+                    📊 Backfill Last 30 Days
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Goals Section */}
+            <div className="goals-section">
+              <div className="goals-header">
+                <h4>🎯 Your Goals</h4>
+                <button 
+                  className="add-goal-button"
+                  onClick={() => setShowGoalForm(!showGoalForm)}
+                >
+                  {showGoalForm ? '✕ Cancel' : '+ New Goal'}
+                </button>
+              </div>
+
+              {showGoalForm && (
+                <div className="goal-form">
+                  <div className="form-row">
+                    <select
+                      value={newGoal.type}
+                      onChange={(e) => setNewGoal({...newGoal, type: e.target.value})}
+                      className="goal-input"
+                    >
+                      <option value="health">Health Score</option>
+                      <option value="productivity">Productivity Score</option>
+                    </select>
+                    <input
+                      type="number"
+                      placeholder="Target (0-100)"
+                      value={newGoal.target_value}
+                      onChange={(e) => setNewGoal({...newGoal, target_value: parseInt(e.target.value)})}
+                      className="goal-input"
+                      min="0"
+                      max="100"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Goal title"
+                    value={newGoal.title}
+                    onChange={(e) => setNewGoal({...newGoal, title: e.target.value})}
+                    className="goal-input"
+                  />
+                  <input
+                    type="date"
+                    value={newGoal.target_date}
+                    onChange={(e) => setNewGoal({...newGoal, target_date: e.target.value})}
+                    className="goal-input"
+                  />
+                  <textarea
+                    placeholder="Description (optional)"
+                    value={newGoal.description}
+                    onChange={(e) => setNewGoal({...newGoal, description: e.target.value})}
+                    className="goal-input"
+                    rows="2"
+                  />
+                  <button onClick={handleCreateGoal} className="create-goal-button">
+                    Create Goal
+                  </button>
+                </div>
+              )}
+
+              <div className="goals-list">
+                {goals.length > 0 ? (
+                  goals.map(goal => (
+                    <div key={goal.id} className="goal-card">
+                      <div className="goal-header-row">
+                        <span className="goal-type-badge">{goal.type}</span>
+                        <button 
+                          onClick={() => handleDeleteGoal(goal.id)}
+                          className="delete-goal-button"
+                        >
+                          🗑️
+                        </button>
+                      </div>
+                      <h5>{goal.title}</h5>
+                      {goal.description && <p className="goal-description">{goal.description}</p>}
+                      <div className="goal-progress">
+                        <div className="progress-bar">
+                          <div 
+                            className="progress-fill"
+                            style={{ width: `${goal.progress_percent}%` }}
+                          />
+                        </div>
+                        <span className="progress-text">
+                          {goal.current_value}/{goal.target_value} ({goal.progress_percent}%)
+                        </span>
+                      </div>
+                      <div className="goal-footer">
+                        <span className={`days-remaining ${goal.is_overdue ? 'overdue' : ''}`}>
+                          {goal.is_overdue 
+                            ? `${Math.abs(goal.days_remaining)} days overdue`
+                            : `${goal.days_remaining} days remaining`
+                          }
+                        </span>
+                        <span className="target-date">
+                          Target: {new Date(goal.target_date).toLocaleDateString()}
+                        </span>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="no-goals">
+                    <p>No active goals. Create one to track your progress!</p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
-  </div>
   );
 };
 

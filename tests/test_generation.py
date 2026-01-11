@@ -2,6 +2,11 @@
 Quick test script to verify test data generation logic
 """
 import sys
+import os
+
+# Get project root directory
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(project_root)
 sys.path.insert(0, 'backend')
 
 from datetime import datetime, timedelta

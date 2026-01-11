@@ -27,6 +27,9 @@ from routes.optimization_routes import register_optimization_routes
 from routes.search_routes import search_bp
 from routes.history_routes import history_bp
 from routes.dev_routes import dev_bp
+from routes.insights_routes import insights_bp
+from routes.history_scores_routes import history_scores_bp
+from routes.template_routes import template_bp
 
 # Create Flask app
 app = Flask(__name__)
@@ -68,6 +71,9 @@ register_optimization_routes(app)
 app.register_blueprint(search_bp)
 app.register_blueprint(history_bp)
 app.register_blueprint(dev_bp)
+app.register_blueprint(insights_bp)
+app.register_blueprint(history_scores_bp)
+app.register_blueprint(template_bp)
 
 
 # Health check endpoint

@@ -154,6 +154,59 @@ def undo_last_operation():
             'message': f'Undo failed: {str(e)}'
         }), 500
 
+@history_bp.route('/undo-status', methods=['GET'])
+def undo_status():
+    """
+    Check if undo is available and what operation can be undone
+    
+    Returns:
+        JSON with undo availability and last operation info
+    """
+    try:
+        # Get the most recent history entry
+        history_entries = db.execute_query(
+            """SELECT * FROM event_history 
+               ORDER BY timestamp DESC 
+               LIMIT 1"""
+        )
+        
+        if not history_entries:
+            return jsonify({
+                'can_undo': False,
+                'message': 'No operations to undo'
+            }), 200
+        
+        last_entry = history_entries[0]
+        
+        # Check if within 5-minute window
+        operation_time = datetime.fromisoformat(last_entry['timestamp'])
+        time_diff = datetime.now() - operation_time
+        seconds_remaining = max(0, 300 - time_diff.total_seconds())
+        
+        if time_diff > timedelta(minutes=5):
+            return jsonify({
+                'can_undo': False,
+                'message': 'Undo window expired'
+            }), 200
+        
+        # Parse snapshot for title
+        snapshot = json.loads(last_entry['snapshot'])
+        
+        return jsonify({
+            'can_undo': True,
+            'last_operation': {
+                'type': last_entry['operation'],
+                'event_title': snapshot.get('title', 'Untitled'),
+                'seconds_remaining': int(seconds_remaining)
+            }
+        }), 200
+        
+    except Exception as e:
+        return jsonify({
+            'can_undo': False,
+            'error': str(e)
+        }), 500
+
 @history_bp.route('/history', methods=['GET'])
 def get_history():
     """

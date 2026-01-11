@@ -33,7 +33,6 @@ def clear_all_events_options():
 # Test data templates
 CATEGORIES = ['Work', 'Meeting', 'Personal', 'Recreational', 'Meal']
 PRIORITIES = ['high', 'medium', 'low']
-EVENT_TYPES = ['fixed', 'floating', 'recurring']
 
 WORK_TITLES = [
     'Deep Work Session', 'Code Review', 'Bug Fixing', 'Feature Development',
@@ -70,47 +69,44 @@ def get_title_for_category(category):
     }
     return random.choice(titles.get(category, ['Event']))
 
-def generate_fixed_event(base_date, hour_range):
+def generate_fixed_event(base_date, hour_range, categories, priorities):
     """Generate a random fixed event"""
-    category = random.choice(CATEGORIES)
+    category = random.choice(categories)
     title = get_title_for_category(category)
-    priority = random.choice(PRIORITIES)
+    priority = random.choice(priorities)
     
     # Random start time within hour range
     start_hour = random.randint(hour_range[0], hour_range[1] - 1)
     start_minute = random.choice([0, 15, 30, 45])
-    # More realistic durations: 30, 45, 60, 90, 120 minutes (removed 15 min)
-    duration_minutes = random.choice([30, 45, 60, 90, 120])
+    duration_minutes = random.choice([15, 30, 45, 60, 90, 120])
     
     start_time = base_date.replace(hour=start_hour, minute=start_minute, second=0, microsecond=0)
     end_time = start_time + timedelta(minutes=duration_minutes)
     
     return {
         'title': title,
-        'type': 'event',  # Use 'event' not 'fixed' - database constraint
-        'start': start_time.isoformat(),  # Use 'start' - db.create_event maps this to start_time
-        'end': end_time.isoformat(),      # Use 'end' - db.create_event maps this to end_time
+        'type': 'fixed',
+        'start': start_time.isoformat(),  # Use 'start' not 'start_time'
+        'end': end_time.isoformat(),       # Use 'end' not 'end_time'
         'category': category,
         'priority': priority,
         'notes': f'Auto-generated test event'
     }
 
-def generate_floating_event(base_date):
+def generate_floating_event(base_date, categories, priorities):
     """Generate a random floating event"""
-    category = random.choice(['Work', 'Personal', 'Recreational'])
+    category = random.choice(categories)
     title = get_title_for_category(category)
-    priority = random.choice(PRIORITIES)
+    priority = random.choice(priorities)
     
-    # Duration in minutes (30-120 minutes for more realistic tasks)
-    duration = random.choice([30, 45, 60, 90, 120])
+    # Duration in minutes
+    duration = random.choice([30, 45, 60, 90, 120, 180])
     
-    # Earliest start: current time or base_date morning, whichever is later
-    now = datetime.now()
-    earliest_start = max(now, base_date.replace(hour=8, minute=0, second=0, microsecond=0))
+    # Earliest start: morning of base_date
+    earliest_start = base_date.replace(hour=8, minute=0, second=0, microsecond=0)
     
-    # Deadline: 2-3 days from base_date to ensure enough scheduling flexibility
-    deadline_days = random.randint(2, 3)
-    deadline = (base_date + timedelta(days=deadline_days)).replace(hour=20, minute=0, second=0, microsecond=0)
+    # Deadline: evening of base_date
+    deadline = base_date.replace(hour=20, minute=0, second=0, microsecond=0)
     
     return {
         'title': title,
@@ -123,11 +119,11 @@ def generate_floating_event(base_date):
         'notes': f'Auto-generated floating event'
     }
 
-def generate_recurring_event(base_date):
+def generate_recurring_event(base_date, categories, priorities):
     """Generate a random recurring event"""
-    category = random.choice(['Work', 'Personal', 'Recreational', 'Meal'])
+    category = random.choice(categories)
     title = get_title_for_category(category)
-    priority = random.choice(PRIORITIES)
+    priority = random.choice(priorities)
     
     # Duration in minutes
     duration = random.choice([30, 45, 60])
@@ -149,10 +145,6 @@ def generate_recurring_event(base_date):
         'notes': f'Auto-generated recurring event (every {frequency} day{"s" if frequency > 1 else ""})'
     }
 
-def check_event_conflict(start_time, end_time):
-    """Check if a time slot conflicts with existing events"""
-    return db.check_conflicts(start_time.isoformat(), end_time.isoformat())
-
 @dev_bp.route('/generate-test-data', methods=['POST'])
 def generate_test_data():
     """
@@ -160,6 +152,10 @@ def generate_test_data():
     
     Request body:
         days: Number of days to generate events for (default: 7)
+        start_date: Start date (ISO format, default: today)
+        event_types: Dict with fixed, floating, recurring bools
+        priorities: List of priority strings to use
+        categories: List of category strings to use
     
     Returns:
         Summary of generated events
@@ -167,106 +163,84 @@ def generate_test_data():
     try:
         data = request.get_json() or {}
         num_days = data.get('days', 7)
+        start_date_str = data.get('start_date')
+        event_types = data.get('event_types', {'fixed': True, 'floating': True, 'recurring': True})
+        priorities = data.get('priorities', PRIORITIES)
+        categories = data.get('categories', CATEGORIES)
         
         if num_days < 1 or num_days > 30:
             return jsonify({'error': 'Days must be between 1 and 30'}), 400
         
+        # Parse start date
+        if start_date_str:
+            try:
+                base_date = datetime.fromisoformat(start_date_str).replace(hour=0, minute=0, second=0, microsecond=0)
+            except ValueError:
+                return jsonify({'error': 'Invalid start_date format'}), 400
+        else:
+            base_date = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        
         generated_events = []
-        base_date = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
         
         print(f"[TEST DATA] Generating events for {num_days} days starting {base_date.date()}")
+        print(f"[TEST DATA] Event types: {event_types}")
+        print(f"[TEST DATA] Priorities: {priorities}")
+        print(f"[TEST DATA] Categories: {categories}")
         
         # Generate events for each day
         for day_offset in range(num_days):
             current_date = base_date + timedelta(days=day_offset)
             
-            # Generate 2-4 fixed events per day (reduced from 3-8 for less clutter)
-            num_fixed = random.randint(2, 4)
-            for _ in range(num_fixed):
-                # Try up to 3 times to find a non-conflicting slot
-                created = False
-                for attempt in range(3):
-                    try:
-                        event_data = generate_fixed_event(current_date, (7, 22))
-                        
-                        # Check for conflicts before creating
-                        start_time = datetime.fromisoformat(event_data['start'])
-                        end_time = datetime.fromisoformat(event_data['end'])
-                        
-                        if not check_event_conflict(start_time, end_time):
-                            # No conflict, create the event
-                            created_event = db.create_event(event_data)
-                            if created_event:
-                                generated_events.append({
-                                    'type': 'fixed',
-                                    'title': event_data['title'],
-                                    'date': current_date.date().isoformat()
-                                })
-                                created = True
-                                break
-                        # If conflict, loop will retry with new random time
-                    except Exception as e:
-                        print(f"[ERROR] Failed to create fixed event (attempt {attempt+1}): {e}")
+            # Generate fixed events per day (if enabled)
+            if event_types.get('fixed', True):
+                num_fixed = random.randint(3, 8)
+                for _ in range(num_fixed):
+                    event_data = generate_fixed_event(current_date, (7, 22), categories, priorities)
                 
-                if not created:
-                    print(f"[WARN] Could not find non-conflicting slot after 3 attempts")
-            
-            # Generate 1-2 floating events per day (50% chance, reduced from 1-3)
-            if random.random() > 0.5:
-                num_floating = random.randint(1, 2)
-                for _ in range(num_floating):
-                    try:
-                        event_data = generate_floating_event(current_date)
-                        
-                        # Create base event dict for the handler
-                        new_event = {
-                            'title': event_data['title'],
-                            'priority': event_data['priority'],
-                            'type': 'floating',
-                            'category': event_data['category'],
-                            'locked': False,
-                            'notes': event_data.get('notes', '')
-                        }
-                        
-                        # Use the floating handler to properly schedule it
-                        success = handle_floating_event(event_data, new_event)
-                        
-                        if success:
-                            generated_events.append({
-                                'type': 'floating',
-                                'title': event_data['title'],
-                                'date': current_date.date().isoformat()
-                            })
-                    except Exception as e:
-                        print(f"[ERROR] Failed to create floating event: {e}")
-        
-        # Generate 1-3 recurring events across the period
-        num_recurring = random.randint(1, 3)
-        for _ in range(num_recurring):
-            try:
-                event_data = generate_recurring_event(base_date)
-                
-                # Create base event dict for the handler
-                new_event = {
-                    'title': event_data['title'],
-                    'priority': event_data['priority'],
-                    'type': 'recurring',
-                    'category': event_data['category'],
-                    'locked': False,
-                    'notes': event_data.get('notes', '')
-                }
-                
-                # Use the recurring handler to properly create instances
-                success = handle_recurring_event(event_data, new_event)
-                
-                if success:
+                # Create the event
+                result = db.create_event(event_data)
+                if result['success']:
                     generated_events.append({
-                        'type': 'recurring',
+                        'type': 'fixed',
                         'title': event_data['title'],
-                        'frequency': event_data['frequency']
+                        'date': current_date.date().isoformat()
                     })
-            except Exception as e:
-                print(f"[ERROR] Failed to create recurring event: {e}")
+            
+            # Generate floating events per day (if enabled, 50% chance)
+            if event_types.get('floating', True) and random.random() > 0.5:
+                num_floating = random.randint(1, 3)
+                for _ in range(num_floating):
+                    event_data = generate_floating_event(current_date, categories, priorities)
+                    
+                    # Use the floating handler to properly schedule it
+                    preferences = db.get_user_preferences(1)
+                    existing_events = db.get_all_events()
+                    result = handle_floating_event(event_data, existing_events, preferences)
+                    
+                    if result['success']:
+                        generated_events.append({
+                            'type': 'floating',
+                            'title': event_data['title'],
+                            'date': current_date.date().isoformat()
+                        })
+        
+        # Generate recurring events across the period (if enabled)
+        if event_types.get('recurring', True):
+            num_recurring = random.randint(1, 3)
+            for _ in range(num_recurring):
+                event_data = generate_recurring_event(base_date, categories, priorities)
+            
+            # Use the recurring handler to properly create instances
+            preferences = db.get_user_preferences(1)
+            existing_events = db.get_all_events()
+            result = handle_recurring_event(event_data, existing_events, preferences)
+            
+            if result['success']:
+                generated_events.append({
+                    'type': 'recurring',
+                    'title': event_data['title'],
+                    'frequency': event_data['frequency']
+                })
         
         return jsonify({
             'success': True,
@@ -304,7 +278,8 @@ def clear_all_events():
         
         # Delete each event
         for event in events:
-            if db.delete_event(event['id']):
+            result = db.delete_event(event['id'])
+            if result['success']:
                 deleted_count += 1
         
         return jsonify({

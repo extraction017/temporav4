@@ -4,6 +4,7 @@ Score Routes
 HTTP endpoints for health and productivity scoring:
 - GET /health-score - Calculate health score for a week
 - GET /productivity-score - Calculate productivity score for a week
+- POST /score-impact - Predict score impact of adding/modifying an event
 """
 
 from flask import request, jsonify
@@ -11,6 +12,7 @@ from datetime import datetime, timedelta
 from database import db
 from health_score import HealthScoreCalculator
 from productivity_score import ProductivityScoreCalculator
+from score_predictor import predict_score_impact
 
 
 def register_score_routes(app):
@@ -92,5 +94,94 @@ def register_score_routes(app):
         except Exception as e:
             return jsonify({
                 "error": "Failed to calculate productivity score",
+                "details": str(e)
+            }), 500
+
+    @app.route("/score-impact", methods=["POST"])
+    def score_impact():
+        """
+        Predict score impact of adding/modifying an event
+        Shows real-time feedback like "+5 Health, -2 Productivity"
+        
+        Request body:
+            {
+                "event": {
+                    "title": "Team Meeting",
+                    "start": "2026-01-15T10:00:00",
+                    "end": "2026-01-15T11:00:00",
+                    "category": "Meeting",
+                    "priority": "medium"
+                },
+                "context": "create" | "edit",
+                "exclude_id": 123  // For edits: exclude this event from comparison
+            }
+        
+        Response:
+            {
+                "success": true,
+                "health_delta": 5,
+                "productivity_delta": -2,
+                "details": {...},
+                "assessment": "positive" | "neutral" | "negative"
+            }
+        """
+        try:
+            data = request.json
+            
+            if not data or 'event' not in data:
+                return jsonify({"error": "Missing 'event' in request body"}), 400
+            
+            new_event = data['event']
+            exclude_id = data.get('exclude_id')
+            
+            # Validate required fields
+            required_fields = ['title', 'start', 'end', 'category']
+            for field in required_fields:
+                if field not in new_event:
+                    return jsonify({"error": f"Missing required field: {field}"}), 400
+            
+            # Get week range around the event
+            start_date = datetime.fromisoformat(new_event['start'].replace('Z', ''))
+            week_start = start_date - timedelta(days=start_date.weekday())
+            week_end = week_start + timedelta(days=6)
+            
+            # Get existing events
+            existing_events = db.get_events_in_range(
+                week_start.isoformat() + "T00:00:00",
+                week_end.isoformat() + "T23:59:59"
+            )
+            
+            # Exclude event being edited
+            if exclude_id:
+                existing_events = [e for e in existing_events if e['id'] != exclude_id]
+            
+            # Get preferences
+            preferences = db.get_user_preferences()
+            
+            # Predict impact
+            impact = predict_score_impact(new_event, existing_events, preferences)
+            
+            # Determine overall assessment
+            total_impact = impact['health_delta'] + impact['productivity_delta']
+            if total_impact > 5:
+                assessment = 'positive'
+            elif total_impact < -5:
+                assessment = 'negative'
+            else:
+                assessment = 'neutral'
+            
+            return jsonify({
+                "success": True,
+                "health_delta": impact['health_delta'],
+                "productivity_delta": impact['productivity_delta'],
+                "details": impact.get('details', {}),
+                "assessment": assessment
+            }), 200
+            
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return jsonify({
+                "error": "Failed to predict score impact",
                 "details": str(e)
             }), 500

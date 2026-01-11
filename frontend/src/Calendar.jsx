@@ -15,12 +15,14 @@ import { useEvents } from './hooks/useEvents';
 import { usePreferences } from './hooks/usePreferences';
 import { useEventForm } from './hooks/useEventForm';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useUndo } from './hooks/useUndo';
 
 // Components
-import Statistics from './components/Statistics';
+import Analytics from './components/Analytics';
 import HealthScore from './components/HealthScore';
 import ProductivityScore from './components/ProductivityScore';
 import GuideModal from './components/GuideModal';
+import TemplateLibrary from './components/TemplateLibrary';
 import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
@@ -59,6 +61,10 @@ const Calendar = () => {
     updatePreference
   } = usePreferences();
 
+  const { canUndo, isUndoing, performUndo, trackOperation } = useUndo(() => {
+    fetchEvents(); // Refresh events after undo
+  });
+
   const {
     formData,
     activeForm,
@@ -82,6 +88,12 @@ const Calendar = () => {
   } = useEventForm(createEvent, updateEvent, getEventById, applyOptimization);
 
   // ===== Keyboard Shortcuts =====
+  const handleUndo = () => {
+    if (canUndo && !isUndoing) {
+      performUndo();
+    }
+  };
+
   useKeyboardShortcuts({
     'f': () => !activeForm && openForm(EVENT_TYPES.FIXED),
     'r': () => !activeForm && openForm(EVENT_TYPES.RECURRING),
@@ -109,6 +121,7 @@ const Calendar = () => {
   const [showSettings, setShowSettings] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
+  const [showTemplates, setShowTemplates] = useState(false);
   const [filteredEvents, setFilteredEvents] = useState([]);
   const [contextMenu, setContextMenu] = useState({
     visible: false,
@@ -303,21 +316,6 @@ const Calendar = () => {
     }
   };
 
-  const handleUndo = async () => {
-    try {
-      const response = await axios.post(`${API_BASE_URL}/undo`);
-      if (response.data.success) {
-        toast.success(response.data.message);
-        await fetchEvents();
-      } else {
-        toast.error(response.data.message);
-      }
-    } catch (error) {
-      console.error('Undo error:', error);
-      toast.error(error.response?.data?.message || 'Failed to undo');
-    }
-  };
-
   // ===== Memoized Values =====
   const modifiedEvents = useMemo(() => {
     if (currentView !== 'dayGridMonth') {
@@ -455,6 +453,7 @@ const Calendar = () => {
           onCancel={resetForm}
           priorityOptions={PRIORITY_OPTIONS}
           categoryOptions={CATEGORY_OPTIONS}
+          onEventsChange={fetchEvents}
         />
       )}
 
@@ -493,14 +492,25 @@ const Calendar = () => {
         </div>
         
         <div className="utility-buttons">
+          <button 
+            onClick={handleUndo} 
+            className={`utility-button ${canUndo ? '' : 'disabled'}`}
+            disabled={!canUndo || isUndoing}
+            title={canUndo ? 'Undo last action (Ctrl+Z)' : 'No action to undo'}
+          >
+            {isUndoing ? '⏳' : '↶'} Undo
+          </button>
           <button onClick={() => openForm('reschedule')} className="utility-button">
             ⚖️ Balance
+          </button>
+          <button onClick={() => setShowTemplates(true)} className="utility-button">
+            📚 Templates
           </button>
           <button onClick={() => setShowSearch(true)} className="utility-button">
             🔍 Search
           </button>
           <button onClick={() => fetchStatistics(0)} className="utility-button">
-            📊 Statistics
+            📊 Analytics
           </button>
           <button onClick={() => setGuideOpen(true)} className="utility-button">
             ❓ Guide
@@ -517,8 +527,8 @@ const Calendar = () => {
         </div>
       </div>
 
-      {/* Statistics Panel */}
-      <Statistics 
+      {/* Analytics Dashboard */}
+      <Analytics 
         statistics={statistics} 
         onClose={() => {
           setStatistics(null);
@@ -532,11 +542,13 @@ const Calendar = () => {
       <HealthScore 
         isOpen={healthScoreOpen}
         onClose={() => setHealthScoreOpen(false)}
+        onEventsChange={fetchEvents}
       />
 
       <ProductivityScore 
         isOpen={productivityScoreOpen}
         onClose={() => setProductivityScoreOpen(false)}
+        onEventsChange={fetchEvents}
       />
 
       {/* Form Section */}
@@ -625,6 +637,25 @@ const Calendar = () => {
         onClose={() => setGuideOpen(false)}
         guideType="general"
       />
+
+      {/* Template Library */}
+      {showTemplates && (
+        <TemplateLibrary
+          isOpen={showTemplates}
+          onClose={() => setShowTemplates(false)}
+          onSelectTemplate={(templateData) => {
+            // Pre-fill form data with template
+            handleInputChange({ target: { name: 'title', value: templateData.title } });
+            handleInputChange({ target: { name: 'priority', value: templateData.priority } });
+            handleInputChange({ target: { name: 'category', value: templateData.category } });
+            handleInputChange({ target: { name: 'duration', value: templateData.duration } });
+            handleInputChange({ target: { name: 'notes', value: templateData.notes } });
+            // Open fixed event form to complete the event creation
+            openForm(EVENT_TYPES.FIXED);
+            toast.success('Template loaded! Complete the event details.');
+          }}
+        />
+      )}
 
       {/* Test Data Generator (Dev Tool) */}
       <TestDataGenerator />

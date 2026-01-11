@@ -194,3 +194,158 @@ def handle_recurring_event(data, new_event):
             print(f"  Failed to schedule: {fallback_stats['failed']}")
     
     return bool(scheduled_instances)  # Success if at least one instance was scheduled
+
+
+def update_recurring_series(event_id, updates, scope='this'):
+    """
+    Update a recurring event series with different scope options.
+    
+    Args:
+        event_id: ID of the event instance being edited
+        updates: Dictionary of fields to update (title, priority, category, duration, etc.)
+        scope: One of 'this', 'future', or 'all'
+               - 'this': Only update this specific instance
+               - 'future': Update this and all future instances
+               - 'all': Update all instances in the series
+    
+    Returns:
+        Dictionary with success status and count of updated events
+    """
+    from database import DatabaseManager
+    
+    db = DatabaseManager()
+    cursor = db.get_cursor()
+    
+    try:
+        # Get the event being edited
+        cursor.execute("""
+            SELECT id, parent_id, start, end, type, title, priority, category, duration
+            FROM events
+            WHERE id = ?
+        """, (event_id,))
+        
+        event = cursor.fetchone()
+        if not event:
+            return {'success': False, 'error': 'Event not found'}
+        
+        event_dict = {
+            'id': event[0],
+            'parent_id': event[1],
+            'start': event[2],
+            'end': event[3],
+            'type': event[4],
+            'title': event[5],
+            'priority': event[6],
+            'category': event[7],
+            'duration': event[8]
+        }
+        
+        # Determine if this is a parent or instance
+        is_parent = event_dict['type'] == 'recurring'
+        parent_id = event_dict['id'] if is_parent else event_dict['parent_id']
+        
+        if not parent_id:
+            # Not a recurring event, treat as single event
+            scope = 'this'
+        
+        updated_count = 0
+        
+        if scope == 'this':
+            # Update only this instance
+            update_single_event(cursor, event_id, updates)
+            updated_count = 1
+            
+        elif scope == 'future':
+            # Update this instance and all future instances
+            event_start = datetime.fromisoformat(event_dict['start'])
+            
+            if is_parent:
+                # If editing parent, update parent and all instances
+                update_single_event(cursor, event_id, updates)
+                cursor.execute("""
+                    SELECT id FROM events
+                    WHERE parent_id = ?
+                    ORDER BY start
+                """, (parent_id,))
+                instances = cursor.fetchall()
+                for instance in instances:
+                    update_single_event(cursor, instance[0], updates)
+                    updated_count += 1
+            else:
+                # Update this and future instances
+                cursor.execute("""
+                    SELECT id FROM events
+                    WHERE (id = ? OR (parent_id = ? AND start >= ?))
+                    AND type = 'recurring_instance'
+                    ORDER BY start
+                """, (event_id, parent_id, event_start.isoformat()))
+                
+                instances = cursor.fetchall()
+                for instance in instances:
+                    update_single_event(cursor, instance[0], updates)
+                    updated_count += 1
+                
+        elif scope == 'all':
+            # Update parent and all instances
+            if is_parent:
+                update_single_event(cursor, parent_id, updates)
+                updated_count += 1
+                
+            # Update all instances
+            cursor.execute("""
+                SELECT id FROM events
+                WHERE parent_id = ?
+            """, (parent_id,))
+            
+            instances = cursor.fetchall()
+            for instance in instances:
+                update_single_event(cursor, instance[0], updates)
+                updated_count += 1
+        
+        db.commit()
+        
+        return {
+            'success': True,
+            'updated_count': updated_count,
+            'scope': scope
+        }
+        
+    except Exception as e:
+        db.rollback()
+        print(f"Error updating recurring series: {e}")
+        return {'success': False, 'error': str(e)}
+
+
+def update_single_event(cursor, event_id, updates):
+    """Helper function to update a single event's fields."""
+    # Build update query dynamically based on provided fields
+    update_fields = []
+    values = []
+    
+    # Fields that can be updated
+    allowed_fields = ['title', 'priority', 'category', 'notes', 'duration']
+    
+    for field in allowed_fields:
+        if field in updates:
+            update_fields.append(f"{field} = ?")
+            values.append(updates[field])
+    
+    # Handle time updates specially
+    if 'start' in updates and 'end' in updates:
+        update_fields.append("start = ?")
+        update_fields.append("end = ?")
+        values.append(updates['start'])
+        values.append(updates['end'])
+    
+    if not update_fields:
+        return  # Nothing to update
+    
+    values.append(event_id)
+    
+    query = f"""
+        UPDATE events 
+        SET {', '.join(update_fields)}
+        WHERE id = ?
+    """
+    
+    cursor.execute(query, values)

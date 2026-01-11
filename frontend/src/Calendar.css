@@ -222,6 +222,20 @@ button {
   box-shadow: 0 0 15px rgba(74, 144, 164, 0.6), 0 4px 12px rgba(0, 0, 0, 0.4);
 }
 
+.utility-button.disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  background-color: #3d4350;
+  box-shadow: none;
+  border: 1px solid #3d4350;
+}
+
+.utility-button.disabled:hover {
+  transform: none;
+  box-shadow: none;
+  background-color: #3d4350;
+}
+
 .statistics-panel {
   margin: 20px 0;
   padding: 30px;

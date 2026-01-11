@@ -1,15 +1,31 @@
 import React, { useState, useEffect } from 'react';
 import './HealthScore.css';
 import GuideModal from './GuideModal';
+import OptimizationPreview from './OptimizationPreview';
+import { useOptimizations } from '../hooks/useOptimizations';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
-export default function HealthScore({ isOpen, onClose }) {
+export default function HealthScore({ isOpen, onClose, onEventsChange }) {
   const [scoreData, setScoreData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [weekOffset, setWeekOffset] = useState(0);
   const [error, setError] = useState(null);
   const [guideOpen, setGuideOpen] = useState(false);
+  
+  // Modern optimization hook
+  const {
+    previewState,
+    requestOptimization,
+    applyOptimization,
+    closePreview
+  } = useOptimizations(async () => {
+    // Refresh events and scores after optimization
+    if (onEventsChange) {
+      await onEventsChange();
+    }
+    fetchHealthScore();
+  });
   
   useEffect(() => {
     if (isOpen) {
@@ -78,6 +94,7 @@ export default function HealthScore({ isOpen, onClose }) {
           problem: `${intrusions} event(s) intrude into sleep hours (${scoreData.details.sleep_respect.sleep_start || '22:00'} - ${scoreData.details.sleep_respect.sleep_end || '07:00'})`,
           impact: 'Insufficient sleep reduces cognitive performance by 40% and increases health risks',
           action: `Manually reschedule ${intrusions} conflicting event(s) to daytime hours. Aim for 7-9 hours of uninterrupted sleep.`,
+          quickFix: 'fix_sleep_schedule',
           steps: [
             'Review events during sleep hours in your calendar',
             'Move late-night events to earlier time slots',
@@ -101,6 +118,7 @@ export default function HealthScore({ isOpen, onClose }) {
           problem: `Only ${activeHours.toFixed(1)}h of active recovery this week (target: 7-14h)`,
           impact: 'Active recovery (exercise, hobbies, social meals) reduces burnout by 68% and improves resilience',
           action: `Schedule ${needed.toFixed(1)}h more Recreational or Meal events this week.`,
+          quickFix: 'add_recovery_time',
           steps: [
             `Add ${Math.ceil(needed / 2)} Recreational events (exercise, hobbies, social activities)`,
             'Schedule proper meal breaks with "Meal" event type',
@@ -125,6 +143,7 @@ export default function HealthScore({ isOpen, onClose }) {
           problem: `${b2bCount} back-to-back meetings without mental reset time`,
           impact: 'Back-to-back meetings increase stress by 13% and reduce engagement by 20% (Microsoft research)',
           action: `Add 5-10 minute gaps after ${b2bCount} consecutive meetings.`,
+          quickFix: 'add_planning_buffer',
           steps: [
             'Identify chains of back-to-back meetings in calendar',
             'Shorten meetings by 5-10 minutes to create buffer',
@@ -356,6 +375,19 @@ export default function HealthScore({ isOpen, onClose }) {
                             ))}
                           </ol>
                         </div>
+                        
+                        {rec.quickFix && (
+                          <div className="rec-quick-fix">
+                            <button 
+                              className="quick-fix-btn"
+                              onClick={() => requestOptimization(rec.quickFix, weekOffset)}
+                              title="Preview automatic optimization"
+                            >
+                              ⚡ Quick Fix
+                            </button>
+                            <span className="quick-fix-note">Preview changes before applying</span>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -406,6 +438,15 @@ export default function HealthScore({ isOpen, onClose }) {
       isOpen={guideOpen}
       onClose={() => setGuideOpen(false)}
       guideType="health"
+    />
+    
+    {/* Modern Optimization Preview */}
+    <OptimizationPreview
+      isOpen={previewState.isOpen}
+      data={previewState.data}
+      onApply={applyOptimization}
+      onClose={closePreview}
+      applying={previewState.applying}
     />
     </>
   );

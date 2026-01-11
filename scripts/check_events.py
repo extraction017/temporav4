@@ -1,4 +1,10 @@
 import sqlite3
+import os
+
+# Get project root directory
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(project_root)
+
 conn = sqlite3.connect('backend/events.db')
 cursor = conn.cursor()
 cursor.execute('SELECT COUNT(*) FROM events')

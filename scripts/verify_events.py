@@ -2,6 +2,11 @@
 Verify no overlapping events and check event quality
 """
 import sys
+import os
+
+# Get project root directory
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(project_root)
 sys.path.insert(0, 'backend')
 
 from database import db

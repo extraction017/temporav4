@@ -1,0 +1,157 @@
+.scope-dialog-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000; /* Higher than edit modal */
+  animation: fadeIn 0.2s ease-out;
+}
+
+.scope-dialog-content {
+  background-color: #1e1e1e;
+  border-radius: 12px;
+  padding: 28px;
+  width: 90%;
+  max-width: 520px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
+  animation: slideUp 0.3s ease-out;
+}
+
+.scope-dialog-content h3 {
+  margin: 0 0 8px 0;
+  font-size: 1.4rem;
+  color: #e8ecf1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scope-dialog-description {
+  margin: 0 0 24px 0;
+  color: #a8b2c1;
+  font-size: 0.95rem;
+  line-height: 1.5;
+}
+
+.scope-options {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.scope-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 16px;
+  background-color: #2a2a2a;
+  border: 2px solid #3d4350;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.2s;
+  text-align: left;
+  width: 100%;
+}
+
+.scope-option:hover {
+  border-color: #5ba3b7;
+  background-color: #2f3035;
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(91, 163, 183, 0.15);
+}
+
+.scope-option:active {
+  transform: translateY(0);
+}
+
+.scope-icon {
+  font-size: 1.8rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.scope-details {
+  flex: 1;
+}
+
+.scope-title {
+  font-size: 1rem;
+  font-weight: 600;
+  color: #e8ecf1;
+  margin-bottom: 4px;
+}
+
+.scope-description {
+  font-size: 0.85rem;
+  color: #a8b2c1;
+  line-height: 1.4;
+}
+
+.cancel-button {
+  width: 100%;
+  padding: 12px;
+  background-color: #3d4350;
+  color: #e8ecf1;
+  border: none;
+  border-radius: 6px;
+  font-size: 1rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.cancel-button:hover {
+  background-color: #4a5060;
+}
+
+/* Animations */
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideUp {
+  from {
+    transform: translateY(30px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+/* Responsive */
+@media (max-width: 600px) {
+  .scope-dialog-content {
+    width: 95%;
+    padding: 20px;
+  }
+
+  .scope-option {
+    padding: 14px;
+    gap: 12px;
+  }
+
+  .scope-icon {
+    font-size: 1.5rem;
+  }
+
+  .scope-title {
+    font-size: 0.95rem;
+  }
+
+  .scope-description {
+    font-size: 0.8rem;
+  }
+}

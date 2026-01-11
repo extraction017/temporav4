@@ -1,15 +1,31 @@
 import React, { useState, useEffect } from 'react';
 import './ProductivityScore.css';
 import GuideModal from './GuideModal';
+import OptimizationPreview from './OptimizationPreview';
+import { useOptimizations } from '../hooks/useOptimizations';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
-export default function ProductivityScore({ isOpen, onClose }) {
+export default function ProductivityScore({ isOpen, onClose, onEventsChange }) {
   const [scoreData, setScoreData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [weekOffset, setWeekOffset] = useState(0);
   const [error, setError] = useState(null);
   const [guideOpen, setGuideOpen] = useState(false);
+  
+  // Modern optimization hook
+  const {
+    previewState,
+    requestOptimization,
+    applyOptimization,
+    closePreview
+  } = useOptimizations(async () => {
+    // Refresh events and scores after optimization
+    if (onEventsChange) {
+      await onEventsChange();
+    }
+    fetchProductivityScore();
+  });
   
   useEffect(() => {
     if (isOpen) {
@@ -76,6 +92,7 @@ export default function ProductivityScore({ isOpen, onClose }) {
         problem: `${transitions} task transitions this week - high fragmentation reduces productivity`,
         impact: 'Each context switch costs 23 minutes of focus time (University of California research)',
         action: `Group similar tasks together and batch related activities.`,
+        quickFix: 'consolidate_schedule',
         steps: [
           'Identify similar tasks (emails, coding, meetings, admin)',
           'Block dedicated time for each task type',
@@ -97,6 +114,7 @@ export default function ProductivityScore({ isOpen, onClose }) {
         problem: `Only ${deepHours}h of deep work this week (target: 15-25h)`,
         impact: 'Deep work blocks are 3x more productive than fragmented time and critical for complex tasks',
         action: `Schedule ${needed.toFixed(1)}h more uninterrupted deep work blocks (90+ min each).`,
+        quickFix: 'group_deep_work',
         steps: [
           'Identify your peak focus hours (usually morning)',
           `Block ${Math.ceil(needed / 2)} × 2-hour windows for deep work`,
@@ -352,6 +370,19 @@ export default function ProductivityScore({ isOpen, onClose }) {
                             ))}
                           </ol>
                         </div>
+                        
+                        {rec.quickFix && (
+                          <div className="rec-quick-fix">
+                            <button 
+                              className="quick-fix-btn"
+                              onClick={() => requestOptimization(rec.quickFix, weekOffset)}
+                              title="Preview automatic optimization"
+                            >
+                              ⚡ Quick Fix
+                            </button>
+                            <span className="quick-fix-note">Preview changes before applying</span>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -402,6 +433,15 @@ export default function ProductivityScore({ isOpen, onClose }) {
       isOpen={guideOpen}
       onClose={() => setGuideOpen(false)}
       guideType="productivity"
+    />
+    
+    {/* Modern Optimization Preview */}
+    <OptimizationPreview
+      isOpen={previewState.isOpen}
+      data={previewState.data}
+      onApply={applyOptimization}
+      onClose={closePreview}
+      applying={previewState.applying}
     />
     </>
   );

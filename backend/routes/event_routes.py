@@ -17,6 +17,7 @@ from utils.datetime_utils import parse_datetime
 from scheduling.recurring_handler import handle_recurring_event
 from scheduling.floating_handler import handle_floating_event
 from routes.history_routes import record_history
+from score_predictor import predict_score_impact
 
 
 def register_event_routes(app):
@@ -33,7 +34,7 @@ def register_event_routes(app):
     def validate_event():
         """
         Validate an event without saving it to the database.
-        Returns validation warnings and errors for proactive feedback.
+        Returns validation warnings, errors, and score impact prediction.
         
         Request body:
             {
@@ -52,7 +53,11 @@ def register_event_routes(app):
                 "valid": true,
                 "errors": [...],
                 "warnings": [...],
-                "suggestions": [...]
+                "suggestions": [...],
+                "score_impact": {
+                    "health_delta": 5,
+                    "productivity_delta": -2
+                }
             }
         """
         data = request.json
@@ -69,6 +74,20 @@ def register_event_routes(app):
         # Run validation
         validator = EventValidator(existing_events, preferences)
         result = validator.validate_event(event, event_id)
+        
+        # Add score impact prediction
+        try:
+            # Filter out the event being edited
+            events_for_prediction = [e for e in existing_events if e.get('id') != event_id]
+            impact = predict_score_impact(event, events_for_prediction, preferences)
+            result['score_impact'] = {
+                'health_delta': impact['health_delta'],
+                'productivity_delta': impact['productivity_delta']
+            }
+        except Exception as e:
+            print(f"Warning: Failed to predict score impact: {e}")
+            # Don't fail validation if score prediction fails
+            result['score_impact'] = None
         
         return jsonify(result), 200
 
@@ -133,14 +152,61 @@ def register_event_routes(app):
         """
         Update an existing event.
         Supports updating: title, priority, category, start, end, locked, notes
+        For recurring events, supports scope parameter: 'this', 'future', or 'all'
         """
         data = request.json
+        scope = data.get('scope', 'this')  # Default to updating only this event
         
         # Get the existing event
         event = db.get_event_by_id(event_id)
         if not event:
             return jsonify({"error": "Event not found"}), 404
         
+        # Check if this is a recurring event
+        is_recurring = event.get('type') in ['recurring', 'recurring_instance']
+        
+        # If recurring and scope is not 'this', use the recurring series update
+        if is_recurring and scope in ['future', 'all']:
+            from scheduling.recurring_handler import update_recurring_series
+            
+            # Build updates dictionary
+            updates = {}
+            if "title" in data:
+                updates["title"] = data["title"]
+            if "priority" in data:
+                if data["priority"] not in ["high", "medium", "low"]:
+                    return jsonify({"error": "Invalid priority value"}), 400
+                updates["priority"] = data["priority"]
+            if "category" in data:
+                if data["category"] not in ["Work", "Meeting", "Personal", "Recreational", "Meal"]:
+                    return jsonify({"error": "Invalid category value"}), 400
+                updates["category"] = data["category"]
+            if "notes" in data:
+                if len(data["notes"]) > 200:
+                    return jsonify({"error": "Notes must be 200 characters or less"}), 400
+                updates["notes"] = data["notes"]
+            if "duration" in data:
+                updates["duration"] = data["duration"]
+            
+            # Record history before bulk update
+            try:
+                record_history(event_id, 'update', event)
+            except Exception as e:
+                print(f"Warning: Failed to record history: {e}")
+            
+            # Perform series update
+            result = update_recurring_series(event_id, updates, scope)
+            
+            if not result['success']:
+                return jsonify({"error": result.get('error', 'Failed to update series')}), 500
+            
+            return jsonify({
+                "message": f"Updated {result['updated_count']} event(s) successfully",
+                "scope": result['scope'],
+                "updated_count": result['updated_count']
+            }), 200
+        
+        # Single event update (original logic)
         # Build update dictionary with allowed fields
         updates = {}
         

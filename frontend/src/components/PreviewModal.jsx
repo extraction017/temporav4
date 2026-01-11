@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import './PreviewModal.css';
 
 export default function PreviewModal({ 
@@ -9,6 +9,8 @@ export default function PreviewModal({
   onCancel,
   applying 
 }) {
+  const [viewMode, setViewMode] = useState('list'); // 'list' or 'calendar'
+  
   if (!isOpen || !previewData) return null;
 
   const { action, modifications, score_improvement, recommendations } = previewData;
@@ -36,6 +38,7 @@ export default function PreviewModal({
   
   const getActionTitle = (action) => {
     const titles = {
+      'smart_optimize_week': 'Smart Weekly Optimization',
       'consolidate_schedule': 'Consolidate Schedule',
       'group_deep_work': 'Group Deep Work',
       'add_planning_buffer': 'Add Planning Buffers',
@@ -44,6 +47,19 @@ export default function PreviewModal({
       'fix_sleep_schedule': 'Fix Sleep Schedule'
     };
     return titles[action] || action;
+  };
+  
+  const getActionDescription = (action) => {
+    const descriptions = {
+      'smart_optimize_week': 'Balance workload evenly across the week',
+      'consolidate_schedule': 'Group related tasks together',
+      'group_deep_work': 'Create uninterrupted focus blocks',
+      'add_planning_buffer': 'Add buffer time between tasks',
+      'reduce_meeting_load': 'Optimize meeting distribution',
+      'add_recovery_time': 'Add breaks and recovery periods',
+      'fix_sleep_schedule': 'Protect sleep hours from conflicts'
+    };
+    return descriptions[action] || '';
   };
   
   const getDeltaColor = (delta) => {
@@ -57,12 +73,59 @@ export default function PreviewModal({
     if (delta < 0) return '';
     return '';
   };
+  
+  const renderTimelineView = (modifications) => {
+    // Group modifications by day
+    const byDay = {};
+    modifications.forEach(mod => {
+      const oldDate = new Date(mod.old_start).toLocaleDateString();
+      const newDate = new Date(mod.new_start).toLocaleDateString();
+      
+      if (!byDay[newDate]) {
+        byDay[newDate] = [];
+      }
+      byDay[newDate].push({ ...mod, oldDate, newDate });
+    });
+    
+    return (
+      <div className="timeline-view">
+        {Object.entries(byDay).map(([day, mods]) => (
+          <div key={day} className="timeline-day">
+            <div className="timeline-day-header">{new Date(day).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}</div>
+            <div className="timeline-events">
+              {mods.map((mod, idx) => {
+                const oldTime = new Date(mod.old_start).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+                const newTime = new Date(mod.new_start).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+                const moved = mod.oldDate !== mod.newDate;
+                
+                return (
+                  <div key={idx} className="timeline-event">
+                    <div className="timeline-event-title">{mod.title}</div>
+                    <div className="timeline-event-time">
+                      {moved && <span className="moved-badge">📅 Moved from {mod.oldDate}</span>}
+                      <span className="time-change">{oldTime} → {newTime}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div className="preview-modal-overlay" onClick={onCancel}>
       <div className="preview-modal-content" onClick={e => e.stopPropagation()}>
         <div className="preview-modal-header">
-          <h2>🔍 Preview: {getActionTitle(action)}</h2>
+          <div className="preview-header-left">
+            <h2>🔍 Optimization Preview</h2>
+            <div className="preview-action-info">
+              <div className="preview-action-title">{getActionTitle(action)}</div>
+              <div className="preview-action-desc">{getActionDescription(action)}</div>
+            </div>
+          </div>
           <button className="preview-close-btn" onClick={onCancel}>×</button>
         </div>
         
@@ -113,32 +176,58 @@ export default function PreviewModal({
             {/* Modifications */}
             {modifications && modifications.length > 0 && (
               <div className="preview-modifications">
-                <h3>📝 Proposed Changes ({modifications.length})</h3>
-                <div className="modifications-list">
-                  {modifications.map((mod, index) => (
-                    <div key={index} className="modification-item">
-                      <div className="mod-title">
-                        <strong>{mod.title}</strong>
-                      </div>
-                      <div className="mod-times">
-                        <div className="mod-time old">
-                          <span className="time-label">Current:</span>
-                          <span className="time-value">{formatDateTime(mod.old_start)}</span>
-                        </div>
-                        <div className="mod-arrow">→</div>
-                        <div className="mod-time new">
-                          <span className="time-label">New:</span>
-                          <span className="time-value">{formatDateTime(mod.new_start)}</span>
-                        </div>
-                      </div>
-                      {mod.reason && (
-                        <div className="mod-reason">
-                          <em>{mod.reason}</em>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                <div className="modifications-header">
+                  <h3>📝 Proposed Changes ({modifications.length})</h3>
+                  <div className="view-mode-toggle">
+                    <button 
+                      className={`toggle-btn ${viewMode === 'list' ? 'active' : ''}`}
+                      onClick={() => setViewMode('list')}
+                    >
+                      📋 List
+                    </button>
+                    <button 
+                      className={`toggle-btn ${viewMode === 'calendar' ? 'active' : ''}`}
+                      onClick={() => setViewMode('calendar')}
+                    >
+                      📅 Timeline
+                    </button>
+                  </div>
                 </div>
+                
+                {viewMode === 'list' ? (
+                  <div className="modifications-list">
+                    {modifications.map((mod, index) => (
+                      <div key={index} className="modification-item">
+                        <div className="mod-number">{index + 1}</div>
+                        <div className="mod-content">
+                          <div className="mod-title">
+                            <strong>{mod.title}</strong>
+                          </div>
+                          <div className="mod-times">
+                            <div className="mod-time old">
+                              <span className="time-label">Current:</span>
+                              <span className="time-value">{formatDateTime(mod.old_start)}</span>
+                            </div>
+                            <div className="mod-arrow">→</div>
+                            <div className="mod-time new">
+                              <span className="time-label">New:</span>
+                              <span className="time-value">{formatDateTime(mod.new_start)}</span>
+                            </div>
+                          </div>
+                          {mod.reason && (
+                            <div className="mod-reason">
+                              <em>💡 {mod.reason}</em>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="modifications-timeline">
+                    {renderTimelineView(modifications)}
+                  </div>
+                )}
               </div>
             )}
             
