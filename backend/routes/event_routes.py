@@ -11,6 +11,7 @@ HTTP endpoints for event CRUD operations:
 """
 
 from flask import request, jsonify
+from datetime import timedelta
 from database import db
 from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime
@@ -229,6 +230,35 @@ def register_event_routes(app):
             if len(notes) > 200:
                 return jsonify({"error": "Notes must be 200 characters or less"}), 400
             updates["notes"] = notes
+        if "duration" in data:
+            try:
+                duration = int(data["duration"])
+                if duration <= 0:
+                    return jsonify({"error": "Duration must be positive"}), 400
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid duration"}), 400
+            updates["duration"] = duration
+        if "earliest_start" in data:
+            try:
+                updates["earliest_start"] = parse_datetime(data["earliest_start"]).isoformat()
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid earliest start"}), 400
+        if "deadline" in data:
+            try:
+                deadline = parse_datetime(data["deadline"])
+                if deadline is None:
+                    raise ValueError("missing deadline")
+                updates["deadline"] = deadline.isoformat()
+            except (TypeError, ValueError):
+                return jsonify({"error": "Invalid deadline"}), 400
+
+        if "duration" in data and "start" not in data:
+            start = parse_datetime(event.get("start"))
+            if start:
+                new_end = start + timedelta(minutes=int(updates["duration"]))
+                updates["end_time"] = new_end.isoformat()
+                if db.check_conflicts(start.isoformat(), new_end.isoformat(), exclude_id=event_id):
+                    return jsonify({"error": "Updated duration conflicts with another event"}), 409
         
         # Time fields - check for conflicts if changing times
         time_changed = False

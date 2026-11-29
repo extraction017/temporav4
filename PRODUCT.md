@@ -21,3 +21,5 @@ Temporary scoring surfaces, development tools and ornamental header integrations
 
 ## Current target decisions
 V4 is a calendar-first planning workspace with a persistent task lane. Fixed commitments and locked events are hard anchors; floating tasks are the only adaptive layer. Bulk automation produces a preview with infeasible reasons and explicit apply/undo control. Health and productivity are treated as limited scheduling signals—work-hour fit, deadline urgency, workload concentration and buffer spacing—not as visible false-precision scores.
+
+The task lane owns task lifecycle: add, edit, duration/deadline changes, completion and removal. A task remains connected to the calendar instead of becoming an independent dashboard entity. Automatic movement is proposed before apply and uses existing time as a stability preference. Task splitting is deliberately not represented as an artificial separate event; a task stays one durable item and receives a single coherent work block.

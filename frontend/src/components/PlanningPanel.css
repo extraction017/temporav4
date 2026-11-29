@@ -107,6 +107,51 @@
   border-bottom: 1px solid #2d3440;
 }
 
+.task-row-content {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-edit {
+  display: grid;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid #2d3440;
+}
+
+.task-edit input,
+.task-edit select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #3a424f;
+  border-radius: 7px;
+  background: #171b21;
+  color: #edf2f7;
+  padding: 8px 9px;
+  font: inherit;
+}
+
+.task-edit-fields {
+  display: grid;
+  grid-template-columns: 82px 1fr;
+  gap: 8px;
+}
+
+.task-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.task-actions button {
+  padding: 4px 7px;
+  background: transparent;
+  color: #aab4c2;
+  border: 1px solid #3a424f;
+  box-shadow: none;
+  font-size: 11px;
+}
+
 .task-row strong,
 .task-row small,
 .move-row strong,

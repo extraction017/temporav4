@@ -18,6 +18,10 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
   const [deadline, setDeadline] = useState(defaultDeadline);
   const [preview, setPreview] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDuration, setEditDuration] = useState(60);
+  const [editDeadline, setEditDeadline] = useState('');
 
   const tasks = useMemo(
     () => events.filter(event => event.type === 'floating'),
@@ -85,6 +89,45 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
     }
   };
 
+  const startEditing = (task) => {
+    setEditingId(task.id);
+    setEditTitle(task.title);
+    setEditDuration(Number(task.duration || 60));
+    setEditDeadline(task.deadline ? task.deadline.slice(0, 16) : defaultDeadline());
+  };
+
+  const saveTask = async (event) => {
+    event.preventDefault();
+    setLoading(true);
+    try {
+      await axios.put(`${API_BASE_URL}/events/${editingId}`, {
+        title: editTitle.trim(),
+        duration: editDuration,
+        deadline: editDeadline,
+      });
+      setEditingId(null);
+      await onRefresh();
+      toast.success('Task updated');
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not update task');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const removeTask = async (task, completed = false) => {
+    setLoading(true);
+    try {
+      await axios.delete(`${API_BASE_URL}/events/${task.id}`);
+      await onRefresh();
+      toast.success(completed ? 'Task completed' : 'Task removed');
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not remove task');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   if (!open) return null;
 
   return (
@@ -134,13 +177,37 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
         {tasks.length === 0 ? (
           <p className="empty-state">Your flexible work is scheduled. Add a task to begin.</p>
         ) : tasks.map(task => (
-          <div className="task-row" key={task.id}>
-            <span className={`task-dot ${task.priority || 'medium'}`} />
-            <div>
-              <strong>{task.title}</strong>
-              <small>{task.duration ? `${task.duration} min` : 'Flexible'} · due {task.deadline ? task.deadline.slice(0, 16).replace('T', ' ') : 'unspecified'}</small>
+          editingId === task.id ? (
+            <form className="task-edit" key={task.id} onSubmit={saveTask}>
+              <input value={editTitle} onChange={event => setEditTitle(event.target.value)} aria-label="Task title" />
+              <div className="task-edit-fields">
+                <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))} aria-label="Task duration">
+                  <option value={30}>30m</option>
+                  <option value={60}>1h</option>
+                  <option value={90}>1h 30m</option>
+                  <option value={120}>2h</option>
+                </select>
+                <input type="datetime-local" value={editDeadline} onChange={event => setEditDeadline(event.target.value)} aria-label="Task deadline" />
+              </div>
+              <div className="task-actions">
+                <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
+                <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
+              </div>
+            </form>
+          ) : (
+            <div className="task-row" key={task.id}>
+              <span className={`task-dot ${task.priority || 'medium'}`} />
+              <div className="task-row-content">
+                <strong>{task.title}</strong>
+                <small>{task.duration ? `${task.duration} min` : 'Flexible'} · due {task.deadline ? task.deadline.slice(0, 16).replace('T', ' ') : 'unspecified'}</small>
+                <div className="task-actions">
+                  <button type="button" onClick={() => startEditing(task)}>Edit</button>
+                  <button type="button" onClick={() => removeTask(task, true)}>Done</button>
+                  <button type="button" onClick={() => removeTask(task)}>Remove</button>
+                </div>
+              </div>
             </div>
-          </div>
+          )
         ))}
       </section>
 

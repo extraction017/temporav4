@@ -31,6 +31,26 @@ def _daily_load(schedule, day):
     return total
 
 
+def _buffer_score(cursor, slot_end, schedule):
+    nearest_gap = None
+    for event in schedule:
+        start = parse_datetime(event["start"])
+        end = parse_datetime(event["end"])
+        if not start or not end:
+            continue
+        if end <= cursor:
+            nearest_gap = min(nearest_gap if nearest_gap is not None else 24 * 60,
+                              int((cursor - end).total_seconds() / 60))
+        elif start >= slot_end:
+            nearest_gap = min(nearest_gap if nearest_gap is not None else 24 * 60,
+                              int((start - slot_end).total_seconds() / 60))
+    if nearest_gap is not None and nearest_gap < 15:
+        return -20
+    if nearest_gap is not None and nearest_gap >= 15:
+        return 10
+    return 5
+
+
 def _candidate_slots(task, anchor_events, preferences, horizon_end):
     earliest = parse_datetime(task["earliest_start"]) or parse_datetime(task["start"])
     deadline = parse_datetime(task["deadline"])
@@ -79,17 +99,29 @@ def _candidate_slots(task, anchor_events, preferences, horizon_end):
             if pref_start <= cursor.time() < pref_end:
                 preferred_score = 30
 
-        slack = max(1, _minutes(cursor, deadline))
-        urgency_score = 100 - min(100, slack / 6)
-        priority_score = {"high": 30, "medium": 15, "low": 5}.get(task.get("priority"), 15)
-        load_score = max(0, 40 - (_daily_load(anchor_events, cursor.date()) / 15))
+        slack_minutes = max(0, _minutes(cursor, deadline))
+        urgent = slack_minutes <= 24 * 60
+        urgency_score = 140 if urgent and slack_minutes <= 4 * 60 else (
+            100 if urgent else max(0, 60 - slack_minutes / (24 * 60))
+        )
+        priority_score = {"high": 40, "medium": 20, "low": 8}.get(task.get("priority"), 20)
+        load_score = max(0, 50 - (_daily_load(anchor_events, cursor.date()) / 12))
+        buffer_score = _buffer_score(cursor, slot_end, anchor_events)
         category_score = 0
         for anchor in anchor_events:
             anchor_start = parse_datetime(anchor["start"])
             if anchor_start and anchor_start.date() == cursor.date() and anchor.get("category") == task.get("category"):
                 category_score += 4
 
-        score = preferred_score + urgency_score + priority_score + load_score + category_score
+        stability_score = 0
+        current_start = parse_datetime(task["start"])
+        if current_start:
+            movement_days = abs((cursor.date() - current_start.date()).days)
+            stability_score = max(0, 20 - movement_days * 5)
+            if cursor == current_start:
+                stability_score += 500
+
+        score = preferred_score + urgency_score + priority_score + load_score + category_score + buffer_score + stability_score
         candidates.append((score, cursor, slot_end))
         cursor += timedelta(minutes=interval)
 
@@ -108,12 +140,19 @@ def plan_tasks(horizon_days=14):
     ]
     tasks = [
         event for event in events
-        if event["type"] == "floating" and parse_datetime(event["end"]) >= now
+        if event["type"] == "floating"
+        and (parse_datetime(event["deadline"]) or parse_datetime(event["end"])) >= now
     ]
 
-    priority_order = {"high": 0, "medium": 1, "low": 2}
+    priority_grace = {"high": 48 * 60, "medium": 24 * 60, "low": 12 * 60}
+
+    def effective_deadline(task):
+        deadline = parse_datetime(task["deadline"]) or horizon_end
+        grace = priority_grace.get(task.get("priority"), 24 * 60)
+        return deadline - timedelta(minutes=grace)
+
     tasks.sort(key=lambda task: (
-        priority_order.get(task.get("priority"), 1),
+        effective_deadline(task),
         parse_datetime(task["deadline"]) or horizon_end,
     ))
 
