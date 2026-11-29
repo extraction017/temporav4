@@ -131,51 +131,56 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
   if (!open) return null;
 
   return (
-    <aside className="planning-panel" aria-label="Planning">
+    <aside className="planning-panel" aria-label="Tasks">
       <div className="planning-header">
         <div>
-          <p className="planning-kicker">Adaptive plan</p>
-          <h2>Today</h2>
+          <h2>Tasks</h2>
+          <span className="task-count">{tasks.length} open</span>
         </div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close planning">×</button>
+        <button type="button" className="icon-button" onClick={onClose} aria-label="Close tasks">×</button>
       </div>
 
       <form className="quick-task" onSubmit={addTask}>
-        <label htmlFor="task-title">Add a task</label>
-        <input
-          id="task-title"
-          value={title}
-          onChange={event => setTitle(event.target.value)}
-          placeholder="What needs to get done?"
-          autoFocus
-        />
-        <div className="quick-task-fields">
-          <label>
-            Duration
-            <select value={duration} onChange={event => setDuration(Number(event.target.value))}>
-              <option value={30}>30m</option>
-              <option value={60}>1h</option>
-              <option value={90}>1h 30m</option>
-              <option value={120}>2h</option>
-            </select>
-          </label>
-          <label>
-            Due
-            <input type="datetime-local" value={deadline} onChange={event => setDeadline(event.target.value)} />
-          </label>
+        <label className="visually-hidden" htmlFor="task-title">New task</label>
+        <div className="quick-capture">
+          <input
+            id="task-title"
+            value={title}
+            onChange={event => setTitle(event.target.value)}
+            placeholder="Add a task"
+            autoFocus
+          />
+          <button type="submit" className="capture-button" disabled={loading || !title.trim()} aria-label="Add task">
+            +
+          </button>
         </div>
-        <button type="submit" className="primary-action" disabled={loading || !title.trim()}>
-          Add to plan
-        </button>
+        <details className="task-options">
+          <summary>Set duration and due date</summary>
+          <div className="quick-task-fields">
+            <label>
+              Duration
+              <select value={duration} onChange={event => setDuration(Number(event.target.value))}>
+                <option value={30}>30 min</option>
+                <option value={60}>1 hour</option>
+                <option value={90}>1.5 hours</option>
+                <option value={120}>2 hours</option>
+              </select>
+            </label>
+            <label>
+              Due
+              <input type="datetime-local" value={deadline} onChange={event => setDeadline(event.target.value)} />
+            </label>
+          </div>
+        </details>
       </form>
 
       <section className="task-list" aria-label="Flexible tasks">
         <div className="section-heading">
-          <span>{tasks.length} flexible</span>
-          <button type="button" onClick={previewPlan} disabled={loading}>Replan</button>
+          <h3>Flexible work</h3>
+          <button type="button" onClick={previewPlan} disabled={loading}>Review</button>
         </div>
         {tasks.length === 0 ? (
-          <p className="empty-state">Your flexible work is scheduled. Add a task to begin.</p>
+          <p className="empty-state">Nothing waiting. Capture a task to make room for it.</p>
         ) : tasks.map(task => (
           editingId === task.id ? (
             <form className="task-edit" key={task.id} onSubmit={saveTask}>
@@ -196,13 +201,16 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
             </form>
           ) : (
             <div className="task-row" key={task.id}>
-              <span className={`task-dot ${task.priority || 'medium'}`} />
+              <span className={`task-dot ${task.priority || 'medium'}`} aria-hidden="true" />
               <div className="task-row-content">
                 <strong>{task.title}</strong>
-                <small>{task.duration ? `${task.duration} min` : 'Flexible'} · due {task.deadline ? task.deadline.slice(0, 16).replace('T', ' ') : 'unspecified'}</small>
+                <small>
+                  {task.duration ? `${task.duration} min` : 'Flexible'}
+                  {task.deadline && `  Due ${new Date(task.deadline).toLocaleDateString([], { month: 'short', day: 'numeric' })}`}
+                </small>
                 <div className="task-actions">
                   <button type="button" onClick={() => startEditing(task)}>Edit</button>
-                  <button type="button" onClick={() => removeTask(task, true)}>Done</button>
+                  <button type="button" onClick={() => removeTask(task, true)}>Complete</button>
                   <button type="button" onClick={() => removeTask(task)}>Remove</button>
                 </div>
               </div>
@@ -213,11 +221,22 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
 
       {preview && (
         <section className="plan-preview" aria-live="polite">
+          <div className="section-heading">
+            <h3>Plan preview</h3>
+            <span className="preview-count">
+              {preview.moves.length
+                ? `${preview.moves.length} ${preview.moves.length === 1 ? 'change' : 'changes'}`
+                : ''}
+            </span>
+          </div>
           {preview.moves.length === 0 ? (
-            <p className="plan-status">{preview.infeasible.length ? `${preview.infeasible.length} task cannot fit` : 'The plan is already coherent'}</p>
+            <p className="plan-status">
+              {preview.infeasible.length
+                ? `${preview.infeasible.length} task${preview.infeasible.length === 1 ? '' : 's'} cannot fit`
+                : 'No changes proposed'}
+            </p>
           ) : (
             <>
-              <p className="plan-status">{preview.moves.length} proposed {preview.moves.length === 1 ? 'change' : 'changes'}</p>
               {preview.moves.slice(0, 4).map(move => (
                 <div className="move-row" key={move.id}>
                   <strong>{move.title}</strong>
@@ -225,9 +244,19 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
                 </div>
               ))}
               <button type="button" className="apply-action" onClick={applyPlan} disabled={loading}>
-                Apply changes
+                {loading ? 'Applying…' : `Apply ${preview.moves.length} ${preview.moves.length === 1 ? 'change' : 'changes'}`}
               </button>
             </>
+          )}
+          {preview.infeasible?.length > 0 && (
+            <ul className="infeasible-list">
+              {preview.infeasible.slice(0, 3).map((task, index) => (
+                <li key={task.id || task.title || index}>
+                  <strong>{task.title || 'Task'}</strong>
+                  <span>{task.reason || task.message || 'No available time before its deadline'}</span>
+                </li>
+              ))}
+            </ul>
           )}
         </section>
       )}

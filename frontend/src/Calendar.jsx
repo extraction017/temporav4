@@ -1,8 +1,12 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import FullCalendar from "@fullcalendar/react";
+import "@fullcalendar/react/skeleton.css";
 import dayGridPlugin from "@fullcalendar/react/daygrid";
 import timeGridPlugin from "@fullcalendar/react/timegrid";
 import interactionPlugin from "@fullcalendar/react/interaction";
+import monarchTheme from "@fullcalendar/react/themes/monarch";
+import "@fullcalendar/react/themes/monarch/theme.css";
+import "@fullcalendar/react/themes/monarch/palettes/purple.css";
 import axios from "axios";
 import toast from 'react-hot-toast';
 import { Chart as ChartJS, ArcElement, BarElement, Tooltip, Legend } from 'chart.js';
@@ -24,7 +28,6 @@ import TemplateLibrary from './components/TemplateLibrary';
 import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
-import LoadingSpinner from './components/LoadingSpinner';
 import EventSearch from './components/EventSearch';
 import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
@@ -34,7 +37,6 @@ import RescheduleForm from './components/EventForms/RescheduleForm';
 
 // Utils
 import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_URL } from './utils/constants';
-import { getEventColor } from './utils/eventHelpers';
 
 ChartJS.register(ArcElement, BarElement, Tooltip, Legend);
 
@@ -43,6 +45,7 @@ const Calendar = () => {
   const { 
     events, 
     loading: eventsLoading,
+    error: eventsError,
     fetchEvents,
     createEvent,
     updateEvent,
@@ -54,7 +57,7 @@ const Calendar = () => {
 
   const {
     preferences,
-    loading: preferencesLoading,
+    error: preferencesError,
     savePreferences,
     updatePreference
   } = usePreferences();
@@ -115,14 +118,20 @@ const Calendar = () => {
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
-  const [showPlanning, setShowPlanning] = useState(true);
+  const [showPlanning, setShowPlanning] = useState(
+    () => window.matchMedia('(min-width: 901px)').matches,
+  );
   const [contextMenu, setContextMenu] = useState({
     visible: false,
     x: 0,
     y: 0,
     event: null
   });
-  const [currentView, setCurrentView] = useState('timeGridWeek');
+  const initialView = window.matchMedia('(max-width: 640px)').matches
+    ? 'timeGridDay'
+    : 'timeGridWeek';
+  const [currentView, setCurrentView] = useState(initialView);
+  const [currentTitle, setCurrentTitle] = useState('');
 
   const calendarRef = useRef(null);
 
@@ -130,6 +139,13 @@ const Calendar = () => {
   useEffect(() => {
     fetchEvents();
   }, [fetchEvents]);
+
+  useEffect(() => {
+    const planningRailBreakpoint = window.matchMedia('(min-width: 901px)');
+    const syncPlanningRail = event => setShowPlanning(event.matches);
+    planningRailBreakpoint.addEventListener('change', syncPlanningRail);
+    return () => planningRailBreakpoint.removeEventListener('change', syncPlanningRail);
+  }, []);
 
   useEffect(() => {
     // Close context menu when clicking outside
@@ -149,6 +165,11 @@ const Calendar = () => {
   // ===== Event Handlers =====
   const handleViewChange = (viewInfo) => {
     setCurrentView(viewInfo.view.type);
+    setCurrentTitle(viewInfo.view.title);
+  };
+
+  const changeCalendarView = (view) => {
+    calendarRef.current?.getApi().changeView(view);
   };
 
   const handleEventDrop = async (dropInfo) => {
@@ -290,6 +311,7 @@ const Calendar = () => {
       setWeekOffset(offset);
     } catch (error) {
       console.error("Error fetching statistics:", error);
+      toast.error('Could not load insights');
     }
   };
 
@@ -309,36 +331,38 @@ const Calendar = () => {
     }
   };
 
-  // ===== Memoized Values =====
-  const modifiedEvents = useMemo(() => {
-    if (currentView !== 'dayGridMonth') {
-      return events.map(event => ({
-        ...event,
-        color: getEventColor(event)
-      }));
-    }
+  const runMoreAction = action => (event) => {
+    const menu = event.currentTarget.closest('details');
+    if (menu) menu.open = false;
+    action();
+  };
 
-    return events.map(event => {
-      const startDate = new Date(event.start);
-      const endDate = event.end ? new Date(event.end) : null;
-      
-      if (endDate && startDate.toDateString() !== endDate.toDateString()) {
-        const sameDay = new Date(startDate);
-        sameDay.setHours(23, 59, 59);
-        
-        return {
-          ...event,
-          end: sameDay.toISOString(),
-          color: getEventColor(event)
-        };
-      }
-      
-      return {
-        ...event,
-        color: getEventColor(event)
-      };
-    });
-  }, [events, currentView]);
+  // ===== Memoized Values =====
+  const modifiedEvents = useMemo(() => events.map(event => {
+    const isMultiDayMonthEvent = currentView === 'dayGridMonth'
+      && event.end
+      && new Date(event.start).toDateString() !== new Date(event.end).toDateString();
+    const type = event.type || 'event';
+    const className = type === 'floating'
+      ? 'event-flexible'
+      : type === 'recurring' || type === 'recurring_instance'
+        ? 'event-recurring'
+        : 'event-fixed';
+    const color = type === 'floating'
+      ? '#9274d1'
+      : type === 'recurring' || type === 'recurring_instance'
+        ? '#5da78c'
+        : '#7282a8';
+
+    return {
+      ...event,
+      ...(isMultiDayMonthEvent && {
+        end: new Date(new Date(event.start).setHours(23, 59, 59, 999)).toISOString(),
+      }),
+      color,
+      classNames: [className, event.locked && 'event-locked'].filter(Boolean),
+    };
+  }), [events, currentView]);
 
   // ===== Render Form Based on Active Type =====
   const renderForm = () => {
@@ -402,14 +426,6 @@ const Calendar = () => {
   };
 
   // ===== Render =====
-  if (eventsLoading || preferencesLoading) {
-    return (
-      <div className="calendar-container">
-        <LoadingSpinner size="large" text="Loading calendar..." />
-      </div>
-    );
-  }
-
   return (
     <div className="calendar-container">
       {/* Context Menu */}
@@ -454,38 +470,6 @@ const Calendar = () => {
         />
       )}
 
-      {/* Top Controls */}
-      <div className="top-controls">
-        <div className="event-buttons">
-          <button onClick={() => openForm(EVENT_TYPES.FIXED)}>
-            + Fixed
-          </button>
-          <button onClick={() => openForm(EVENT_TYPES.RECURRING)}>
-            + Recurring
-          </button>
-          <button onClick={() => openForm(EVENT_TYPES.FLOATING)}>
-            + Task
-          </button>
-        </div>
-        
-        <div className="utility-buttons">
-          <button onClick={() => setShowPlanning(true)} className="utility-button">
-            Plan
-          </button>
-          <button
-            onClick={handleUndo}
-            className={`utility-button ${canUndo ? '' : 'disabled'}`}
-            disabled={!canUndo || isUndoing}
-            title={canUndo ? 'Undo last action (Ctrl+Z)' : 'No action to undo'}
-          >
-            Undo
-          </button>
-          <button onClick={() => setShowSettings(true)} className="utility-button">
-            Settings
-          </button>
-        </div>
-      </div>
-
       {/* Analytics Dashboard */}
       <Analytics 
         statistics={statistics} 
@@ -497,85 +481,147 @@ const Calendar = () => {
         weekOffset={weekOffset}
       />
 
-      {/* Form Section */}
-      {renderForm()}
+      {activeForm && (
+        <div
+          className="event-form-overlay"
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) resetForm();
+          }}
+        >
+          {renderForm()}
+        </div>
+      )}
 
       {/* Calendar workspace */}
       <div className="calendar-workspace">
+        {showPlanning && (
+          <button
+            type="button"
+            className="task-rail-scrim"
+            onClick={() => setShowPlanning(false)}
+            aria-label="Close tasks"
+          />
+        )}
         <PlanningPanel
           events={events}
           open={showPlanning}
           onClose={() => setShowPlanning(false)}
           onRefresh={fetchEvents}
         />
-        <div className="calendar">
-        <FullCalendar
-          ref={calendarRef}
-          plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
-          initialView="timeGridWeek"
-          firstDay={1}
-          allDaySlot={false}
-          headerToolbar={{
-            left: "prev,next today",
-            center: "title",
-            right: "dayGridMonth,timeGridWeek,timeGridDay",
-          }}
-          events={modifiedEvents}
-          datesSet={handleViewChange}
-          viewDidMount={handleViewChange}
-          editable={true}
-          selectable={true}
-          height="100%"
-          eventClick={handleEventClick}
-          eventDrop={handleEventDrop}
-          eventTimeFormat={TIME_FORMAT}
-          eventOverlap={false}
-          slotEventOverlap={false}
-          eventDidMount={(info) => {
-            info.el.style.setProperty("width", "100%", "important");
-            
-            const harness = info.el.closest('.fc-timegrid-event-harness');
-            if (harness) {
-              harness.style.setProperty("width", "100%", "important");
-            }
-            
-            if (info.event.extendedProps.locked) {
-              info.el.style.outline = "2px solid white";
-              info.el.style.outlineOffset = "-2px";
-            }
-            
-            const bgColor = info.event.backgroundColor || info.event.color;
-            if (bgColor) {
-              const lightenColor = (hex, percent) => {
-                const num = parseInt(hex.replace('#', ''), 16);
-                const r = Math.min(255, ((num >> 16) + Math.floor((255 - (num >> 16)) * percent)));
-                const g = Math.min(255, (((num >> 8) & 0x00FF) + Math.floor((255 - ((num >> 8) & 0x00FF)) * percent)));
-                const b = Math.min(255, ((num & 0x0000FF) + Math.floor((255 - (num & 0x0000FF)) * percent)));
-                return `rgb(${r}, ${g}, ${b})`;
-              };
-              
-              info.el.style.boxShadow = "none";
-              
-              const borderColor = lightenColor(bgColor, 0.5);
-              const textColor = lightenColor(bgColor, 0.65);
-              
-              info.el.style.border = `1px solid ${borderColor}`;
-              
-              const titleEl = info.el.querySelector('.fc-event-title');
-              if (titleEl) {
-                titleEl.style.color = textColor;
-                titleEl.style.textShadow = "none";
-              }
-              
-              const timeEl = info.el.querySelector('.fc-event-time');
-              if (timeEl) {
-                timeEl.style.color = textColor;
-                timeEl.style.textShadow = "none";
-              }
-            }
-          }}
-        />
-        </div>
+        <main className="calendar-main" aria-label="Calendar workspace" aria-busy={eventsLoading}>
+          <div className="calendar-toolbar">
+            <div className="toolbar-leading">
+              <button
+                type="button"
+                className="rail-toggle"
+                aria-expanded={showPlanning}
+                onClick={() => setShowPlanning(!showPlanning)}
+              >
+                Tasks
+              </button>
+              <div className="date-navigation" aria-label="Calendar date navigation">
+                <button type="button" onClick={() => calendarRef.current?.getApi().prev()} aria-label="Previous period">‹</button>
+                <button type="button" className="today-button" onClick={() => calendarRef.current?.getApi().today()}>Today</button>
+                <button type="button" onClick={() => calendarRef.current?.getApi().next()} aria-label="Next period">›</button>
+              </div>
+              <h2 className="calendar-title">{currentTitle || 'This week'}</h2>
+            </div>
+
+            <div className="toolbar-trailing">
+              {eventsLoading && <span className="calendar-sync" role="status">Updating</span>}
+              <div className="view-switch" role="tablist" aria-label="Calendar view">
+                {[
+                  ['timeGridDay', 'Day'],
+                  ['timeGridWeek', 'Week'],
+                  ['dayGridMonth', 'Month'],
+                ].map(([view, label]) => (
+                  <button
+                    key={view}
+                    type="button"
+                    role="tab"
+                    aria-selected={currentView === view}
+                    onClick={() => changeCalendarView(view)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <button type="button" className="toolbar-action" onClick={() => openForm(EVENT_TYPES.FIXED)}>Event</button>
+              <button type="button" className="toolbar-action recurring-action" onClick={() => openForm(EVENT_TYPES.RECURRING)}>Repeat</button>
+              <button type="button" className="toolbar-action primary-action" onClick={() => openForm(EVENT_TYPES.FLOATING)}>Task</button>
+              <button type="button" className="toolbar-action plan-action" onClick={() => setShowPlanning(true)}>Plan</button>
+              <button type="button" className="toolbar-action utility-action" onClick={() => setShowSearch(true)} title="Search (Ctrl+K)">Search</button>
+              <button
+                type="button"
+                className="toolbar-action utility-action"
+                onClick={handleUndo}
+                disabled={!canUndo || isUndoing}
+                title={canUndo ? 'Undo last action (Ctrl+Z)' : 'No action to undo'}
+              >
+                Undo
+              </button>
+              <button type="button" className="toolbar-action utility-action settings-action" onClick={() => setShowSettings(true)}>Settings</button>
+              <details className="more-menu">
+                <summary className="toolbar-action">More</summary>
+                <div className="more-menu-items">
+                  <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
+                  <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Insights</button>
+                  <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Guide</button>
+                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(() => openForm(EVENT_TYPES.RECURRING))}>Repeat</button>
+                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(() => setShowSearch(true))}>Search</button>
+                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(handleUndo)} disabled={!canUndo || isUndoing}>Undo</button>
+                  <button type="button" className="mobile-menu-action settings-menu-action" onClick={runMoreAction(() => setShowSettings(true))}>Settings</button>
+                </div>
+              </details>
+            </div>
+          </div>
+
+          {(eventsError || preferencesError) && (
+            <div className="calendar-error" role="alert">
+              {eventsError && <span>Events could not be loaded.</span>}
+              {preferencesError && <span>Preferences could not be loaded.</span>}
+              <button type="button" onClick={() => {
+                fetchEvents();
+              }}>Retry</button>
+            </div>
+          )}
+
+          <div className="calendar">
+            <FullCalendar
+              ref={calendarRef}
+              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, monarchTheme]}
+              initialView={initialView}
+              firstDay={1}
+              allDaySlot={false}
+              headerToolbar={false}
+              scrollTime="07:00:00"
+              slotMinTime="07:00:00"
+              slotMaxTime="21:00:00"
+              slotDuration="00:30:00"
+              nowIndicator={true}
+              events={modifiedEvents}
+              datesSet={handleViewChange}
+              eventDidMount={({ event, el }) => {
+                const type = event.extendedProps.type;
+                const className = type === 'floating'
+                  ? 'event-flexible'
+                  : type === 'recurring' || type === 'recurring_instance'
+                    ? 'event-recurring'
+                    : 'event-fixed';
+                el.classList.add(className);
+                if (event.extendedProps.locked) el.classList.add('event-locked');
+              }}
+              editable={true}
+              selectable={true}
+              height="100%"
+              eventClick={handleEventClick}
+              eventDrop={handleEventDrop}
+              eventTimeFormat={TIME_FORMAT}
+              eventOverlap={false}
+              slotEventOverlap={false}
+            />
+          </div>
+        </main>
       </div>
 
       {/* User Guide Modal */}
