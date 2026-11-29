@@ -7,11 +7,11 @@ function App() {
   return (
     <div className="App">
       <header className="App-header">
-        <img src={logo} alt="Tempora Logo" className="app-logo" />
-        <div>
+        <div className="brand">
+          <img src={logo} alt="" className="app-logo" />
           <h1>Tempora</h1>
-          <p>Plan the week</p>
         </div>
+        <div className="workspace-context">Calendar</div>
       </header>
       <Calendar />
     </div>

@@ -1,29 +1,29 @@
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700;800&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=Manrope:wght@600;700&display=swap');
 
 :root {
   /* Dark Theme - Neutral Grey with Blue/Green Accents */
-  --background-primary: #1a1d23;        /* Dark blue-grey background */
-  --background-secondary: #252930;      /* Medium grey for cards/panels */
-  --background-tertiary: #2f3640;       /* Lighter grey accents */
+  --background-primary: #171a1f;
+  --background-secondary: #20242a;
+  --background-tertiary: #292e35;
   
   /* Text Colors - Inverted for dark theme */
-  --text-primary: #e8ecf1;              /* Soft off-white (matches original light theme) */
-  --text-secondary: #b0bac5;            /* Light grey for body */
-  --text-tertiary: #999999;             /* Medium grey for subtle text */
+  --text-primary: #f2f4f6;
+  --text-secondary: #adb5bf;
+  --text-tertiary: #7f8791;
   --text-inverse: #ffffff;              /* White text on colored backgrounds */
   
   /* Accent Colors - Elegant Blue-Green theme */
-  --accent-primary: #4a90a4;            /* Elegant blue-green for primary actions */
-  --accent-primary-hover: #3a7a8d;      /* Darker blue-green on hover */
-  --accent-secondary: #5da5b8;          /* Lighter blue-green */
-  --accent-success: #5ba3b7;            /* Bright blue-green for success */
+  --accent-primary: #70a99b;
+  --accent-primary-hover: #82b7a9;
+  --accent-secondary: #88aaa3;
+  --accent-success: #70a99b;
   --accent-success-hover: #4a8fa3;      /* Darker bright blue-green */
   --accent-warning: #d4a574;            /* Keep muted gold (priority medium) */
   --accent-danger: #c77c7c;             /* Keep muted red (priority high) */
   
   /* Border & Divider Colors - Dark theme borders */
-  --border-light: #464646;              /* Medium grey borders */
-  --border-medium: #5a5a5a;             /* Lighter grey borders */
+  --border-light: #343941;
+  --border-medium: #464d56;
   --border-dark: #707070;               /* Even lighter borders */
   
   /* Shadow Colors - Darker shadows for depth */
@@ -47,12 +47,12 @@
   text-align: center;
   background-color: var(--background-primary);
   color: var(--text-primary);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
 h1 {
   margin: 12px 0;
-  font-family: 'Montserrat', sans-serif;
+  font-family: 'Manrope', 'DM Sans', sans-serif;
   font-weight: 700;
   font-size: 1.5em;
   color: var(--text-primary);
@@ -67,17 +67,31 @@ h1 {
 .App-header {
   display: flex;
   align-items: center;
-  min-height: 64px;
-  padding: 8px 24px;
+  justify-content: space-between;
+  height: 56px;
+  box-sizing: border-box;
+  padding: 0 18px;
   border-bottom: 1px solid var(--border-light);
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.workspace-context {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
 .app-logo {
-  height: 40px;
-  width: 40px;
+  height: 32px;
+  width: 32px;
   object-fit: cover;
-  border-radius: 10px;
-  margin-right: 12px;
+  border-radius: 8px;
+  margin: 0;
 }
 
 .App-header h1 {

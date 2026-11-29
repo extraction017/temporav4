@@ -458,13 +458,13 @@ const Calendar = () => {
       <div className="top-controls">
         <div className="event-buttons">
           <button onClick={() => openForm(EVENT_TYPES.FIXED)}>
-            Fixed
+            + Fixed
           </button>
           <button onClick={() => openForm(EVENT_TYPES.RECURRING)}>
-            Recurring
+            + Recurring
           </button>
           <button onClick={() => openForm(EVENT_TYPES.FLOATING)}>
-            Task
+            + Task
           </button>
         </div>
         
@@ -554,13 +554,7 @@ const Calendar = () => {
                 return `rgb(${r}, ${g}, ${b})`;
               };
               
-              const isMonthView = info.el.classList.contains('fc-daygrid-event');
-              
-              if (isMonthView) {
-                info.el.style.boxShadow = `0 0 8px ${bgColor}60, 0 0 15px ${bgColor}30`;
-              } else {
-                info.el.style.boxShadow = `0 0 12px ${bgColor}70, 0 0 20px ${bgColor}35`;
-              }
+              info.el.style.boxShadow = "none";
               
               const borderColor = lightenColor(bgColor, 0.5);
               const textColor = lightenColor(bgColor, 0.65);
@@ -570,13 +564,13 @@ const Calendar = () => {
               const titleEl = info.el.querySelector('.fc-event-title');
               if (titleEl) {
                 titleEl.style.color = textColor;
-                titleEl.style.textShadow = `0 0 8px ${bgColor}`;
+                titleEl.style.textShadow = "none";
               }
               
               const timeEl = info.el.querySelector('.fc-event-time');
               if (timeEl) {
                 timeEl.style.color = textColor;
-                timeEl.style.textShadow = `0 0 6px ${bgColor}`;
+                timeEl.style.textShadow = "none";
               }
             }
           }}

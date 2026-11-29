@@ -1,11 +1,11 @@
 .planning-panel {
-  width: 300px;
-  flex: 0 0 300px;
+  width: 320px;
+  flex: 0 0 320px;
   height: 100%;
-  padding: 18px;
+  padding: 16px;
   overflow-y: auto;
-  border-right: 1px solid #303746;
-  background: #20252d;
+  border-right: 1px solid #343941;
+  background: #1d2127;
   text-align: left;
 }
 
@@ -24,14 +24,13 @@
 }
 
 .planning-header h2 {
-  font-size: 20px;
+  font-size: 18px;
 }
 
 .planning-kicker {
-  color: #9aa6b5;
+  color: #8e99a5;
   font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
+  margin-bottom: 3px;
 }
 
 .icon-button {
@@ -188,4 +187,28 @@
   margin-top: 16px;
   padding-top: 12px;
   border-top: 1px solid #303746;
+}
+
+@media (max-width: 900px) {
+  .planning-panel {
+    position: absolute;
+    z-index: 20;
+    left: 0;
+    top: 106px;
+    bottom: 0;
+    width: min(320px, calc(100vw - 32px));
+    flex-basis: auto;
+    box-shadow: 12px 0 32px rgba(0, 0, 0, 0.28);
+  }
+}
+
+@media (max-width: 640px) {
+  .planning-panel {
+    top: 106px;
+    width: calc(100vw - 24px);
+  }
+
+  .top-controls {
+    overflow-x: auto;
+  }
 }
