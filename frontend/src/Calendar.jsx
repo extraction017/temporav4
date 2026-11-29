@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import FullCalendar from "@fullcalendar/react";
-import dayGridPlugin from "@fullcalendar/daygrid";
-import timeGridPlugin from "@fullcalendar/timegrid";
-import interactionPlugin from "@fullcalendar/interaction";
+import dayGridPlugin from "@fullcalendar/react/daygrid";
+import timeGridPlugin from "@fullcalendar/react/timegrid";
+import interactionPlugin from "@fullcalendar/react/interaction";
 import axios from "axios";
 import toast from 'react-hot-toast';
 import { Chart as ChartJS, ArcElement, BarElement, Tooltip, Legend } from 'chart.js';
@@ -26,6 +26,7 @@ import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
 import LoadingSpinner from './components/LoadingSpinner';
 import EventSearch from './components/EventSearch';
+import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
 import RecurringEventForm from './components/EventForms/RecurringEventForm';
 import FloatingEventForm from './components/EventForms/FloatingEventForm';
@@ -114,6 +115,7 @@ const Calendar = () => {
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
+  const [showPlanning, setShowPlanning] = useState(true);
   const [contextMenu, setContextMenu] = useState({
     visible: false,
     x: 0,
@@ -456,42 +458,30 @@ const Calendar = () => {
       <div className="top-controls">
         <div className="event-buttons">
           <button onClick={() => openForm(EVENT_TYPES.FIXED)}>
-            📌 Fixed
+            Fixed
           </button>
           <button onClick={() => openForm(EVENT_TYPES.RECURRING)}>
-            🔄 Recurring
+            Recurring
           </button>
           <button onClick={() => openForm(EVENT_TYPES.FLOATING)}>
-            ⏱️ Floating
+            Task
           </button>
         </div>
         
         <div className="utility-buttons">
-          <button 
-            onClick={handleUndo} 
+          <button onClick={() => setShowPlanning(true)} className="utility-button">
+            Plan
+          </button>
+          <button
+            onClick={handleUndo}
             className={`utility-button ${canUndo ? '' : 'disabled'}`}
             disabled={!canUndo || isUndoing}
             title={canUndo ? 'Undo last action (Ctrl+Z)' : 'No action to undo'}
           >
-            {isUndoing ? '⏳' : '↶'} Undo
-          </button>
-          <button onClick={() => openForm('reschedule')} className="utility-button">
-            ⚖️ Balance
-          </button>
-          <button onClick={() => setShowTemplates(true)} className="utility-button">
-            📚 Templates
-          </button>
-          <button onClick={() => setShowSearch(true)} className="utility-button">
-            🔍 Search
-          </button>
-          <button onClick={() => fetchStatistics(0)} className="utility-button">
-            📊 Analytics
-          </button>
-          <button onClick={() => setGuideOpen(true)} className="utility-button">
-            ❓ Guide
+            Undo
           </button>
           <button onClick={() => setShowSettings(true)} className="utility-button">
-            ⚙️ Settings
+            Settings
           </button>
         </div>
       </div>
@@ -510,8 +500,15 @@ const Calendar = () => {
       {/* Form Section */}
       {renderForm()}
 
-      {/* Calendar */}
-      <div className="calendar">
+      {/* Calendar workspace */}
+      <div className="calendar-workspace">
+        <PlanningPanel
+          events={events}
+          open={showPlanning}
+          onClose={() => setShowPlanning(false)}
+          onRefresh={fetchEvents}
+        />
+        <div className="calendar">
         <FullCalendar
           ref={calendarRef}
           plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
@@ -532,7 +529,6 @@ const Calendar = () => {
           eventClick={handleEventClick}
           eventDrop={handleEventDrop}
           eventTimeFormat={TIME_FORMAT}
-          slotLabelFormat={TIME_FORMAT}
           eventOverlap={false}
           slotEventOverlap={false}
           eventDidMount={(info) => {
@@ -585,6 +581,7 @@ const Calendar = () => {
             }
           }}
         />
+        </div>
       </div>
 
       {/* User Guide Modal */}

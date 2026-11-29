@@ -1,0 +1,151 @@
+from datetime import datetime, timedelta
+
+import planning_engine
+from scheduling.floating_handler import handle_floating_event
+
+
+class MockDatabase:
+    def __init__(self, events):
+        self.events = events
+
+    def get_all_events(self):
+        return self.events
+
+    def get_user_preferences(self):
+        return {
+            "sleep_start": "23:00",
+            "sleep_end": "07:00",
+            "work_start": "09:00",
+            "work_end": "18:00",
+            "round_to_minutes": 15,
+        }
+
+
+def test_planning_prefers_free_work_time(monkeypatch):
+    now = datetime.now().replace(second=0, microsecond=0)
+    anchor_start = now.replace(hour=10, minute=0)
+    deadline = (now + timedelta(days=2)).replace(hour=17, minute=0)
+    task = {
+        "id": 2,
+        "title": "Write proposal",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": (now + timedelta(hours=1)).isoformat(),
+        "end": (now + timedelta(hours=2)).isoformat(),
+        "earliest_start": now.isoformat(),
+        "deadline": deadline.isoformat(),
+        "duration": 60,
+        "preferred_time": {"enabled": False},
+    }
+    anchor = {
+        "id": 1,
+        "title": "Meeting",
+        "type": "event",
+        "category": "Meeting",
+        "priority": "high",
+        "start": anchor_start.isoformat(),
+        "end": (anchor_start + timedelta(hours=1)).isoformat(),
+    }
+
+    monkeypatch.setattr(planning_engine, "db", MockDatabase([anchor, task]))
+    result = planning_engine.plan_tasks(7)
+
+    assert result["task_count"] == 1
+    assert result["infeasible"] == []
+    if result["moves"]:
+        move = result["moves"][0]
+        move_start = datetime.fromisoformat(move["new_start"])
+        move_end = datetime.fromisoformat(move["new_end"])
+        assert move_end - move_start == timedelta(hours=1)
+        assert not (move_start < anchor_start + timedelta(hours=1) and move_end > anchor_start)
+
+
+def test_planning_reports_infeasible_when_deadline_is_full(monkeypatch):
+    now = datetime.now().replace(second=0, microsecond=0)
+    deadline = now.replace(hour=18, minute=0)
+    if deadline <= now:
+        deadline += timedelta(days=1)
+
+    anchors = []
+    current = now.replace(hour=9, minute=0)
+    if current < now:
+        current += timedelta(days=1)
+    while current + timedelta(minutes=30) <= deadline:
+        anchors.append({
+            "id": len(anchors) + 1,
+            "title": "Blocked",
+            "type": "event",
+            "category": "Meeting",
+            "priority": "high",
+            "start": current.isoformat(),
+            "end": (current + timedelta(minutes=30)).isoformat(),
+        })
+        current += timedelta(minutes=30)
+
+    task = {
+        "id": 100,
+        "title": "Impossible task",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": now.isoformat(),
+        "end": (now + timedelta(hours=2)).isoformat(),
+        "earliest_start": now.isoformat(),
+        "deadline": deadline.isoformat(),
+        "duration": 120,
+        "preferred_time": {"enabled": False},
+    }
+
+    monkeypatch.setattr(planning_engine, "db", MockDatabase(anchors + [task]))
+    result = planning_engine.plan_tasks(7)
+
+    assert result["task_count"] == 1
+    assert result["infeasible"]
+
+
+def test_floating_task_never_moves_outside_work_hours(monkeypatch):
+    now = datetime.now().replace(second=0, microsecond=0)
+    earliest = now.replace(hour=19, minute=0)
+    if earliest <= now:
+        earliest += timedelta(days=1)
+    deadline = earliest.replace(hour=18, minute=0) + timedelta(days=2)
+
+    class FloatingDatabase:
+        def get_user_preferences(self):
+            return {
+                "sleep_start": "23:00",
+                "sleep_end": "07:00",
+                "work_start": "09:00",
+                "work_end": "18:00",
+                "round_to_minutes": 15,
+            }
+
+        def check_conflicts(self, start, end):
+            return False
+
+        def get_all_events(self):
+            return []
+
+        def create_event(self, event):
+            self.created = event
+            return event
+
+    mock_db = FloatingDatabase()
+    monkeypatch.setattr("scheduling.floating_handler.db", mock_db)
+
+    data = {
+        "title": "Evening-safe task",
+        "priority": "medium",
+        "duration": "60",
+        "earliest_start": earliest.isoformat(),
+        "deadline": deadline.isoformat(),
+        "preferred_time": {"enabled": False},
+    }
+    new_event = {"title": "Evening-safe task", "category": "Work", "type": "floating"}
+
+    assert handle_floating_event(data, new_event)
+    start = datetime.fromisoformat(new_event["start"])
+    end = datetime.fromisoformat(new_event["end"])
+    assert start.time() >= datetime.strptime("09:00", "%H:%M").time()
+    assert end.time() <= datetime.strptime("18:00", "%H:%M").time()

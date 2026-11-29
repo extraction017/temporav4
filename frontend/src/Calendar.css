@@ -156,13 +156,29 @@ a.fc-event.fc-daygrid-event[href]:visited {
 }
 
 .calendar-container {
-  padding: 0px;
-  max-width: 1320px;
+  padding: 0;
+  max-width: none;
   margin: 0 auto;
   height: calc(100vh - 82px);
   display: flex;
   flex-direction: column;
   font-family: 'Inter', sans-serif;
+}
+
+.calendar-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid #303746;
+}
+
+.calendar-workspace > .calendar {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 12px 16px 0;
+  box-sizing: border-box;
 }
 
 .top-controls {

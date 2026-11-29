@@ -1,0 +1,146 @@
+.planning-panel {
+  width: 300px;
+  flex: 0 0 300px;
+  height: 100%;
+  padding: 18px;
+  overflow-y: auto;
+  border-right: 1px solid #303746;
+  background: #20252d;
+  text-align: left;
+}
+
+.planning-header,
+.section-heading,
+.quick-task-fields {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.planning-header h2,
+.planning-header p {
+  margin: 0;
+}
+
+.planning-header h2 {
+  font-size: 20px;
+}
+
+.planning-kicker {
+  color: #9aa6b5;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+}
+
+.icon-button {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  background: transparent;
+  color: #dfe5ec;
+  border: 1px solid #3a424f;
+}
+
+.quick-task {
+  display: grid;
+  gap: 8px;
+  margin: 18px 0;
+  padding-bottom: 18px;
+  border-bottom: 1px solid #303746;
+}
+
+.quick-task label,
+.quick-task-fields label {
+  color: #aab4c2;
+  font-size: 12px;
+}
+
+.quick-task input,
+.quick-task select {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid #3a424f;
+  border-radius: 7px;
+  background: #171b21;
+  color: #edf2f7;
+  padding: 9px 10px;
+  font: inherit;
+}
+
+.quick-task-fields label {
+  display: grid;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+
+.primary-action,
+.apply-action {
+  width: 100%;
+  background: #65aebd;
+  color: #102229;
+  box-shadow: none;
+}
+
+.section-heading {
+  color: #aab4c2;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.section-heading button {
+  padding: 4px 8px;
+  background: transparent;
+  color: #65aebd;
+  border: 1px solid #3a424f;
+  box-shadow: none;
+}
+
+.task-row,
+.move-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 0;
+  border-bottom: 1px solid #2d3440;
+}
+
+.task-row strong,
+.task-row small,
+.move-row strong,
+.move-row span {
+  display: block;
+}
+
+.task-row small,
+.move-row span {
+  color: #9aa6b5;
+  margin-top: 3px;
+  font-size: 11px;
+}
+
+.task-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: #65aebd;
+}
+
+.task-dot.high { background: #c58ab0; }
+.task-dot.low { background: #78c3a8; }
+
+.empty-state,
+.plan-status {
+  color: #9aa6b5;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.plan-preview {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #303746;
+}
