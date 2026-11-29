@@ -3,7 +3,7 @@
  * Manages undo functionality with 5-minute window
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 
@@ -27,7 +27,7 @@ export const useUndo = (onSuccess) => {
         setCanUndo(false);
         setLastOperation(null);
       }
-    } catch (error) {
+    } catch {
       setCanUndo(false);
       setLastOperation(null);
     }

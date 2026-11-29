@@ -408,8 +408,7 @@ class DatabaseManager:
     def check_conflicts(self, start_time, end_time, exclude_id=None):
         """
         Check if a time slot conflicts with existing events.
-        Uses indexed query with future-only filter for optimal performance.
-        Only checks events that haven't ended yet (past events can't conflict).
+        Uses half-open interval boundaries: adjacent events do not conflict.
         
         Args:
             start_time: ISO format datetime string
@@ -419,12 +418,11 @@ class DatabaseManager:
         Returns:
             True if conflict exists, False if slot is free
         """
-        # Future-only optimization: only check events that end after now
+        # SQLite stores ISO local timestamps, so compare the intervals directly.
         query = """
             SELECT COUNT(*) as count FROM events
             WHERE start_time < ? 
             AND end_time > ?
-            AND end_time >= datetime('now')
         """
         params = [end_time, start_time]
         

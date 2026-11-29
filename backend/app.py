@@ -38,7 +38,7 @@ app = Flask(__name__)
 # Allows frontend (running on port 5173/5174) to communicate with backend (port 5000)
 # Without this, browsers block the connection for security reasons
 CORS(app, 
-     origins=["http://localhost:5173", "http://localhost:5174"], 
+     origins=["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173"], 
      supports_credentials=True, 
      methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], 
      allow_headers=["Content-Type", "Authorization"])
@@ -52,7 +52,7 @@ def apply_cors_headers(response):
     This guarantees headers are always present so frontend can read error messages.
     """
     origin = request.headers.get('Origin')
-    if origin in ['http://localhost:5173', 'http://localhost:5174']:
+    if origin in ['http://localhost:5173', 'http://localhost:5174', 'http://127.0.0.1:5173']:
         response.headers['Access-Control-Allow-Origin'] = origin
     response.headers.setdefault('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
     response.headers.setdefault('Access-Control-Allow-Headers', 'Content-Type, Authorization')

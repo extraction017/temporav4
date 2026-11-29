@@ -1,8 +1,6 @@
 import React from "react";
 import "./App.css";
 import Calendar from "./Calendar.jsx";
-import Weather from "./Weather.jsx";
-import Clock from "./Clock.jsx";
 import logo from "/tempora_logo.jpg";
 
 function App() {
@@ -10,9 +8,10 @@ function App() {
     <div className="App">
       <header className="App-header">
         <img src={logo} alt="Tempora Logo" className="app-logo" />
-        <h1>Tempora</h1>
-        <Clock />
-        <Weather />
+        <div>
+          <h1>Tempora</h1>
+          <p>Plan the week</p>
+        </div>
       </header>
       <Calendar />
     </div>

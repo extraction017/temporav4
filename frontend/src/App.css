@@ -1,3 +1,5 @@
+@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700;800&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
 :root {
   /* Dark Theme - Neutral Grey with Blue/Green Accents */
   --background-primary: #1a1d23;        /* Dark blue-grey background */
@@ -41,9 +43,6 @@
   --button-hover: var(--accent-primary-hover);
 }
 
-/* Import fonts: Montserrat for headings, Inter for body text, JetBrains Mono for times */
-@import url('https://fonts.googleapis.com/css2?family=Montserrat:wght@300;400;500;600;700;800&family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
-
 .App {
   text-align: center;
   background-color: var(--background-primary);
@@ -68,13 +67,30 @@ h1 {
 .App-header {
   display: flex;
   align-items: center;
-  padding: 8px 10px;
-  margin-bottom: -15px;
+  min-height: 64px;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border-light);
 }
 
 .app-logo {
-  height: 3.5em; 
-  margin-right: 15px;
+  height: 40px;
+  width: 40px;
+  object-fit: cover;
+  border-radius: 10px;
+  margin-right: 12px;
+}
+
+.App-header h1 {
+  margin: 0;
+  font-size: 18px;
+  text-align: left;
+}
+
+.App-header p {
+  margin: 2px 0 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  text-align: left;
 }
 
 .weather {

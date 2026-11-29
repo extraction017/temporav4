@@ -19,8 +19,6 @@ import { useUndo } from './hooks/useUndo';
 
 // Components
 import Analytics from './components/Analytics';
-import HealthScore from './components/HealthScore';
-import ProductivityScore from './components/ProductivityScore';
 import GuideModal from './components/GuideModal';
 import TemplateLibrary from './components/TemplateLibrary';
 import EventContextMenu from './components/EventContextMenu';
@@ -28,7 +26,6 @@ import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
 import LoadingSpinner from './components/LoadingSpinner';
 import EventSearch from './components/EventSearch';
-import TestDataGenerator from './components/TestDataGenerator';
 import FixedEventForm from './components/EventForms/FixedEventForm';
 import RecurringEventForm from './components/EventForms/RecurringEventForm';
 import FloatingEventForm from './components/EventForms/FloatingEventForm';
@@ -61,7 +58,7 @@ const Calendar = () => {
     updatePreference
   } = usePreferences();
 
-  const { canUndo, isUndoing, performUndo, trackOperation } = useUndo(() => {
+  const { canUndo, isUndoing, performUndo } = useUndo(() => {
     fetchEvents(); // Refresh events after undo
   });
 
@@ -105,9 +102,6 @@ const Calendar = () => {
     'Escape': () => {
       if (activeForm) resetForm();
       else if (showSearch) setShowSearch(false);
-      else if (showStatistics) setShowStatistics(false);
-      else if (healthScoreOpen) setHealthScoreOpen(false);
-      else if (productivityScoreOpen) setProductivityScoreOpen(false);
       else if (guideOpen) setGuideOpen(false);
       else if (showSettings) setShowSettings(false);
     }
@@ -115,14 +109,11 @@ const Calendar = () => {
 
   // ===== Local State =====
   const [statistics, setStatistics] = useState(null);
-  const [healthScoreOpen, setHealthScoreOpen] = useState(false);
-  const [productivityScoreOpen, setProductivityScoreOpen] = useState(false);
   const [weekOffset, setWeekOffset] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
-  const [filteredEvents, setFilteredEvents] = useState([]);
   const [contextMenu, setContextMenu] = useState({
     visible: false,
     x: 0,
@@ -347,21 +338,6 @@ const Calendar = () => {
     });
   }, [events, currentView]);
 
-  const renderEventContent = (eventInfo) => {
-    return (
-      <div className="fc-event-dot-container">
-        <div 
-          className="fc-event-dot" 
-          style={{ backgroundColor: eventInfo.event.backgroundColor || eventInfo.event.color }}
-        />
-        <div className="fc-event-title">
-          {eventInfo.timeText && <span className="fc-event-time">{eventInfo.timeText}</span>}
-          <span>{eventInfo.event.title}</span>
-        </div>
-      </div>
-    );
-  };
-
   // ===== Render Form Based on Active Type =====
   const renderForm = () => {
     if (!activeForm) return null;
@@ -469,10 +445,9 @@ const Calendar = () => {
       {/* Event Search */}
       {showSearch && (
         <EventSearch
-          onSearchResults={setFilteredEvents}
+          onSearchResults={() => {}}
           onClose={() => {
             setShowSearch(false);
-            setFilteredEvents([]);
           }}
         />
       )}
@@ -515,12 +490,6 @@ const Calendar = () => {
           <button onClick={() => setGuideOpen(true)} className="utility-button">
             ❓ Guide
           </button>
-          <button onClick={() => setHealthScoreOpen(true)} className="utility-button">
-            💚 Health
-          </button>
-          <button onClick={() => setProductivityScoreOpen(true)} className="utility-button">
-            ⚡ Productivity
-          </button>
           <button onClick={() => setShowSettings(true)} className="utility-button">
             ⚙️ Settings
           </button>
@@ -536,19 +505,6 @@ const Calendar = () => {
         }}
         onWeekChange={handleWeekNavigation}
         weekOffset={weekOffset}
-      />
-
-      {/* Score Modals */}
-      <HealthScore 
-        isOpen={healthScoreOpen}
-        onClose={() => setHealthScoreOpen(false)}
-        onEventsChange={fetchEvents}
-      />
-
-      <ProductivityScore 
-        isOpen={productivityScoreOpen}
-        onClose={() => setProductivityScoreOpen(false)}
-        onEventsChange={fetchEvents}
       />
 
       {/* Form Section */}
@@ -657,8 +613,6 @@ const Calendar = () => {
         />
       )}
 
-      {/* Test Data Generator (Dev Tool) */}
-      <TestDataGenerator />
     </div>
   );
 };

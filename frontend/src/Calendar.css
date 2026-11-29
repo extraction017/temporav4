@@ -157,9 +157,9 @@ a.fc-event.fc-daygrid-event[href]:visited {
 
 .calendar-container {
   padding: 0px;
-  max-width: 1200px;
+  max-width: 1320px;
   margin: 0 auto;
-  height: calc(100vh - 120px);
+  height: calc(100vh - 82px);
   display: flex;
   flex-direction: column;
   font-family: 'Inter', sans-serif;
@@ -168,20 +168,22 @@ a.fc-event.fc-daygrid-event[href]:visited {
 .top-controls {
   display: flex;
   justify-content: space-between;
-  align-items: start;
-  margin-bottom: 0px;
-  gap: 20px;
+  align-items: center;
+  margin: 12px 16px;
+  gap: 12px;
 }
 
 .event-buttons {
   display: flex;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .utility-buttons {
   display: flex;
-  gap: 10px;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 button {

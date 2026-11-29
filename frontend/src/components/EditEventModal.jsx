@@ -32,13 +32,10 @@ const EditEventModal = ({
   categoryOptions,
   onEventsChange
 }) => {
-  if (!editingEvent) return null;
-
   const [showTemplateName, setShowTemplateName] = useState(false);
   const [templateName, setTemplateName] = useState('');
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [showScopeDialog, setShowScopeDialog] = useState(false);
-  const [pendingSubmitEvent, setPendingSubmitEvent] = useState(null);
   
   // Check if this is a recurring event
   const isRecurring = editingEvent.type === 'recurring' || editingEvent.type === 'recurring_instance';
@@ -48,6 +45,8 @@ const EditEventModal = ({
     formData,
     editingEvent?.id
   );
+
+  if (!editingEvent) return null;
 
   const handleSaveAsTemplate = async () => {
     if (!templateName.trim()) {
@@ -94,7 +93,6 @@ const EditEventModal = ({
     
     // If recurring event, show scope dialog first
     if (isRecurring) {
-      setPendingSubmitEvent(e);
       setShowScopeDialog(true);
     } else {
       // Regular event, submit directly
@@ -106,12 +104,6 @@ const EditEventModal = ({
     setShowScopeDialog(false);
     
     // Create modified event with scope parameter
-    const modifiedEvent = {
-      ...pendingSubmitEvent,
-      preventDefault: () => {},
-      scope: scope  // Add scope to event
-    };
-    
     // Call the original submit handler with the scope
     try {
       // Need to pass scope via formData since handleSubmit expects an event
@@ -138,7 +130,6 @@ const EditEventModal = ({
       toast.error('Failed to update event');
     }
     
-    setPendingSubmitEvent(null);
   };
 
   return (
@@ -148,7 +139,6 @@ const EditEventModal = ({
         onSelect={handleScopeSelect}
         onCancel={() => {
           setShowScopeDialog(false);
-          setPendingSubmitEvent(null);
         }}
       />
       

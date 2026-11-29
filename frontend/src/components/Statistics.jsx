@@ -546,7 +546,7 @@ const Statistics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                         await axios.post(`${API_BASE_URL}/scores/backfill`, { days_back: 30 });
                         toast.success('Historical data backfilled');
                         fetchScoreHistory();
-                      } catch (error) {
+                      } catch {
                         toast.error('Failed to backfill data');
                       }
                     }}

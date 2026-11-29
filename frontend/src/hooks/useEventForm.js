@@ -7,7 +7,8 @@ import {
   DEFAULT_PREFERRED_TIME,
   EVENT_TYPES,
   VALIDATION,
-  TIME_FORMAT
+  TIME_FORMAT,
+  TIME
 } from '../utils/constants';
 import { validateFixedEventDates } from '../utils/eventHelpers';
 
