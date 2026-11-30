@@ -1,21 +1,135 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap');
 
 :root {
   color-scheme: dark;
-  --ink: #17181d;
-  --rail: #202127;
-  --raised: #292a32;
-  --line: #383942;
-  --line-soft: #2b2c33;
-  --paper: #f0eef2;
-  --muted: #a4a1ad;
-  --quiet: #73717b;
-  --lavender: #b6a0f4;
-  --lavender-soft: #392f53;
-  --mint: #78c9aa;
-  --steel: #8797bc;
-  --coral: #e4868b;
-  --warning: #e7ae6d;
+  --canvas: #0f1327;
+  --paper: #171a2f;
+  --surface: #20243a;
+  --surface-raised: #252940;
+  --ink: #f2f1fb;
+  --ink-soft: #c7c8d7;
+  --muted: #9a9daf;
+  --quiet: #77798d;
+  --line: #292d48;
+  --line-strong: #353a56;
+  --cobalt: #6867e8;
+  --cobalt-soft: #292b55;
+  --citrus: #e3b94c;
+  --coral: #df765c;
+  --coral-soft: #3d2725;
+  --jade: #438d78;
+  --jade-soft: #1d372f;
+  --violet: #796ca7;
+  --warning: #aa7a25;
+  --shadow: 0 18px 48px rgba(37, 71, 66, 0.12);
+  --shadow-soft: 0 8px 26px rgba(0, 0, 0, 0.22);
+  --overlay: rgba(5, 7, 18, 0.72);
+  --primary-hover: #514fd0;
+  --control-surface: #20243a;
+  --positive-surface: #1d372f;
+  --warning-surface: #3a3020;
+  --danger-surface: #3d2725;
+  --danger-ink: #f0a08d;
+  --warning-ink: #e7c56e;
+  --selection: #4a466b;
+  --selection-ink: #fff;
+  --fc-page: #0f1327;
+  --fc-muted: #171a2f;
+  --fc-grid: #292d48;
+  --fc-muted-ink: #a3a5b7;
+  --header-surface: #181b31;
+  --rail-surface: #181b31;
+  --view-control: #24283e;
+  --view-selected: #343852;
+  --navigation-active: #262a4a;
+  --navigation-hover: #20243a;
+  --navigation-badge: #2b2f4a;
+  --event-fixed: #514168;
+  --event-recurring: #28576a;
+  --event-flexible: #38456f;
+  --event-ink: #fff;
+  --font-ui: 'DM Sans', 'Segoe UI', sans-serif;
+  --font-display: 'Space Grotesk', 'DM Sans', sans-serif;
+  --background-primary: var(--canvas);
+  --background-secondary: var(--paper);
+  --background-tertiary: var(--surface);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  --text-inverse: #fff;
+  --border-light: var(--line);
+  --border-medium: var(--line-strong);
+  --border-dark: #9fb3aa;
+  --accent-primary: var(--cobalt);
+  --accent-success: var(--jade);
+  --accent-success-hover: #347b67;
+  --accent-danger: var(--coral);
+  --shadow-light: rgba(32, 58, 59, 0.08);
+  --shadow-medium: rgba(32, 58, 59, 0.14);
+  --shadow-heavy: rgba(32, 58, 59, 0.2);
+}
+
+:root[data-theme="light"],
+.App[data-theme="light"] {
+  color-scheme: light;
+  --canvas: #f7f6f2;
+  --paper: #fffefa;
+  --surface: #f0efeb;
+  --surface-raised: #fff;
+  --ink: #24232b;
+  --ink-soft: #514f59;
+  --muted: #716e78;
+  --quiet: #908d96;
+  --line: #e6e3df;
+  --line-strong: #d3d0d0;
+  --cobalt: #6554d9;
+  --cobalt-soft: #efedff;
+  --citrus: #a76c12;
+  --coral: #b94d38;
+  --coral-soft: #fbede8;
+  --jade: #28735d;
+  --jade-soft: #e7f2eb;
+  --violet: #7358bb;
+  --warning: #946516;
+  --shadow: 0 18px 48px rgba(35, 32, 43, 0.12);
+  --shadow-soft: 0 8px 26px rgba(35, 32, 43, 0.1);
+  --overlay: rgba(32, 29, 38, 0.42);
+  --primary-hover: #5141c2;
+  --control-surface: #fff;
+  --positive-surface: #e6f2ec;
+  --warning-surface: #fbf2df;
+  --danger-surface: #fae9e5;
+  --danger-ink: #87392e;
+  --warning-ink: #74520f;
+  --selection: #e3dcff;
+  --selection-ink: #28223b;
+  --fc-page: #fffefa;
+  --fc-muted: #f2f1ed;
+  --fc-grid: #e5e3df;
+  --fc-muted-ink: #686570;
+  --header-surface: #fffefa;
+  --rail-surface: #f0efeb;
+  --view-control: #eeece8;
+  --view-selected: #fffefa;
+  --navigation-active: #eeecfa;
+  --navigation-hover: #f0efeb;
+  --navigation-badge: #e7e4f2;
+  --event-fixed: #fae9e5;
+  --event-recurring: #e6f2ec;
+  --event-flexible: #ecebff;
+  --event-ink: #2b2933;
+  --background-primary: var(--canvas);
+  --background-secondary: var(--paper);
+  --background-tertiary: var(--surface);
+  --text-primary: var(--ink);
+  --text-secondary: var(--muted);
+  --border-light: var(--line);
+  --border-medium: var(--line-strong);
+  --accent-primary: var(--cobalt);
+  --accent-success: var(--jade);
+  --accent-danger: var(--coral);
+  --shadow-light: rgba(35, 32, 43, 0.05);
+  --shadow-medium: rgba(35, 32, 43, 0.09);
+  --shadow-heavy: rgba(35, 32, 43, 0.14);
 }
 
 *,
@@ -36,9 +150,9 @@ body,
 
 body {
   overflow: hidden;
-  background: var(--ink);
-  color: var(--paper);
-  font-family: 'DM Sans', 'Segoe UI', sans-serif;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-ui);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -52,6 +166,7 @@ textarea {
 
 button {
   color: inherit;
+  cursor: pointer;
 }
 
 button:focus-visible,
@@ -59,87 +174,22 @@ input:focus-visible,
 select:focus-visible,
 textarea:focus-visible,
 [tabindex]:focus-visible {
-  outline: 2px solid var(--lavender);
+  outline: 2px solid var(--cobalt);
   outline-offset: 2px;
 }
 
 ::selection {
-  background: #66518d;
-  color: #fff;
+  background: var(--selection);
+  color: var(--selection-ink);
 }
 
 .App {
-  display: flex;
-  width: 100%;
-  height: 100dvh;
-  min-height: 0;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--ink);
-  color: var(--paper);
-}
-
-.App-header {
-  z-index: 4;
-  display: flex;
-  height: 54px;
-  min-height: 54px;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 20px;
-  border-bottom: 1px solid var(--line-soft);
-  background: var(--rail);
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.app-logo {
-  width: 27px;
-  height: 27px;
-  margin: 0;
-  border-radius: 7px;
-  object-fit: cover;
-}
-
-.App-header h1 {
-  margin: 0;
-  color: var(--paper);
-  font-family: 'Manrope', 'DM Sans', sans-serif;
-  font-size: 17px;
-  font-weight: 800;
-  letter-spacing: -0.055em;
-}
-
-.App-header h1 span {
-  color: var(--lavender);
-}
-
-.workspace-context {
-  color: var(--muted);
-  font-size: 12px;
-  letter-spacing: 0.01em;
-}
-
-.fc {
   width: 100%;
   height: 100%;
   min-height: 0;
-}
-
-@media (max-width: 640px) {
-  .App-header {
-    height: 48px;
-    min-height: 48px;
-    padding: 0 12px;
-  }
-
-  .workspace-context {
-    display: none;
-  }
+  overflow: hidden;
+  background: var(--canvas);
+  color: var(--ink);
 }
 
 @media (prefers-reduced-motion: reduce) {

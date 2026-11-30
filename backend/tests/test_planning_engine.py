@@ -63,14 +63,13 @@ def test_planning_prefers_free_work_time(monkeypatch):
 
 def test_planning_reports_infeasible_when_deadline_is_full(monkeypatch):
     now = datetime.now().replace(second=0, microsecond=0)
-    deadline = now.replace(hour=18, minute=0)
-    if deadline <= now:
-        deadline += timedelta(days=1)
+    workday_start = (now + timedelta(days=1)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    deadline = workday_start.replace(hour=18)
 
     anchors = []
-    current = now.replace(hour=9, minute=0)
-    if current < now:
-        current += timedelta(days=1)
+    current = workday_start
     while current + timedelta(minutes=30) <= deadline:
         anchors.append({
             "id": len(anchors) + 1,
@@ -89,9 +88,9 @@ def test_planning_reports_infeasible_when_deadline_is_full(monkeypatch):
         "type": "floating",
         "category": "Work",
         "priority": "high",
-        "start": now.isoformat(),
-        "end": (now + timedelta(hours=2)).isoformat(),
-        "earliest_start": now.isoformat(),
+        "start": workday_start.isoformat(),
+        "end": (workday_start + timedelta(hours=2)).isoformat(),
+        "earliest_start": workday_start.isoformat(),
         "deadline": deadline.isoformat(),
         "duration": 120,
         "preferred_time": {"enabled": False},

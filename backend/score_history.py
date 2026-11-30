@@ -9,11 +9,13 @@ import json
 from typing import Dict, List, Any, Optional
 from health_score import HealthScoreCalculator
 from productivity_score import ProductivityScoreCalculator
-from database import DatabaseManager
+from database import DB_FILE, DatabaseManager
 
-db = DatabaseManager()
+def _resolve_db_path(db_path: Optional[str]) -> str:
+    return db_path or DB_FILE
 
-def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+
+def record_daily_scores(date: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Record health and productivity scores for a specific date.
     If no date provided, records for today.
@@ -28,6 +30,8 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
     if date is None:
         date = datetime.now().strftime('%Y-%m-%d')
     
+    db_path = _resolve_db_path(db_path)
+    database = DatabaseManager(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     
@@ -36,8 +40,8 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
         start_datetime = date + "T00:00:00"
         end_datetime = date + "T23:59:59"
         
-        events = db.get_events_in_range(start_datetime, end_datetime)
-        preferences = db.get_user_preferences()
+        events = database.get_events_in_range(start_datetime, end_datetime)
+        preferences = database.get_user_preferences()
         
         # Calculate scores using the calculators
         health_calculator = HealthScoreCalculator(events, preferences)
@@ -46,21 +50,12 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
         health_data = health_calculator.calculate_score()
         productivity_data = productivity_calculator.calculate_score()
         
-        health_score = health_data['total_score']
-        productivity_score = productivity_data['total_score']
+        health_score = health_data['score']
+        productivity_score = productivity_data['score']
         
         # Store breakdown as JSON
-        health_breakdown = json.dumps({
-            'sleep_respect': health_data.get('sleep_respect_score', 0),
-            'break_quality': health_data.get('break_quality_score', 0),
-            'overwork': health_data.get('overwork_penalty', 0)
-        })
-        
-        productivity_breakdown = json.dumps({
-            'completion': productivity_data.get('completion_score', 0),
-            'priority': productivity_data.get('priority_balance_score', 0),
-            'deep_work': productivity_data.get('deep_work_score', 0)
-        })
+        health_breakdown = json.dumps(health_data.get('breakdown', {}))
+        productivity_breakdown = json.dumps(productivity_data.get('breakdown', {}))
         
         # Insert or update score history
         cursor.execute("""
@@ -90,7 +85,7 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
     finally:
         conn.close()
 
-def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> List[Dict[str, Any]]:
+def get_score_history(days_back: int = 30, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieve historical scores for the specified number of days.
     
@@ -101,7 +96,7 @@ def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Li
     Returns:
         List of score entries with date and scores
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(_resolve_db_path(db_path))
     cursor = conn.cursor()
     
     try:
@@ -133,7 +128,7 @@ def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Li
     finally:
         conn.close()
 
-def backfill_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+def backfill_score_history(days_back: int = 30, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Backfill score history for the past N days.
     Useful for populating historical data after implementing this feature.
@@ -145,6 +140,7 @@ def backfill_score_history(days_back: int = 30, db_path: str = 'scheduling.db') 
     Returns:
         Summary of backfill operation
     """
+    db_path = _resolve_db_path(db_path)
     results = {
         'success_count': 0,
         'error_count': 0,
@@ -164,7 +160,7 @@ def backfill_score_history(days_back: int = 30, db_path: str = 'scheduling.db') 
     return results
 
 def create_goal(goal_type: str, target_value: int, title: str, 
-                target_date: str, description: str = "", db_path: str = 'scheduling.db') -> Dict[str, Any]:
+                target_date: str, description: str = "", db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Create a new goal for health or productivity tracking.
     
@@ -179,7 +175,7 @@ def create_goal(goal_type: str, target_value: int, title: str,
     Returns:
         Dictionary with created goal info
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(_resolve_db_path(db_path))
     cursor = conn.cursor()
     
     try:
@@ -225,7 +221,7 @@ def create_goal(goal_type: str, target_value: int, title: str,
     finally:
         conn.close()
 
-def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[Dict[str, Any]]:
+def get_goals(active_only: bool = True, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieve user goals.
     
@@ -236,7 +232,7 @@ def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[
     Returns:
         List of goals with progress information
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(_resolve_db_path(db_path))
     cursor = conn.cursor()
     
     try:
@@ -286,7 +282,18 @@ def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[
     finally:
         conn.close()
 
-def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+
+def delete_goal(goal_id: int, db_path: Optional[str] = None) -> bool:
+    conn = sqlite3.connect(_resolve_db_path(db_path))
+    try:
+        cursor = conn.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def update_goal_progress(goal_id: int, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Update goal progress based on current scores.
     
@@ -297,7 +304,7 @@ def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[s
     Returns:
         Updated goal information
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(_resolve_db_path(db_path))
     cursor = conn.cursor()
     
     try:

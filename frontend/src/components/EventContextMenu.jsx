@@ -19,40 +19,41 @@ const EventContextMenu = ({
 }) => {
   if (!contextMenu.visible) return null;
 
-  const isRecurring = contextMenu.event?.extendedProps?.type === 'recurring_instance';
+  const isRecurring = ['recurring', 'recurring_instance'].includes(contextMenu.event?.extendedProps?.type);
+  const isLocked = contextMenu.event?.extendedProps?.locked ?? contextMenu.event?.locked;
 
   return (
-    <div 
-      className="context-menu" 
+    <div
+      className="context-menu"
+      role="menu"
+      aria-label={`Actions for ${contextMenu.event?.title || 'event'}`}
       style={{ top: `${contextMenu.y}px`, left: `${contextMenu.x}px` }}
     >
-      <button onClick={onEdit}>
-        ✏️ Edit Event
+      <button type="button" role="menuitem" onClick={onEdit}>
+        Edit event
       </button>
       
-      <button onClick={onLock}>
-        {contextMenu.event?.locked ? '🔓 Unlock Event' : '🔒 Lock Event'}
+      <button type="button" role="menuitem" onClick={onLock}>
+        {isLocked ? 'Unlock event' : 'Lock event'}
       </button>
       
-      {/* Show different delete options for recurring events */}
+      <div className="context-menu-divider" role="separator" />
       {isRecurring ? (
         <>
-          <button onClick={() => onDelete('this_instance')}>
-            🗑️ Delete This Instance
+          <button type="button" role="menuitem" className="context-menu-danger" onClick={() => onDelete('this_instance')}>
+            Delete this occurrence
           </button>
-          <button onClick={() => onDelete('all_future')}>
-            🗑️🔁 Delete This & Future Instances
+          <button type="button" role="menuitem" className="context-menu-danger" onClick={() => onDelete('all_future')}>
+            Delete this and future
           </button>
         </>
       ) : (
-        <button onClick={() => onDelete('default')}>
-          🗑️ Delete Event
+        <button type="button" role="menuitem" className="context-menu-danger" onClick={() => onDelete('default')}>
+          Delete event
         </button>
       )}
-      
-      <button onClick={onClose}>
-        ❌ Cancel
-      </button>
+
+      <button type="button" role="menuitem" onClick={onClose}>Cancel</button>
     </div>
   );
 };

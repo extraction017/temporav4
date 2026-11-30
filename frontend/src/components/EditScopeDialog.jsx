@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import './EditScopeDialog.css';
 
 /**
@@ -10,61 +10,59 @@ import './EditScopeDialog.css';
  * @param {function} onCancel - Callback when user cancels
  */
 const EditScopeDialog = ({ isOpen, onSelect, onCancel }) => {
+  const firstOptionRef = useRef(null);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+
+    firstOptionRef.current?.focus();
+    const handleKeyDown = event => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        onCancel();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isOpen, onCancel]);
+
   if (!isOpen) return null;
 
   return (
     <div className="scope-dialog-overlay" onClick={onCancel}>
-      <div className="scope-dialog-content" onClick={(e) => e.stopPropagation()}>
-        <h3>🔄 Edit Recurring Event</h3>
+      <section
+        className="scope-dialog-content"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="scope-dialog-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 id="scope-dialog-title">Edit repeating event</h3>
         <p className="scope-dialog-description">
-          This is a recurring event. How would you like to apply your changes?
+          Choose which occurrences should receive your changes.
         </p>
 
         <div className="scope-options">
-          <button
-            className="scope-option"
-            onClick={() => onSelect('this')}
-          >
-            <div className="scope-icon">📌</div>
-            <div className="scope-details">
-              <div className="scope-title">Edit This Event Only</div>
-              <div className="scope-description">
-                Changes will only apply to this single occurrence
-              </div>
-            </div>
+          <button ref={firstOptionRef} type="button" className="scope-option" onClick={() => onSelect('this')}>
+            <span className="scope-title">This occurrence</span>
+            <span className="scope-description">Apply changes to this event only.</span>
           </button>
 
-          <button
-            className="scope-option"
-            onClick={() => onSelect('future')}
-          >
-            <div className="scope-icon">➡️</div>
-            <div className="scope-details">
-              <div className="scope-title">Edit This and Future Events</div>
-              <div className="scope-description">
-                Changes will apply to this occurrence and all future occurrences
-              </div>
-            </div>
+          <button type="button" className="scope-option" onClick={() => onSelect('future')}>
+            <span className="scope-title">This and future</span>
+            <span className="scope-description">Apply changes from this occurrence onward.</span>
           </button>
 
-          <button
-            className="scope-option"
-            onClick={() => onSelect('all')}
-          >
-            <div className="scope-icon">🔄</div>
-            <div className="scope-details">
-              <div className="scope-title">Edit All Events in Series</div>
-              <div className="scope-description">
-                Changes will apply to all past, present, and future occurrences
-              </div>
-            </div>
+          <button type="button" className="scope-option" onClick={() => onSelect('all')}>
+            <span className="scope-title">Entire series</span>
+            <span className="scope-description">Apply changes to every occurrence in this series.</span>
           </button>
         </div>
 
-        <button className="cancel-button" onClick={onCancel}>
-          Cancel
-        </button>
-      </div>
+        <button type="button" className="cancel-button" onClick={onCancel}>Cancel</button>
+      </section>
     </div>
   );
 };

@@ -12,20 +12,23 @@ createRoot(document.getElementById('root')).render(
       toastOptions={{
         duration: 3000,
         style: {
-          background: '#363636',
-          color: '#fff',
+          background: 'var(--paper)',
+          color: 'var(--ink)',
+          border: '1px solid var(--line)',
+          borderRadius: '12px',
+          boxShadow: 'var(--shadow-soft)',
         },
         success: {
           duration: 3000,
           iconTheme: {
-            primary: '#4ade80',
+            primary: '#78c9a7',
             secondary: '#fff',
           },
         },
         error: {
           duration: 4000,
           iconTheme: {
-            primary: '#f87171',
+            primary: '#f09579',
             secondary: '#fff',
           },
         },

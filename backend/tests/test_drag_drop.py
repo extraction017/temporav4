@@ -6,14 +6,15 @@ from datetime import datetime, timedelta
 from database import db
 
 
+@pytest.fixture(autouse=True)
+def isolate_database(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "db_path", str(tmp_path / "events.db"))
+    db.init_db()
+
+
 class TestDragAndDrop:
     """Test event drag-and-drop validation"""
-    
-    @classmethod
-    def setup_class(cls):
-        """Initialize database once before all tests"""
-        db.init_db()
-    
+
     def setup_method(self):
         """Clear database before each test"""
         with db.get_connection() as conn:

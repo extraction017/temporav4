@@ -6,9 +6,10 @@ to provide personalized recommendations.
 
 from datetime import datetime, timedelta
 import sqlite3
-from typing import Dict, List, Any, Tuple
+from typing import Dict, List, Any, Optional, Tuple
 from collections import defaultdict
 import statistics
+from database import DB_FILE
 
 def get_time_slot(hour: int) -> str:
     """Convert hour to time slot label"""
@@ -259,7 +260,7 @@ def analyze_meeting_patterns(conn: sqlite3.Connection, days_back: int = 30) -> D
         'insights': insights
     }
 
-def generate_insights(db_path: str = 'scheduling.db', days_back: int = 30) -> Dict[str, Any]:
+def generate_insights(db_path: Optional[str] = None, days_back: int = 30) -> Dict[str, Any]:
     """
     Generate comprehensive insights based on event history.
     
@@ -270,7 +271,7 @@ def generate_insights(db_path: str = 'scheduling.db', days_back: int = 30) -> Di
     Returns:
         Dictionary containing various insights and recommendations
     """
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path or DB_FILE)
     
     try:
         insights = {

@@ -10,6 +10,7 @@ from score_history import (
     backfill_score_history,
     create_goal,
     get_goals,
+    delete_goal as delete_goal_record,
     update_goal_progress
 )
 import traceback
@@ -238,18 +239,8 @@ def delete_goal(goal_id):
         JSON confirmation of deletion
     """
     try:
-        import sqlite3
-        conn = sqlite3.connect('scheduling.db')
-        cursor = conn.cursor()
-        
-        cursor.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
-        
-        if cursor.rowcount == 0:
-            conn.close()
+        if not delete_goal_record(goal_id):
             return jsonify({"error": "Goal not found"}), 404
-        
-        conn.commit()
-        conn.close()
         
         return jsonify({
             'message': 'Goal deleted successfully',

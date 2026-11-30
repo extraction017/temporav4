@@ -107,8 +107,8 @@ const RecurringEventForm = ({
         />
       </div>
       
-      <div style={{ margin: '15px 0' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}>
+      <div className="preferred-time-toggle">
+        <label>
           <input 
             type="checkbox" 
             checked={preferredTimeEnabled}

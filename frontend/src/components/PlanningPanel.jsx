@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../utils/constants';
@@ -12,7 +12,13 @@ const defaultDeadline = () => {
   return new Date(date.getTime() - offset).toISOString().slice(0, 16);
 };
 
-export default function PlanningPanel({ events, open, onClose, onRefresh }) {
+const formatDateTime = value => new Date(value).toLocaleString([], {
+  weekday: 'short',
+  hour: 'numeric',
+  minute: '2-digit',
+});
+
+export default function PlanningPanel({ events, open, onClose, onRefresh, onPreviewChange }) {
   const [title, setTitle] = useState('');
   const [duration, setDuration] = useState(60);
   const [deadline, setDeadline] = useState(defaultDeadline);
@@ -28,27 +34,33 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
     [events],
   );
 
-  useEffect(() => {
-    if (open) {
-      previewPlan();
-    }
-  }, [open, events]);
-
-  const previewPlan = async () => {
+  const previewPlan = useCallback(async () => {
     setLoading(true);
     try {
       const response = await axios.post(`${API_BASE_URL}/planning/preview`, { horizon_days: 14 });
       setPreview(response.data);
+      onPreviewChange(response.data);
       return response.data;
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not evaluate the plan');
+      setPreview(null);
+      onPreviewChange(null);
       return null;
     } finally {
       setLoading(false);
     }
-  };
+  }, [onPreviewChange]);
 
-  const addTask = async (event) => {
+  useEffect(() => {
+    if (open) {
+      void previewPlan();
+    } else {
+      setPreview(null);
+      onPreviewChange(null);
+    }
+  }, [open, events, onPreviewChange, previewPlan]);
+
+  const addTask = async event => {
     event.preventDefault();
     if (!title.trim()) return;
 
@@ -80,7 +92,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
     try {
       await axios.post(`${API_BASE_URL}/planning/apply`, { moves: preview.moves });
       await onRefresh();
-      setPreview(await previewPlan());
+      await previewPlan();
       toast.success('Flexible tasks rescheduled');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not apply plan');
@@ -89,14 +101,14 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
     }
   };
 
-  const startEditing = (task) => {
+  const startEditing = task => {
     setEditingId(task.id);
     setEditTitle(task.title);
     setEditDuration(Number(task.duration || 60));
     setEditDeadline(task.deadline ? task.deadline.slice(0, 16) : defaultDeadline());
   };
 
-  const saveTask = async (event) => {
+  const saveTask = async event => {
     event.preventDefault();
     setLoading(true);
     try {
@@ -131,36 +143,40 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
   if (!open) return null;
 
   return (
-    <aside className="planning-panel" aria-label="Tasks">
-      <div className="planning-header">
+    <aside className="task-lane" aria-label="Flexible tasks and schedule plan">
+      <header className="task-lane-header">
         <div>
-          <h2>Tasks</h2>
-          <span className="task-count">{tasks.length} open</span>
+          <h2>Plan your time</h2>
+          <p>{tasks.length === 0 ? 'Schedule tasks intelligently around your commitments, deadlines and focus time.' : `${tasks.length} task${tasks.length === 1 ? '' : 's'} ready for time`}</p>
         </div>
-        <button type="button" className="icon-button" onClick={onClose} aria-label="Close tasks">×</button>
-      </div>
+        <button type="button" className="lane-close" onClick={onClose} aria-label="Close task lane">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="m4 4 8 8m0-8-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
+      </header>
 
-      <form className="quick-task" onSubmit={addTask}>
-        <label className="visually-hidden" htmlFor="task-title">New task</label>
-        <div className="quick-capture">
-          <input
-            id="task-title"
-            value={title}
-            onChange={event => setTitle(event.target.value)}
-            placeholder="Add a task"
-            autoFocus
-          />
-          <button type="submit" className="capture-button" disabled={loading || !title.trim()} aria-label="Add task">
-            +
-          </button>
-        </div>
-        <details className="task-options">
+      <form className="task-capture" onSubmit={addTask}>
+        <label className="visually-hidden" htmlFor="task-title">New flexible task</label>
+        <input
+          id="task-title"
+          value={title}
+          onChange={event => setTitle(event.target.value)}
+          placeholder="What needs time?"
+          autoFocus
+        />
+        <button type="submit" disabled={loading || !title.trim()} aria-label="Add task">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+          </svg>
+        </button>
+        <details className="task-timing">
           <summary>Set duration and due date</summary>
-          <div className="quick-task-fields">
+          <div className="task-timing-fields">
             <label>
               Duration
               <select value={duration} onChange={event => setDuration(Number(event.target.value))}>
-                <option value={30}>30 min</option>
+                <option value={30}>30 minutes</option>
                 <option value={60}>1 hour</option>
                 <option value={90}>1.5 hours</option>
                 <option value={120}>2 hours</option>
@@ -174,92 +190,152 @@ export default function PlanningPanel({ events, open, onClose, onRefresh }) {
         </details>
       </form>
 
-      <section className="task-list" aria-label="Flexible tasks">
-        <div className="section-heading">
+      <section className="task-queue" aria-label="Unfinished flexible tasks">
+        <div className="lane-section-heading">
           <h3>Flexible work</h3>
-          <button type="button" onClick={previewPlan} disabled={loading}>Review</button>
+          <button type="button" onClick={previewPlan} disabled={loading}>
+            {loading ? 'Checking…' : 'Preview week'}
+          </button>
         </div>
+
         {tasks.length === 0 ? (
-          <p className="empty-state">Nothing waiting. Capture a task to make room for it.</p>
-        ) : tasks.map(task => (
-          editingId === task.id ? (
-            <form className="task-edit" key={task.id} onSubmit={saveTask}>
-              <input value={editTitle} onChange={event => setEditTitle(event.target.value)} aria-label="Task title" />
-              <div className="task-edit-fields">
-                <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))} aria-label="Task duration">
-                  <option value={30}>30m</option>
-                  <option value={60}>1h</option>
-                  <option value={90}>1h 30m</option>
-                  <option value={120}>2h</option>
-                </select>
-                <input type="datetime-local" value={editDeadline} onChange={event => setEditDeadline(event.target.value)} aria-label="Task deadline" />
-              </div>
-              <div className="task-actions">
-                <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
-                <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
-              </div>
-            </form>
-          ) : (
-            <div className="task-row" key={task.id}>
-              <span className={`task-dot ${task.priority || 'medium'}`} aria-hidden="true" />
-              <div className="task-row-content">
-                <strong>{task.title}</strong>
-                <small>
-                  {task.duration ? `${task.duration} min` : 'Flexible'}
-                  {task.deadline && `  Due ${new Date(task.deadline).toLocaleDateString([], { month: 'short', day: 'numeric' })}`}
-                </small>
-                <div className="task-actions">
-                  <button type="button" onClick={() => startEditing(task)}>Edit</button>
-                  <button type="button" onClick={() => removeTask(task, true)}>Complete</button>
-                  <button type="button" onClick={() => removeTask(task)}>Remove</button>
-                </div>
-              </div>
-            </div>
-          )
-        ))}
+          <p className="queue-empty">Your commitments stay fixed. Add a task and Tempora will look for a clear window.</p>
+        ) : (
+          <ul className="task-list">
+            {tasks.map(task => (
+              <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
+                {editingId === task.id ? (
+                  <form className="task-edit" onSubmit={saveTask}>
+                    <label className="visually-hidden" htmlFor={`edit-title-${task.id}`}>Task title</label>
+                    <input
+                      id={`edit-title-${task.id}`}
+                      value={editTitle}
+                      onChange={event => setEditTitle(event.target.value)}
+                    />
+                    <div className="task-edit-fields">
+                      <label>
+                        Duration
+                        <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))}>
+                          <option value={30}>30 min</option>
+                          <option value={60}>1 hour</option>
+                          <option value={90}>1.5 hours</option>
+                          <option value={120}>2 hours</option>
+                        </select>
+                      </label>
+                      <label>
+                        Due
+                        <input
+                          type="datetime-local"
+                          value={editDeadline}
+                          onChange={event => setEditDeadline(event.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="task-edit-actions">
+                      <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
+                      <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="task-complete"
+                      onClick={() => removeTask(task, true)}
+                      aria-label={`Complete ${task.title}`}
+                    >
+                      <svg viewBox="0 0 18 18" aria-hidden="true">
+                        <circle cx="9" cy="9" r="6.5" />
+                        <path d="m6 9 2 2 4-4" />
+                      </svg>
+                    </button>
+                    <div className="task-item-copy">
+                      <strong>{task.title}</strong>
+                      <span>
+                        {task.duration ? `${task.duration} min` : 'Flexible'}
+                        {task.deadline && ` · Due ${new Date(task.deadline).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}`}
+                      </span>
+                    </div>
+                    <details className="task-actions-menu">
+                      <summary aria-label={`Actions for ${task.title}`}>
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <circle cx="3" cy="8" r="1.2" fill="currentColor" />
+                          <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+                          <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+                        </svg>
+                      </summary>
+                      <div>
+                        <button type="button" onClick={() => startEditing(task)}>Edit task</button>
+                        <button type="button" onClick={() => removeTask(task)}>Remove task</button>
+                      </div>
+                    </details>
+                  </>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
-      {preview && (
-        <section className="plan-preview" aria-live="polite">
-          <div className="section-heading">
-            <h3>Plan preview</h3>
-            <span className="preview-count">
-              {preview.moves.length
-                ? `${preview.moves.length} ${preview.moves.length === 1 ? 'change' : 'changes'}`
-                : ''}
-            </span>
-          </div>
-          {preview.moves.length === 0 ? (
-            <p className="plan-status">
+      <section className="schedule-preview" aria-label="Suggested schedule changes" aria-live="polite">
+        <div className="lane-section-heading">
+          <h3>Schedule preview</h3>
+          {preview?.moves?.length > 0 && <span>{preview.moves.length} suggested</span>}
+        </div>
+
+        {!preview ? (
+          <>
+            <p className="preview-empty">Preview to see where work could fit.</p>
+            <button type="button" className="apply-plan" onClick={previewPlan} disabled={loading}>
+              {loading ? 'Preparing…' : 'Apply schedule'}
+            </button>
+          </>
+        ) : preview.moves.length === 0 ? (
+          <>
+            <p className="preview-empty">
               {preview.infeasible.length
-                ? `${preview.infeasible.length} task${preview.infeasible.length === 1 ? '' : 's'} cannot fit`
-                : 'No changes proposed'}
+                ? `No clear window for ${preview.infeasible.length} task${preview.infeasible.length === 1 ? '' : 's'}.`
+                : 'Your current plan holds. No moves needed.'}
             </p>
-          ) : (
-            <>
-              {preview.moves.slice(0, 4).map(move => (
-                <div className="move-row" key={move.id}>
+            <button type="button" className="apply-plan" disabled>
+              Apply schedule
+            </button>
+          </>
+        ) : (
+          <>
+            <ul className="suggested-moves">
+              {preview.moves.map(move => (
+                <li className="suggested-move" key={move.id}>
                   <strong>{move.title}</strong>
-                  <span>{new Date(move.new_start).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</span>
-                </div>
-              ))}
-              <button type="button" className="apply-action" onClick={applyPlan} disabled={loading}>
-                {loading ? 'Applying…' : `Apply ${preview.moves.length} ${preview.moves.length === 1 ? 'change' : 'changes'}`}
-              </button>
-            </>
-          )}
-          {preview.infeasible?.length > 0 && (
-            <ul className="infeasible-list">
-              {preview.infeasible.slice(0, 3).map((task, index) => (
-                <li key={task.id || task.title || index}>
-                  <strong>{task.title || 'Task'}</strong>
-                  <span>{task.reason || task.message || 'No available time before its deadline'}</span>
+                  <div className="move-route">
+                    <time dateTime={move.old_start}>{formatDateTime(move.old_start)}</time>
+                    <svg viewBox="0 0 18 12" aria-hidden="true">
+                      <path d="M1 6h15m-4-4 4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                    <time dateTime={move.new_start}>{formatDateTime(move.new_start)}</time>
+                  </div>
+                  <p>{move.reason}</p>
                 </li>
               ))}
             </ul>
-          )}
-        </section>
-      )}
+            <button type="button" className="apply-plan" onClick={applyPlan} disabled={loading}>
+              {loading ? 'Applying…' : `Apply ${preview.moves.length} change${preview.moves.length === 1 ? '' : 's'}`}
+            </button>
+          </>
+        )}
+
+        {preview?.infeasible?.length > 0 && (
+          <ul className="infeasible-tasks">
+            {preview.infeasible.map(task => (
+              <li key={task.id}>
+                <strong>{task.title}</strong>
+                <span>{task.reason || 'No available time before its deadline'}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
     </aside>
   );
 }

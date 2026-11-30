@@ -1,12 +1,12 @@
-import React, { useState, useEffect, useRef, useMemo } from "react";
+import React, { useCallback, useState, useEffect, useRef, useMemo } from 'react';
 import FullCalendar from "@fullcalendar/react";
 import "@fullcalendar/react/skeleton.css";
 import dayGridPlugin from "@fullcalendar/react/daygrid";
 import timeGridPlugin from "@fullcalendar/react/timegrid";
 import interactionPlugin from "@fullcalendar/react/interaction";
-import monarchTheme from "@fullcalendar/react/themes/monarch";
-import "@fullcalendar/react/themes/monarch/theme.css";
-import "@fullcalendar/react/themes/monarch/palettes/purple.css";
+import monarchTheme from '@fullcalendar/react/themes/monarch';
+import '@fullcalendar/react/themes/monarch/theme.css';
+import '@fullcalendar/react/themes/monarch/palettes/blue.css';
 import axios from "axios";
 import toast from 'react-hot-toast';
 import { Chart as ChartJS, ArcElement, BarElement, Tooltip, Legend } from 'chart.js';
@@ -29,6 +29,7 @@ import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
 import EventSearch from './components/EventSearch';
+import ConfirmDialog from './components/ConfirmDialog';
 import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
 import RecurringEventForm from './components/EventForms/RecurringEventForm';
@@ -40,7 +41,18 @@ import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_
 
 ChartJS.register(ArcElement, BarElement, Tooltip, Legend);
 
-const Calendar = () => {
+const ChevronIcon = ({ direction = 'right' }) => (
+  <svg
+    aria-hidden="true"
+    className={`chevron-icon chevron-${direction}`}
+    viewBox="0 0 16 16"
+    fill="none"
+  >
+    <path d="m6 3 5 5-5 5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+  </svg>
+);
+
+const Calendar = ({ theme, onThemeChange }) => {
   // ===== Custom Hooks =====
   const { 
     events, 
@@ -103,13 +115,22 @@ const Calendar = () => {
     's': () => !activeForm && setShowSettings(true),
     'ctrl+k': () => !activeForm && setShowSearch(true),
     'ctrl+z': () => !activeForm && handleUndo(),
-    'Escape': () => {
-      if (activeForm) resetForm();
-      else if (showSearch) setShowSearch(false);
+    escape: () => {
+      if (pendingDelete) {
+        if (!deletingEvent) setPendingDelete(null);
+      } else if (contextMenu.visible) setContextMenu({ visible: false, x: 0, y: 0, event: null });
+      else if (showTemplates) setShowTemplates(false);
+      else if (statistics) {
+        setStatistics(null);
+        setWeekOffset(0);
+      } else if (showSettings) setShowSettings(false);
       else if (guideOpen) setGuideOpen(false);
-      else if (showSettings) setShowSettings(false);
+      else if (showSearch) setShowSearch(false);
+      else if (editingEvent) resetForm();
+      else if (activeForm) resetForm();
+      else if (showPlanning) setShowPlanning(false);
     }
-  }, !isSubmitting); // Disable shortcuts during form submission
+  }, !isSubmitting);
 
   // ===== Local State =====
   const [statistics, setStatistics] = useState(null);
@@ -121,12 +142,15 @@ const Calendar = () => {
   const [showPlanning, setShowPlanning] = useState(
     () => window.matchMedia('(min-width: 901px)').matches,
   );
+  const [planPreview, setPlanPreview] = useState(null);
   const [contextMenu, setContextMenu] = useState({
     visible: false,
     x: 0,
     y: 0,
     event: null
   });
+  const [pendingDelete, setPendingDelete] = useState(null);
+  const [deletingEvent, setDeletingEvent] = useState(false);
   const initialView = window.matchMedia('(max-width: 640px)').matches
     ? 'timeGridDay'
     : 'timeGridWeek';
@@ -134,6 +158,9 @@ const Calendar = () => {
   const [currentTitle, setCurrentTitle] = useState('');
 
   const calendarRef = useRef(null);
+  const handlePreviewChange = useCallback(preview => {
+    setPlanPreview(preview);
+  }, []);
 
   // ===== Effects =====
   useEffect(() => {
@@ -164,8 +191,36 @@ const Calendar = () => {
 
   // ===== Event Handlers =====
   const handleViewChange = (viewInfo) => {
-    setCurrentView(viewInfo.view.type);
-    setCurrentTitle(viewInfo.view.title);
+    const viewType = viewInfo.view.type;
+    setCurrentView(viewType);
+
+    if (viewType === 'timeGridWeek') {
+      const start = viewInfo.start;
+      const end = new Date(viewInfo.end.getTime() - 1);
+      const dayAndMonth = date => new Intl.DateTimeFormat(undefined, {
+        month: 'short',
+        day: 'numeric',
+      }).format(date);
+      const sameMonth = start.getMonth() === end.getMonth();
+      const sameYear = start.getFullYear() === end.getFullYear();
+      if (sameYear) {
+        const range = sameMonth
+          ? `${new Intl.DateTimeFormat(undefined, { month: 'short' }).format(start)} ${start.getDate()} – ${end.getDate()}`
+          : `${dayAndMonth(start)} – ${dayAndMonth(end)}`;
+        setCurrentTitle(`${range}, ${end.getFullYear()}`);
+      } else {
+        setCurrentTitle(`${dayAndMonth(start)}, ${start.getFullYear()} – ${dayAndMonth(end)}, ${end.getFullYear()}`);
+      }
+    } else if (viewType === 'timeGridDay') {
+      setCurrentTitle(new Intl.DateTimeFormat(undefined, {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      }).format(viewInfo.start));
+    } else {
+      setCurrentTitle(viewInfo.view.title);
+    }
   };
 
   const changeCalendarView = (view) => {
@@ -233,6 +288,7 @@ const Calendar = () => {
   };
 
   const handleEventClick = (clickInfo) => {
+    if (clickInfo.event.extendedProps.isProposal) return;
     clickInfo.jsEvent.preventDefault();
     clickInfo.jsEvent.stopPropagation();
     
@@ -275,28 +331,29 @@ const Calendar = () => {
   const handleDelete = async (mode = 'default') => {
     const event = contextMenu.event;
     const isRecurring = event.extendedProps?.type === 'recurring_instance';
-    
+
     if (isRecurring && mode === 'default') {
-      return; // Handled by context menu showing delete options
+      return;
     }
-    
-    let confirmMessage = '';
-    if (mode === 'this_instance') {
-      confirmMessage = `Delete only this instance of '${event.title}'?`;
-    } else if (mode === 'all_future') {
-      confirmMessage = `Delete this instance and all future instances of '${event.title}'?`;
-    } else {
-      confirmMessage = `Are you sure you want to delete '${event.title}'?`;
-    }
-    
-    if (window.confirm(confirmMessage)) {
-      const result = await deleteEvent(event.id, mode);
+
+    setPendingDelete({ event, mode });
+    setContextMenu({ visible: false, x: 0, y: 0, event: null });
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete || deletingEvent) return;
+
+    setDeletingEvent(true);
+    try {
+      const result = await deleteEvent(pendingDelete.event.id, pendingDelete.mode);
       if (result.success) {
         toast.success(result.message);
-        setContextMenu({ visible: false, x: 0, y: 0, event: null });
+        setPendingDelete(null);
       } else {
-        toast.error(`❌ ${result.message}`);
+        toast.error(result.message);
       }
+    } finally {
+      setDeletingEvent(false);
     }
   };
 
@@ -348,21 +405,46 @@ const Calendar = () => {
       : type === 'recurring' || type === 'recurring_instance'
         ? 'event-recurring'
         : 'event-fixed';
-    const color = type === 'floating'
-      ? '#9274d1'
+    const colorTokens = type === 'floating'
+      ? { background: 'event-flexible', border: 'cobalt' }
       : type === 'recurring' || type === 'recurring_instance'
-        ? '#5da78c'
-        : '#7282a8';
+        ? { background: 'event-recurring', border: 'jade' }
+        : { background: 'event-fixed', border: 'coral' };
 
     return {
       ...event,
       ...(isMultiDayMonthEvent && {
         end: new Date(new Date(event.start).setHours(23, 59, 59, 999)).toISOString(),
       }),
-      color,
+      backgroundColor: `var(--${colorTokens.background})`,
+      borderColor: `var(--${colorTokens.border})`,
+      textColor: 'var(--event-ink)',
       classNames: [className, event.locked && 'event-locked'].filter(Boolean),
     };
   }), [events, currentView]);
+
+  const proposedEvents = useMemo(() => (planPreview?.moves || []).map(move => ({
+    id: `proposal-${move.id}`,
+    title: move.title,
+    start: move.new_start,
+    end: move.new_end,
+    editable: false,
+    backgroundColor: 'var(--cobalt-soft)',
+    borderColor: 'var(--cobalt)',
+    textColor: 'var(--ink-soft)',
+    classNames: ['event-proposed'],
+    extendedProps: {
+      isProposal: true,
+      reason: move.reason,
+    },
+  })), [planPreview]);
+
+  const calendarEvents = useMemo(
+    () => [...modifiedEvents, ...proposedEvents],
+    [modifiedEvents, proposedEvents],
+  );
+
+  const taskCount = events.filter(event => event.type === 'floating').length;
 
   // ===== Render Form Based on Active Type =====
   const renderForm = () => {
@@ -427,7 +509,7 @@ const Calendar = () => {
 
   // ===== Render =====
   return (
-    <div className="calendar-container">
+    <div className="tempora-workspace">
       {/* Context Menu */}
       <EventContextMenu
         contextMenu={contextMenu}
@@ -436,6 +518,23 @@ const Calendar = () => {
         onDelete={handleDelete}
         onClose={handleCloseMenu}
       />
+      {pendingDelete && (
+        <ConfirmDialog
+          title="Delete event?"
+          message={
+            pendingDelete.mode === 'this_instance'
+              ? `Delete only this occurrence of "${pendingDelete.event.title}"?`
+              : pendingDelete.mode === 'all_future'
+                ? `Delete this occurrence and future occurrences of "${pendingDelete.event.title}"?`
+                : `Delete "${pendingDelete.event.title}"?`
+          }
+          onConfirm={confirmDelete}
+          onCancel={() => {
+            if (!deletingEvent) setPendingDelete(null);
+          }}
+          busy={deletingEvent}
+        />
+      )}
 
       {/* Edit Event Modal */}
       {editingEvent && (
@@ -455,6 +554,8 @@ const Calendar = () => {
       <SettingsModal
         isOpen={showSettings}
         preferences={preferences}
+        theme={theme}
+        onThemeChange={onThemeChange}
         onPreferenceChange={updatePreference}
         onSave={handleSavePreferences}
         onClose={() => setShowSettings(false)}
@@ -463,7 +564,10 @@ const Calendar = () => {
       {/* Event Search */}
       {showSearch && (
         <EventSearch
-          onSearchResults={() => {}}
+          onSelectEvent={event => {
+            calendarRef.current?.getApi().gotoDate(event.start);
+            setShowSearch(false);
+          }}
           onClose={() => {
             setShowSearch(false);
           }}
@@ -473,6 +577,7 @@ const Calendar = () => {
       {/* Analytics Dashboard */}
       <Analytics 
         statistics={statistics} 
+        theme={theme}
         onClose={() => {
           setStatistics(null);
           setWeekOffset(0);
@@ -493,89 +598,129 @@ const Calendar = () => {
       )}
 
       {/* Calendar workspace */}
-      <div className="calendar-workspace">
-        {showPlanning && (
+      <header className="workspace-header">
+        <a className="brand" href="/" aria-label="Tempora weekly planner">
+          <svg className="brand-mark" viewBox="0 0 34 34" aria-hidden="true">
+            <rect x="1" y="1" width="32" height="32" rx="10" fill="currentColor" />
+            <path d="M10 11h14M10 16.5h9M10 22h7" stroke="#fbfcf8" strokeWidth="2" strokeLinecap="round" />
+            <circle cx="23" cy="22" r="2" fill="#e3b94c" />
+          </svg>
+          <span>Tempora</span>
+        </a>
+
+        <div className="header-divider" aria-hidden="true" />
+
+        <div className="period-controls">
+          <div className="date-navigation" aria-label="Calendar date navigation">
+            <button type="button" onClick={() => calendarRef.current?.getApi().prev()} aria-label="Previous period">
+              <ChevronIcon direction="left" />
+            </button>
+            <button type="button" className="today-button" onClick={() => calendarRef.current?.getApi().today()}>
+              Today
+            </button>
+            <button type="button" onClick={() => calendarRef.current?.getApi().next()} aria-label="Next period">
+              <ChevronIcon />
+            </button>
+          </div>
+          <h1 className="calendar-title">{currentTitle || 'This week'}</h1>
+        </div>
+
+        <div className="header-actions">
           <button
             type="button"
-            className="task-rail-scrim"
-            onClick={() => setShowPlanning(false)}
-            aria-label="Close tasks"
-          />
-        )}
-        <PlanningPanel
-          events={events}
-          open={showPlanning}
-          onClose={() => setShowPlanning(false)}
-          onRefresh={fetchEvents}
-        />
-        <main className="calendar-main" aria-label="Calendar workspace" aria-busy={eventsLoading}>
-          <div className="calendar-toolbar">
-            <div className="toolbar-leading">
-              <button
-                type="button"
-                className="rail-toggle"
-                aria-expanded={showPlanning}
-                onClick={() => setShowPlanning(!showPlanning)}
-              >
-                Tasks
-              </button>
-              <div className="date-navigation" aria-label="Calendar date navigation">
-                <button type="button" onClick={() => calendarRef.current?.getApi().prev()} aria-label="Previous period">‹</button>
-                <button type="button" className="today-button" onClick={() => calendarRef.current?.getApi().today()}>Today</button>
-                <button type="button" onClick={() => calendarRef.current?.getApi().next()} aria-label="Next period">›</button>
-              </div>
-              <h2 className="calendar-title">{currentTitle || 'This week'}</h2>
-            </div>
+            className={`planning-toggle${showPlanning ? ' is-active' : ''}`}
+            aria-expanded={showPlanning}
+            onClick={() => setShowPlanning(!showPlanning)}
+          >
+            Tasks{taskCount > 0 && <span className="task-count-badge">{taskCount}</span>}
+          </button>
 
-            <div className="toolbar-trailing">
-              {eventsLoading && <span className="calendar-sync" role="status">Updating</span>}
-              <div className="view-switch" role="tablist" aria-label="Calendar view">
-                {[
-                  ['timeGridDay', 'Day'],
-                  ['timeGridWeek', 'Week'],
-                  ['dayGridMonth', 'Month'],
-                ].map(([view, label]) => (
-                  <button
-                    key={view}
-                    type="button"
-                    role="tab"
-                    aria-selected={currentView === view}
-                    onClick={() => changeCalendarView(view)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <button type="button" className="toolbar-action" onClick={() => openForm(EVENT_TYPES.FIXED)}>Event</button>
-              <button type="button" className="toolbar-action recurring-action" onClick={() => openForm(EVENT_TYPES.RECURRING)}>Repeat</button>
-              <button type="button" className="toolbar-action primary-action" onClick={() => openForm(EVENT_TYPES.FLOATING)}>Task</button>
-              <button type="button" className="toolbar-action plan-action" onClick={() => setShowPlanning(true)}>Plan</button>
-              <button type="button" className="toolbar-action utility-action" onClick={() => setShowSearch(true)} title="Search (Ctrl+K)">Search</button>
+          <div className="view-switch" role="tablist" aria-label="Calendar view">
+            {[
+              ['timeGridDay', 'Day'],
+              ['timeGridWeek', 'Week'],
+              ['dayGridMonth', 'Month'],
+            ].map(([view, label]) => (
               <button
+                key={view}
                 type="button"
-                className="toolbar-action utility-action"
-                onClick={handleUndo}
-                disabled={!canUndo || isUndoing}
-                title={canUndo ? 'Undo last action (Ctrl+Z)' : 'No action to undo'}
+                role="tab"
+                aria-selected={currentView === view}
+                onClick={() => changeCalendarView(view)}
               >
-                Undo
+                {label}
               </button>
-              <button type="button" className="toolbar-action utility-action settings-action" onClick={() => setShowSettings(true)}>Settings</button>
-              <details className="more-menu">
-                <summary className="toolbar-action">More</summary>
-                <div className="more-menu-items">
-                  <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
-                  <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Insights</button>
-                  <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Guide</button>
-                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(() => openForm(EVENT_TYPES.RECURRING))}>Repeat</button>
-                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(() => setShowSearch(true))}>Search</button>
-                  <button type="button" className="mobile-menu-action" onClick={runMoreAction(handleUndo)} disabled={!canUndo || isUndoing}>Undo</button>
-                  <button type="button" className="mobile-menu-action settings-menu-action" onClick={runMoreAction(() => setShowSettings(true))}>Settings</button>
-                </div>
-              </details>
-            </div>
+            ))}
           </div>
 
+          <details className="action-menu new-menu">
+            <summary className="new-button">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+              </svg>
+              New
+            </summary>
+            <div className="menu-popover">
+              <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.FLOATING))}>
+                <strong>Task</strong>
+                <span>Flexible work to place</span>
+              </button>
+              <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.FIXED))}>
+                <strong>Event</strong>
+                <span>A commitment at a set time</span>
+              </button>
+              <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.RECURRING))}>
+                <strong>Repeating event</strong>
+                <span>A routine that stays in place</span>
+              </button>
+            </div>
+          </details>
+
+          <details className="action-menu utility-menu">
+            <summary aria-label="More actions" title="More actions">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="3" cy="8" r="1.2" fill="currentColor" />
+                <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+                <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+              </svg>
+            </summary>
+            <div className="menu-popover">
+              <button type="button" onClick={runMoreAction(() => setShowSearch(true))}>Search <kbd>Ctrl K</kbd></button>
+              <button type="button" onClick={runMoreAction(handleUndo)} disabled={!canUndo || isUndoing}>
+                Undo last change <kbd>Ctrl Z</kbd>
+              </button>
+              <div className="menu-divider" />
+              <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
+              <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
+              <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Insights</button>
+              <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Guide</button>
+            </div>
+          </details>
+        </div>
+      </header>
+
+      <div className={`workspace-grid${showPlanning ? ' planning-open' : ''}`}>
+        <aside className="app-sidebar" aria-label="Primary navigation">
+          <nav className="primary-nav">
+            <button type="button" className="is-active" aria-current="page">
+              <span className="nav-icon" aria-hidden="true">W</span>
+              <span>Calendar</span>
+            </button>
+            <button type="button" aria-expanded={showPlanning} onClick={() => setShowPlanning(!showPlanning)}>
+              <span className="nav-icon" aria-hidden="true">T</span>
+              <span>Tasks</span>
+              {taskCount > 0 && <span className="nav-count">{taskCount}</span>}
+            </button>
+          </nav>
+          <div className="sidebar-utilities">
+            <button type="button" onClick={() => setShowSettings(true)}>Preferences</button>
+            <button type="button" onClick={() => setGuideOpen(true)}>Guide</button>
+          </div>
+        </aside>
+        <main className="calendar-stage" aria-label="Calendar workspace" aria-busy={eventsLoading}>
+          <div className="calendar-status">
+            {eventsLoading && <span role="status">Updating your week</span>}
+          </div>
           {(eventsError || preferencesError) && (
             <div className="calendar-error" role="alert">
               {eventsError && <span>Events could not be loaded.</span>}
@@ -586,10 +731,12 @@ const Calendar = () => {
             </div>
           )}
 
-          <div className="calendar">
+          <div className="calendar-canvas">
             <FullCalendar
               ref={calendarRef}
               plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, monarchTheme]}
+              className="tempora-calendar"
+              colorScheme={theme}
               initialView={initialView}
               firstDay={1}
               allDaySlot={false}
@@ -599,18 +746,28 @@ const Calendar = () => {
               slotMaxTime="21:00:00"
               slotDuration="00:30:00"
               nowIndicator={true}
-              events={modifiedEvents}
+              events={calendarEvents}
               datesSet={handleViewChange}
               eventDidMount={({ event, el }) => {
-                const type = event.extendedProps.type;
-                const className = type === 'floating'
-                  ? 'event-flexible'
-                  : type === 'recurring' || type === 'recurring_instance'
-                    ? 'event-recurring'
-                    : 'event-fixed';
-                el.classList.add(className);
-                if (event.extendedProps.locked) el.classList.add('event-locked');
+                if (event.extendedProps.isProposal) {
+                  el.setAttribute('title', `${event.title} — proposed placement. ${event.extendedProps.reason}`);
+                  return;
+                }
+                const kind = event.extendedProps.type === 'floating'
+                  ? 'Flexible task'
+                  : event.extendedProps.type === 'recurring' || event.extendedProps.type === 'recurring_instance'
+                    ? 'Repeating commitment'
+                    : 'Fixed commitment';
+                el.setAttribute('title', `${event.title} — ${kind}${event.extendedProps.locked ? ', locked' : ''}`);
               }}
+              eventContent={({ event, timeText }) => (
+                <div className={`event-copy${event.extendedProps.isProposal ? ' is-proposal' : ''}`}>
+                  {event.extendedProps.isProposal && <span className="event-kind">Suggested placement</span>}
+                  <span className="event-clock">{timeText}</span>
+                  <strong className="event-name">{event.title}</strong>
+                  {event.extendedProps.locked && <span className="event-lock">Locked</span>}
+                </div>
+              )}
               editable={true}
               selectable={true}
               height="100%"
@@ -622,6 +779,17 @@ const Calendar = () => {
             />
           </div>
         </main>
+
+        {showPlanning && (
+          <button type="button" className="task-lane-scrim" onClick={() => setShowPlanning(false)} aria-label="Close tasks" />
+        )}
+        <PlanningPanel
+          events={events}
+          open={showPlanning}
+          onClose={() => setShowPlanning(false)}
+          onRefresh={fetchEvents}
+          onPreviewChange={handlePreviewChange}
+        />
       </div>
 
       {/* User Guide Modal */}
