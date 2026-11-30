@@ -1,264 +1,226 @@
 from datetime import datetime, timedelta
 
-import planning_engine
-from scheduling.floating_handler import handle_floating_event
+from app import app
+from database import db
 
 
-class MockDatabase:
-    def __init__(self, events):
-        self.events = events
-
-    def get_all_events(self):
-        return self.events
-
-    def get_user_preferences(self):
-        return {
-            "sleep_start": "23:00",
-            "sleep_end": "07:00",
-            "work_start": "09:00",
-            "work_end": "18:00",
-            "round_to_minutes": 15,
-        }
+def _next_workday():
+    return datetime.now().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ) + timedelta(days=1)
 
 
-def test_planning_prefers_free_work_time(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    anchor_start = now.replace(hour=10, minute=0)
-    deadline = (now + timedelta(days=2)).replace(hour=17, minute=0)
-    task = {
-        "id": 2,
-        "title": "Write proposal",
-        "type": "floating",
-        "category": "Work",
-        "priority": "high",
-        "start": (now + timedelta(hours=1)).isoformat(),
-        "end": (now + timedelta(hours=2)).isoformat(),
-        "earliest_start": now.isoformat(),
-        "deadline": deadline.isoformat(),
-        "duration": 60,
-        "preferred_time": {"enabled": False},
-    }
-    anchor = {
-        "id": 1,
-        "title": "Meeting",
+def _add_anchor(
+    day, start_hour=12, start_minute=0, duration_minutes=60, locked=False
+):
+    start = day.replace(hour=start_hour, minute=start_minute)
+    return db.create_event({
+        "title": "Fixed meeting",
         "type": "event",
         "category": "Meeting",
         "priority": "high",
-        "start": anchor_start.isoformat(),
-        "end": (anchor_start + timedelta(hours=1)).isoformat(),
-    }
-
-    monkeypatch.setattr(planning_engine, "db", MockDatabase([anchor, task]))
-    result = planning_engine.plan_tasks(7)
-
-    assert result["task_count"] == 1
-    assert result["infeasible"] == []
-    if result["moves"]:
-        move = result["moves"][0]
-        move_start = datetime.fromisoformat(move["new_start"])
-        move_end = datetime.fromisoformat(move["new_end"])
-        assert move_end - move_start == timedelta(hours=1)
-        assert not (move_start < anchor_start + timedelta(hours=1) and move_end > anchor_start)
-
-
-def test_planning_reports_infeasible_when_deadline_is_full(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    workday_start = (now + timedelta(days=1)).replace(
-        hour=9, minute=0, second=0, microsecond=0
-    )
-    deadline = workday_start.replace(hour=18)
-
-    anchors = []
-    current = workday_start
-    while current + timedelta(minutes=30) <= deadline:
-        anchors.append({
-            "id": len(anchors) + 1,
-            "title": "Blocked",
-            "type": "event",
-            "category": "Meeting",
-            "priority": "high",
-            "start": current.isoformat(),
-            "end": (current + timedelta(minutes=30)).isoformat(),
-        })
-        current += timedelta(minutes=30)
-
-    task = {
-        "id": 100,
-        "title": "Impossible task",
-        "type": "floating",
-        "category": "Work",
-        "priority": "high",
-        "start": workday_start.isoformat(),
-        "end": (workday_start + timedelta(hours=2)).isoformat(),
-        "earliest_start": workday_start.isoformat(),
-        "deadline": deadline.isoformat(),
-        "duration": 120,
-        "preferred_time": {"enabled": False},
-    }
-
-    monkeypatch.setattr(planning_engine, "db", MockDatabase(anchors + [task]))
-    result = planning_engine.plan_tasks(7)
-
-    assert result["task_count"] == 1
-    assert result["infeasible"]
-
-
-def test_floating_task_never_moves_outside_work_hours(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    earliest = now.replace(hour=19, minute=0)
-    if earliest <= now:
-        earliest += timedelta(days=1)
-    deadline = earliest.replace(hour=18, minute=0) + timedelta(days=2)
-
-    class FloatingDatabase:
-        def get_user_preferences(self):
-            return {
-                "sleep_start": "23:00",
-                "sleep_end": "07:00",
-                "work_start": "09:00",
-                "work_end": "18:00",
-                "round_to_minutes": 15,
-            }
-
-        def check_conflicts(self, start, end):
-            return False
-
-        def get_all_events(self):
-            return []
-
-        def create_event(self, event):
-            self.created = event
-            return event
-
-    mock_db = FloatingDatabase()
-    monkeypatch.setattr("scheduling.floating_handler.db", mock_db)
-
-    data = {
-        "title": "Evening-safe task",
-        "priority": "medium",
-        "duration": "60",
-        "earliest_start": earliest.isoformat(),
-        "deadline": deadline.isoformat(),
-        "preferred_time": {"enabled": False},
-    }
-    new_event = {"title": "Evening-safe task", "category": "Work", "type": "floating"}
-
-    assert handle_floating_event(data, new_event)
-    start = datetime.fromisoformat(new_event["start"])
-    end = datetime.fromisoformat(new_event["end"])
-    assert start.time() >= datetime.strptime("09:00", "%H:%M").time()
-    assert end.time() <= datetime.strptime("18:00", "%H:%M").time()
-
-
-def test_locked_anchor_blocks_candidate_slot(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    if now.hour >= 17:
-        now += timedelta(days=1)
-    locked_start = now.replace(hour=10, minute=0)
-    deadline = (now + timedelta(days=1)).replace(hour=17, minute=0)
-    anchor = {
-        "id": 1,
-        "title": "Locked meeting",
-        "type": "event",
-        "category": "Meeting",
-        "priority": "high",
-        "locked": True,
-        "start": locked_start.isoformat(),
-        "end": (locked_start + timedelta(hours=2)).isoformat(),
-    }
-    task = {
-        "id": 2,
-        "title": "Competing task",
-        "type": "floating",
-        "category": "Work",
-        "priority": "high",
-        "locked": False,
-        "start": (now + timedelta(hours=1)).isoformat(),
-        "end": (now + timedelta(hours=2)).isoformat(),
-        "earliest_start": now.isoformat(),
-        "deadline": deadline.isoformat(),
-        "duration": 90,
-        "preferred_time": {"enabled": False},
-    }
-
-    monkeypatch.setattr(planning_engine, "db", MockDatabase([anchor, task]))
-    result = planning_engine.plan_tasks(2)
-
-    if result["moves"]:
-        move = result["moves"][0]
-        move_start = datetime.fromisoformat(move["new_start"])
-        move_end = datetime.fromisoformat(move["new_end"])
-        assert move_end <= locked_start or move_start >= locked_start + timedelta(hours=2)
-
-
-def test_existing_slot_is_stable(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    start_day = now
-    if now.hour >= 10:
-        start_day = now + timedelta(days=1)
-    start = start_day.replace(hour=10, minute=0)
-    deadline = (now + timedelta(days=1)).replace(hour=18, minute=0)
-    task = {
-        "id": 3,
-        "title": "Stable task",
-        "type": "floating",
-        "category": "Work",
-        "priority": "medium",
-        "locked": False,
         "start": start.isoformat(),
-        "end": (start + timedelta(hours=1)).isoformat(),
-        "earliest_start": now.isoformat(),
-        "deadline": deadline.isoformat(),
-        "duration": 60,
-        "preferred_time": {"enabled": False},
-    }
-
-    monkeypatch.setattr(planning_engine, "db", MockDatabase([task]))
-    result = planning_engine.plan_tasks(2)
-
-    assert result["moves"] == []
+        "end": (start + timedelta(minutes=duration_minutes)).isoformat(),
+        "locked": locked,
+    })
 
 
-def test_priority_changes_task_order(monkeypatch):
-    now = datetime.now().replace(second=0, microsecond=0)
-    if now.hour >= 15:
-        now += timedelta(days=1)
-    low = {
-        "id": 4,
-        "title": "Low task",
-        "type": "floating",
-        "category": "Work",
-        "priority": "low",
-        "start": now.isoformat(),
-        "end": (now + timedelta(hours=1)).isoformat(),
-        "earliest_start": now.isoformat(),
-        "deadline": (now + timedelta(hours=20)).isoformat(),
-        "duration": 60,
-        "preferred_time": {"enabled": False},
-    }
-    high = {
-        "id": 5,
-        "title": "High task",
+def _add_task(
+    day, title="Proposal", locked=False, deadline_hour=17, duration=60,
+    start_hour=10,
+):
+    start = day.replace(hour=start_hour)
+    return db.create_event({
+        "title": title,
         "type": "floating",
         "category": "Work",
         "priority": "high",
-        "start": now.isoformat(),
-        "end": (now + timedelta(hours=1)).isoformat(),
-        "earliest_start": now.isoformat(),
-        "deadline": (now + timedelta(hours=30)).isoformat(),
-        "duration": 60,
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=duration)).isoformat(),
+        "locked": locked,
+        "duration": duration,
+        "earliest_start": day.replace(hour=9).isoformat(),
+        "deadline": day.replace(hour=deadline_hour).isoformat(),
         "preferred_time": {"enabled": False},
+    })
+
+
+def _move_work_hours_to_noon():
+    preferences = db.get_user_preferences()
+    preferences["work_start"] = "12:00"
+    db.update_user_preferences(preferences)
+
+
+def _preview(client):
+    response = client.post("/planning/preview", json={"horizon_days": 3})
+    assert response.status_code == 200
+    return response.get_json()
+
+
+def test_preview_apply_and_repeated_apply_are_stale_safe():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    anchor = _add_anchor(day, locked=True)
+    task = _add_task(day)
+    client = app.test_client()
+
+    preview = _preview(client)
+
+    assert preview["task_count"] == 1
+    assert preview["infeasible"] == []
+    assert len(preview["moves"]) == 1
+    move = preview["moves"][0]
+    assert move["new_start"] != move["old_start"]
+    moved_start = datetime.fromisoformat(move["new_start"])
+    moved_end = datetime.fromisoformat(move["new_end"])
+    assert moved_end - moved_start == timedelta(minutes=task["duration"])
+    assert moved_start.date() == day.date()
+    assert not (
+        moved_start < datetime.fromisoformat(anchor["end"])
+        and moved_end > datetime.fromisoformat(anchor["start"])
+    )
+
+    result = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+    assert result.status_code == 200
+    assert result.get_json()["applied"] == 1
+    updated = db.get_event_by_id(task["id"])
+    assert updated["start"] == move["new_start"]
+    assert updated["end"] == move["new_end"]
+
+    repeated = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+    assert repeated.status_code == 409
+    assert repeated.get_json()["applied"] == 0
+
+    undone = client.post("/undo")
+    assert undone.status_code == 200
+    assert undone.get_json()["operation"] == "optimize"
+    restored = db.get_event_by_id(task["id"])
+    assert restored["start"] == task["start"]
+    assert restored["end"] == task["end"]
+
+
+def test_conflicting_and_infeasible_moves_roll_back_as_one_transaction():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    anchor = _add_anchor(day)
+    first = _add_task(day, "First task")
+    second = _add_task(day, "Second task", start_hour=11)
+    client = app.test_client()
+    preview = _preview(client)
+    assert len(preview["moves"]) == 2
+
+    overlapping = [dict(move) for move in preview["moves"]]
+    overlapping[1]["new_start"] = overlapping[0]["new_start"]
+    overlapping[1]["new_end"] = overlapping[0]["new_end"]
+    conflict = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": overlapping},
+    )
+    assert conflict.status_code == 409
+    assert set(conflict.get_json()["rejected"]) == {first["id"], second["id"]}
+
+    overdue = [dict(move) for move in preview["moves"]]
+    overdue[1]["new_start"] = day.replace(hour=16, minute=30).isoformat()
+    overdue[1]["new_end"] = day.replace(hour=17, minute=30).isoformat()
+    deadline_conflict = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": overdue},
+    )
+    assert deadline_conflict.status_code == 409
+    assert second["id"] in deadline_conflict.get_json()["rejected"]
+
+    assert db.get_event_by_id(first["id"])["start"] == first["start"]
+    assert db.get_event_by_id(second["id"])["start"] == second["start"]
+    assert db.get_event_by_id(anchor["id"])["start"] == anchor["start"]
+
+
+def test_stale_preview_is_rejected_after_task_or_anchor_changes():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    _add_anchor(day)
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    db.update_event(task["id"], {"title": "Changed after preview"})
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert response.status_code == 409
+    assert "stale" in response.get_json()["error"]
+    changed = db.get_event_by_id(task["id"])
+    assert changed["start"] == task["start"]
+    assert changed["title"] == "Changed after preview"
+
+
+def test_locked_floating_tasks_are_not_planned_or_movable():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day, locked=True)
+    client = app.test_client()
+    preview = _preview(client)
+
+    assert preview["task_count"] == 0
+    assert preview["moves"] == []
+    move = {
+        "id": task["id"],
+        "old_start": task["start"],
+        "old_end": task["end"],
+        "new_start": day.replace(hour=12).isoformat(),
+        "new_end": day.replace(hour=13).isoformat(),
     }
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": [move]},
+    )
+    assert response.status_code == 409
+    assert task["id"] in response.get_json()["rejected"]
+    assert db.get_event_by_id(task["id"])["start"] == task["start"]
 
-    monkeypatch.setattr(planning_engine, "db", MockDatabase([low, high]))
-    seen = []
-    original = planning_engine._candidate_slots
 
-    def capture(task, anchor_events, preferences, horizon_end):
-        seen.append(task["id"])
-        return original(task, anchor_events, preferences, horizon_end)
+def test_infeasible_task_is_reported_when_its_deadline_window_is_full():
+    day = _next_workday()
+    start = day.replace(hour=9)
+    while start < day.replace(hour=18):
+        _add_anchor(
+            day, start.hour, start.minute, duration_minutes=30
+        )
+        start += timedelta(minutes=30)
+    task = _add_task(day, deadline_hour=18, duration=120, start_hour=7)
+    client = app.test_client()
 
-    monkeypatch.setattr(planning_engine, "_candidate_slots", capture)
-    planning_engine.plan_tasks(2)
+    preview = client.post("/planning/preview", json={"horizon_days": 2})
 
-    assert seen == [5, 4]
+    assert preview.status_code == 200
+    result = preview.get_json()
+    assert result["moves"] == []
+    assert result["infeasible"] == [{
+        "id": task["id"],
+        "title": task["title"],
+        "reason": "No available work-time slot before its deadline",
+    }]
+
+
+def test_planning_routes_reject_invalid_request_shapes():
+    client = app.test_client()
+
+    assert client.post("/planning/preview", json={"horizon_days": "2"}).status_code == 400
+    assert client.post("/planning/apply", json=[]).status_code == 400
+    assert client.post("/planning/apply", json={"moves": []}).status_code == 400
+
+
+def test_datetime_parser_preserves_instants_as_local_wall_time():
+    from utils.datetime_utils import parse_datetime
+
+    timestamp = "2026-03-29T01:30:00+02:00"
+    expected = datetime.fromisoformat(timestamp).astimezone().replace(tzinfo=None)
+
+    assert parse_datetime(timestamp) == expected

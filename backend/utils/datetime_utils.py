@@ -10,8 +10,10 @@ from datetime import datetime, timedelta
 
 def parse_datetime(date_string):
     """
-    Converts timestamp strings into Python datetime objects for date calculations.
-    Cleans formats like '2025-11-03T14:30:00Z' or '14:30:00.123' → clean datetime object.
+    Parse ISO 8601 timestamps as local wall time for scheduling.
+
+    Offset-aware inputs are converted to the host's local timezone before the
+    timezone is removed, matching the database's local-time storage format.
     
     Args:
         date_string: Timestamp text (ISO format: YYYY-MM-DDTHH:MM:SS)
@@ -22,24 +24,14 @@ def parse_datetime(date_string):
     if not date_string:
         return None
 
-    # Remove 'Z' suffix (UTC timezone marker): '2025-11-03T14:30:00Z' → '2025-11-03T14:30:00'
-    if date_string.endswith('Z'):
-        date_string = date_string[:-1]
-    
-    # Remove milliseconds for simpler parsing: '14:30:00.123' → '14:30:00'
-    if '.' in date_string:
-        date_string = date_string.split('.')[0]
-        
     try:
-        # Parse full timestamp: YYYY-MM-DDTHH:MM:SS
-        return datetime.strptime(date_string, "%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-        try:
-            # Fallback: parse without seconds: YYYY-MM-DDTHH:MM
-            return datetime.strptime(date_string, "%Y-%m-%dT%H:%M")
-        except ValueError:
-            # Invalid format
-            raise ValueError(f"Invalid datetime format: {date_string}")
+        normalized = date_string[:-1] + "+00:00" if date_string.endswith("Z") else date_string
+        parsed = datetime.fromisoformat(normalized)
+    except (TypeError, ValueError):
+        raise ValueError(f"Invalid datetime format: {date_string}") from None
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed
 
 
 def parse_time_string(time_string):

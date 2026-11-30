@@ -9,7 +9,7 @@ import sqlite3
 from typing import Dict, List, Any, Optional, Tuple
 from collections import defaultdict
 import statistics
-from database import DB_FILE
+from database import DatabaseManager
 
 def get_time_slot(hour: int) -> str:
     """Convert hour to time slot label"""
@@ -271,9 +271,7 @@ def generate_insights(db_path: Optional[str] = None, days_back: int = 30) -> Dic
     Returns:
         Dictionary containing various insights and recommendations
     """
-    conn = sqlite3.connect(db_path or DB_FILE)
-    
-    try:
+    with DatabaseManager(db_path).get_connection() as conn:
         insights = {
             'generated_at': datetime.now().isoformat(),
             'analysis_period_days': days_back,
@@ -327,6 +325,3 @@ def generate_insights(db_path: Optional[str] = None, days_back: int = 30) -> Dic
         insights['recommendations'] = recommendations
         
         return insights
-        
-    finally:
-        conn.close()

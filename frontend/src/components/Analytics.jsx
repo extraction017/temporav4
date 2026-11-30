@@ -4,14 +4,13 @@ import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, L
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import ConfirmDialog from './ConfirmDialog';
+import { API_BASE_URL } from '../utils/constants';
 import './Analytics.css';
 
 // Register Chart.js components
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, LineElement, PointElement, RadialLinearScale, Tooltip, Legend, Filler);
 
 ChartJS.defaults.font.family = 'system-ui, -apple-system, sans-serif';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
 // Chart color palette
 const CATEGORY_COLORS = {

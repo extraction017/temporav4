@@ -6,34 +6,91 @@ Minimal MVP version with core operations only
 import sqlite3
 import json
 import os
+import sys
+import tempfile
 from datetime import datetime
 from contextlib import contextmanager
+from contextvars import ContextVar
+from utils.datetime_utils import parse_datetime
 
 # Get the directory where this file is located (backend/)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
+_active_test_database = ContextVar("tempora_test_database", default=None)
+
+
+class EventConflictError(Exception):
+    """Raised when an event interval conflicts with the current schedule."""
+
+
+class LockedEventError(Exception):
+    """Raised when a time change targets a locked event."""
+
+
+def _is_test_execution():
+    return os.environ.get("TEMPORA_TESTING") == "1" or "pytest" in sys.modules
+
+
+def _validate_test_database_path(path):
+    resolved_path = os.path.realpath(os.fspath(path))
+    temporary_root = os.path.realpath(tempfile.gettempdir())
+    try:
+        inside_temporary_root = os.path.commonpath(
+            [resolved_path, temporary_root]
+        ) == temporary_root
+    except ValueError:
+        inside_temporary_root = False
+
+    if not inside_temporary_root or resolved_path == temporary_root:
+        raise RuntimeError(
+            "Tests may only use an isolated database under the system temporary directory"
+        )
+    return resolved_path
 
 
 class DatabaseManager:
     """Manages SQLite database operations for Tempora event system."""
     
-    def __init__(self, db_path=DB_FILE):
-        """Initialize database manager with path to database file."""
-        self.db_path = db_path
+    def __init__(self, db_path=None):
+        """Create a manager without opening or initializing a database."""
+        self._db_path = os.fspath(db_path) if db_path is not None else None
+
+    @property
+    def db_path(self):
+        if _is_test_execution():
+            path = self._db_path or _active_test_database.get()
+            if path is None:
+                raise RuntimeError(
+                    "No isolated test database is active; refusing persistent database access"
+                )
+            return _validate_test_database_path(path)
+        return self._db_path or os.environ.get("TEMPORA_DB_PATH") or DB_FILE
+
+    @contextmanager
+    def use_database(self, db_path):
+        """Temporarily bind this execution context to a database file."""
+        path = os.fspath(db_path)
+        if _is_test_execution():
+            path = _validate_test_database_path(path)
+        token = _active_test_database.set(path)
+        try:
+            yield
+        finally:
+            _active_test_database.reset(token)
         
     @contextmanager
     def get_connection(self):
         """Context manager for database connections with proper cleanup."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10)
         conn.row_factory = sqlite3.Row  # Enable column access by name
         conn.execute("PRAGMA foreign_keys = ON")  # Enable foreign key constraints
         try:
             yield conn
             conn.commit()
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            raise e
+            raise
         finally:
             conn.close()
     
@@ -42,20 +99,19 @@ class DatabaseManager:
         if not os.path.exists(SCHEMA_FILE):
             raise FileNotFoundError(f"Schema file '{SCHEMA_FILE}' not found")
         
-        with open(SCHEMA_FILE, 'r') as f:
+        with open(SCHEMA_FILE, 'r', encoding="utf-8") as f:
             schema_sql = f.read()
         
         with self.get_connection() as conn:
-            conn.executescript(schema_sql)
-        
-        print(f"Database initialized: {self.db_path}")
+            conn.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
     
     def get_all_events(self):
         """Retrieve all events from database as list of dictionaries."""
         with self.get_connection() as conn:
-            cursor = conn.execute("SELECT * FROM events ORDER BY start_time")
-            rows = cursor.fetchall()
-            return [self._row_to_dict(row) for row in rows]
+            events = [self._row_to_dict(row) for row in conn.execute(
+                "SELECT * FROM events"
+            )]
+            return sorted(events, key=lambda event: parse_datetime(event["start"]))
     
     def get_future_events(self, from_date=None):
         """
@@ -68,18 +124,18 @@ class DatabaseManager:
         Returns:
             List of event dictionaries with end_time >= from_date
         """
-        if from_date is None:
-            from_date = datetime.now().isoformat()
-        
-        query = """
-            SELECT * FROM events 
-            WHERE end_time >= ?
-            ORDER BY start_time
-        """
+        cutoff = parse_datetime(from_date) if from_date else datetime.now()
+        if cutoff is None:
+            raise ValueError("from_date must be a valid datetime")
         with self.get_connection() as conn:
-            cursor = conn.execute(query, (from_date,))
-            rows = cursor.fetchall()
-            return [self._row_to_dict(row) for row in rows]
+            events = [self._row_to_dict(row) for row in conn.execute(
+                "SELECT * FROM events"
+            )]
+            future = [
+                event for event in events
+                if parse_datetime(event["end"]) >= cutoff
+            ]
+            return sorted(future, key=lambda event: parse_datetime(event["start"]))
     
     def get_event_by_id(self, event_id):
         """Retrieve a single event by ID."""
@@ -88,17 +144,11 @@ class DatabaseManager:
             row = cursor.fetchone()
             return self._row_to_dict(row) if row else None
     
-    def create_event(self, event_dict):
+    def create_event(self, event_dict, history_operation=None):
         """
         Insert a new event into database.
         Returns the created event with its new ID.
         """
-        # Extract fields from event dictionary
-        fields = [
-            'title', 'priority', 'type', 'category', 'start_time', 'end_time', 'locked',
-            'parent_id', 'duration', 'frequency', 'earliest_start', 'deadline'
-        ]
-        
         # Handle preferred_time: convert dict to JSON string if present
         preferred_time = event_dict.get('preferred_time')
         if isinstance(preferred_time, dict):
@@ -113,13 +163,22 @@ class DatabaseManager:
         """
         
         # Map field names: start/end → start_time/end_time for database
+        start = event_dict.get("start", event_dict.get("start_time"))
+        end = event_dict.get("end", event_dict.get("end_time"))
+        start_dt = parse_datetime(start)
+        end_dt = parse_datetime(end)
+        if start_dt is None or end_dt is None or end_dt <= start_dt:
+            raise ValueError("Events require a valid interval with end after start")
+        start = start_dt.isoformat()
+        end = end_dt.isoformat()
+
         values = (
             event_dict.get('title'),
             event_dict.get('priority'),
             event_dict.get('type'),
             event_dict.get('category', 'Personal'),  # Default to Personal if not specified
-            event_dict.get('start'),  # Maps to start_time in DB
-            event_dict.get('end'),    # Maps to end_time in DB
+            start,
+            end,
             1 if event_dict.get('locked', False) else 0,
             event_dict.get('parent_id'),
             event_dict.get('duration'),
@@ -131,23 +190,47 @@ class DatabaseManager:
         )
         
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if self._has_conflict(conn, start, end):
+                raise EventConflictError("Time slot is occupied")
             cursor = conn.execute(query, values)
             event_id = cursor.lastrowid
+            if history_operation:
+                snapshot = dict(conn.execute(
+                    "SELECT * FROM events WHERE id = ?", (event_id,)
+                ).fetchone())
+                conn.execute(
+                    "INSERT INTO event_history (event_id, operation, snapshot) "
+                    "VALUES (?, ?, ?)",
+                    (event_id, history_operation, json.dumps(snapshot)),
+                )
         
         # Return the created event with its new ID
         return self.get_event_by_id(event_id)
     
-    def delete_event(self, event_id):
+    def delete_event(self, event_id, history_operation=None):
         """
         Delete an event by ID.
         Cascades to delete recurring instances due to foreign key constraint.
         Returns True if deleted, False if not found.
         """
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ?", (event_id,)
+            ).fetchone()
+            if event is None:
+                return False
+            if history_operation:
+                conn.execute(
+                    "INSERT INTO event_history (event_id, operation, snapshot) "
+                    "VALUES (?, ?, ?)",
+                    (event_id, history_operation, json.dumps(dict(event))),
+                )
             cursor = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
             return cursor.rowcount > 0
     
-    def update_event(self, event_id, updates):
+    def update_event(self, event_id, updates, history_operation=None):
         """
         Update an existing event with the provided fields.
         
@@ -160,26 +243,78 @@ class DatabaseManager:
         """
         if not updates:
             return True  # Nothing to update
-        
-        # Build SET clause dynamically
-        set_clauses = []
-        values = []
-        
-        for key, value in updates.items():
-            set_clauses.append(f"{key} = ?")
-            values.append(value)
-        
-        # Add updated_at timestamp
-        set_clauses.append("updated_at = CURRENT_TIMESTAMP")
-        
-        # Add event_id for WHERE clause
-        values.append(event_id)
-        
-        query = f"UPDATE events SET {', '.join(set_clauses)} WHERE id = ?"
-        
+
+        allowed_fields = {
+            "title", "priority", "type", "category", "start_time", "end_time",
+            "locked", "parent_id", "duration", "frequency", "earliest_start",
+            "deadline", "preferred_time", "notes",
+        }
+        invalid_fields = set(updates) - allowed_fields
+        if invalid_fields:
+            raise ValueError(f"Unsupported event fields: {sorted(invalid_fields)}")
+
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT * FROM events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            if current is None:
+                return False
+
+            current_start = parse_datetime(current["start_time"])
+            current_end = parse_datetime(current["end_time"])
+            if current_start is None or current_end is None or current_end <= current_start:
+                raise ValueError(f"Event {event_id} has an invalid stored interval")
+            start_dt = parse_datetime(updates.get("start_time", current["start_time"]))
+            end_dt = parse_datetime(updates.get("end_time", current["end_time"]))
+            if start_dt is None or end_dt is None or end_dt <= start_dt:
+                raise ValueError("Events require a valid interval with end after start")
+            start = start_dt.isoformat()
+            end = end_dt.isoformat()
+            interval_changed = (
+                start != current_start.isoformat() or end != current_end.isoformat()
+            )
+            if interval_changed and current["locked"]:
+                raise LockedEventError("Locked events cannot be moved")
+            if interval_changed and self._has_conflict(
+                conn, start, end, exclude_id=event_id
+            ):
+                raise EventConflictError("Time slot is occupied")
+            if history_operation:
+                conn.execute(
+                    "INSERT INTO event_history (event_id, operation, snapshot) "
+                    "VALUES (?, ?, ?)",
+                    (event_id, history_operation, json.dumps(dict(current))),
+                )
+
+            normalized_updates = dict(updates)
+            if "start_time" in normalized_updates or "end_time" in normalized_updates:
+                normalized_updates["start_time"] = start
+                normalized_updates["end_time"] = end
+            set_clauses = [f"{key} = ?" for key in normalized_updates]
+            values = list(normalized_updates.values())
+            set_clauses.append("updated_at = ?")
+            values.append(datetime.now().isoformat(timespec="microseconds"))
+            values.append(event_id)
+            query = f"UPDATE events SET {', '.join(set_clauses)} WHERE id = ?"
             cursor = conn.execute(query, values)
             return cursor.rowcount > 0
+
+    @staticmethod
+    def _has_conflict(conn, start_time, end_time, exclude_id=None):
+        start = parse_datetime(start_time)
+        end = parse_datetime(end_time)
+        if start is None or end is None or end <= start:
+            raise ValueError("A valid interval is required for conflict checking")
+        for event in conn.execute("SELECT id, start_time, end_time FROM events"):
+            if exclude_id is not None and event["id"] == exclude_id:
+                continue
+            event_start = parse_datetime(event["start_time"])
+            event_end = parse_datetime(event["end_time"])
+            if event_start and event_end and start < event_end and end > event_start:
+                return True
+        return False
     
     def delete_recurring_instance(self, event_id):
         """
@@ -325,86 +460,6 @@ class DatabaseManager:
             
             return [row['id'] for row in cursor.fetchall()]
     
-    def find_breaks_after_event(self, event_id):
-        """
-        DEPRECATED: Breaks are now virtual (calculated from gaps).
-        This method is kept for backward compatibility but returns empty list.
-        
-        Args:
-            event_id: ID of the event to find breaks after
-        
-        Returns:
-            List of break event IDs (always empty now - breaks are virtual)
-        """
-        return []  # Virtual breaks are not stored in database
-    
-    def update_event_times(self, event_id, start_time, end_time):
-        """
-        Update only start and end times of an event.
-        Used for schedule optimization.
-        
-        Args:
-            event_id: ID of event to update
-            start_time: New start time (ISO format string)
-            end_time: New end time (ISO format string)
-        
-        Returns:
-            True if updated, False if event not found
-        """
-        with self.get_connection() as conn:
-            cursor = conn.execute("""
-                UPDATE events 
-                SET start_time = ?, end_time = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-            """, (start_time, end_time, event_id))
-            return cursor.rowcount > 0
-    
-    def bulk_update_event_times(self, updates):
-        """
-        Update multiple events' times in a single transaction.
-        Ensures atomic updates - all succeed or all fail.
-        
-        Args:
-            updates: List of dicts with keys 'id', 'start', 'end'
-                    e.g., [{'id': 1, 'start': '2025-10-13T09:00:00', 'end': '2025-10-13T10:00:00'}]
-        
-        Returns:
-            Number of events updated
-        """
-        if not updates:
-            return 0
-        
-        with self.get_connection() as conn:
-            count = 0
-            for update in updates:
-                cursor = conn.execute("""
-                    UPDATE events 
-                    SET start_time = ?, end_time = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE id = ?
-                """, (update['start'], update['end'], update['id']))
-                count += cursor.rowcount
-            return count
-    
-    def get_events_in_range(self, start_date, end_date):
-        """
-        Get all events that overlap with a date range.
-        Includes events that start, end, or span across the range.
-        
-        Args:
-            start_date: Range start (ISO format string)
-            end_date: Range end (ISO format string)
-        
-        Returns:
-            List of event dictionaries
-        """
-        with self.get_connection() as conn:
-            cursor = conn.execute("""
-                SELECT * FROM events 
-                WHERE start_time < ? AND end_time > ?
-                ORDER BY start_time
-            """, (end_date, start_date))
-            return [self._row_to_dict(row) for row in cursor.fetchall()]
-    
     def check_conflicts(self, start_time, end_time, exclude_id=None):
         """
         Check if a time slot conflicts with existing events.
@@ -418,23 +473,10 @@ class DatabaseManager:
         Returns:
             True if conflict exists, False if slot is free
         """
-        # SQLite stores ISO local timestamps, so compare the intervals directly.
-        query = """
-            SELECT COUNT(*) as count FROM events
-            WHERE start_time < ? 
-            AND end_time > ?
-        """
-        params = [end_time, start_time]
-        
-        # Exclude specific event if updating
-        if exclude_id is not None:
-            query += " AND id != ?"
-            params.append(exclude_id)
-        
         with self.get_connection() as conn:
-            cursor = conn.execute(query, params)
-            result = cursor.fetchone()
-            return result['count'] > 0
+            return self._has_conflict(
+                conn, start_time, end_time, exclude_id=exclude_id
+            )
     
     def toggle_lock(self, event_id):
         """
@@ -474,11 +516,7 @@ class DatabaseManager:
             'locked': bool(row['locked'])
         }
         
-        # Add notes field safely (handle if column doesn't exist yet)
-        try:
-            event['notes'] = row['notes'] if row['notes'] is not None else ''
-        except (KeyError, IndexError):
-            event['notes'] = ''
+        event['notes'] = row['notes'] or ''
         
         # Add optional fields only if they're not NULL
         if row['parent_id'] is not None:
@@ -492,34 +530,27 @@ class DatabaseManager:
         if row['deadline'] is not None:
             event['deadline'] = row['deadline']
         if row['preferred_time'] is not None:
-            # Parse JSON string back to dict
-            try:
-                event['preferred_time'] = json.loads(row['preferred_time'])
-            except json.JSONDecodeError:
-                event['preferred_time'] = {}
+            event['preferred_time'] = json.loads(row['preferred_time'])
         
         return event
     
     def get_events_in_range(self, start_date, end_date):
-        """
-        Get events within a specific date range for health score analysis.
-        
-        Args:
-            start_date: ISO format datetime string (inclusive)
-            end_date: ISO format datetime string (inclusive)
-        
-        Returns:
-            List of event dictionaries within the date range
-        """
-        query = """
-            SELECT * FROM events 
-            WHERE start_time >= ? AND start_time <= ?
-            ORDER BY start_time
-        """
+        """Return events overlapping the half-open interval [start_date, end_date)."""
+        start = parse_datetime(start_date)
+        end = parse_datetime(end_date)
+        if start is None or end is None or end <= start:
+            raise ValueError("A valid date interval is required")
         with self.get_connection() as conn:
-            cursor = conn.execute(query, (start_date, end_date))
-            rows = cursor.fetchall()
-            return [self._row_to_dict(row) for row in rows]
+            events = (
+                self._row_to_dict(row)
+                for row in conn.execute("SELECT * FROM events")
+            )
+            matching = [
+                event for event in events
+                if parse_datetime(event["start"]) < end
+                and parse_datetime(event["end"]) > start
+            ]
+            return sorted(matching, key=lambda event: parse_datetime(event["start"]))
     
     def get_user_preferences(self, user_id=1):
         """
@@ -572,7 +603,7 @@ class DatabaseManager:
                     work_start = ?,
                     work_end = ?,
                     round_to_minutes = ?,
-                    updated_at = CURRENT_TIMESTAMP
+                    updated_at = ?
                 WHERE user_id = ?
             """, (
                 preferences.get('sleep_start', '23:00'),
@@ -580,6 +611,7 @@ class DatabaseManager:
                 preferences.get('work_start', '09:00'),
                 preferences.get('work_end', '18:00'),
                 preferences.get('round_to_minutes', 5),
+                datetime.now().isoformat(timespec="microseconds"),
                 user_id
             ))
         
@@ -602,7 +634,18 @@ class DatabaseManager:
             else:
                 cursor = conn.execute(query)
             rows = cursor.fetchall()
-            return [self._row_to_dict(row) for row in rows]
+            return [
+                self._row_to_dict(row)
+                if {"start_time", "end_time", "type"}.issubset(row.keys())
+                else dict(row)
+                for row in rows
+            ]
+
+    def execute_update(self, query, params=None):
+        """Execute one statement and return its affected-row count."""
+        with self.get_connection() as conn:
+            cursor = conn.execute(query, params or ())
+            return cursor.rowcount
 
 
 # Global database instance

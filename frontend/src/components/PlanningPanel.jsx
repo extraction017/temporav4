@@ -90,7 +90,10 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
     if (!preview?.moves?.length) return;
     setLoading(true);
     try {
-      await axios.post(`${API_BASE_URL}/planning/apply`, { moves: preview.moves });
+      await axios.post(`${API_BASE_URL}/planning/apply`, {
+        plan_id: preview.plan_id,
+        moves: preview.moves,
+      });
       await onRefresh();
       await previewPlan();
       toast.success('Flexible tasks rescheduled');

@@ -98,6 +98,9 @@ def index():
 
 
 if __name__ == "__main__":
+    from database import db
+
+    db.init_db()
     # Run Flask development server
     # host="0.0.0.0" allows connections from other devices on network
     # port=5000 is default Flask port

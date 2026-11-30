@@ -6,22 +6,9 @@ from datetime import datetime, timedelta
 from database import db
 
 
-@pytest.fixture(autouse=True)
-def isolate_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "db_path", str(tmp_path / "events.db"))
-    db.init_db()
-
-
 class TestDragAndDrop:
     """Test event drag-and-drop validation"""
 
-    def setup_method(self):
-        """Clear database before each test"""
-        with db.get_connection() as conn:
-            conn.execute("DELETE FROM events")
-            conn.execute("DELETE FROM event_history")
-            conn.commit()
-    
     def test_drag_unlocked_event_no_conflict(self):
         """Test dragging an unlocked event to a free slot"""
         # Create an event

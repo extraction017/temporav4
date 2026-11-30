@@ -2,9 +2,8 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import ConfirmDialog from './ConfirmDialog';
+import { API_BASE_URL } from '../utils/constants';
 import './TemplateLibrary.css';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 
 const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
   const [templates, setTemplates] = useState([]);

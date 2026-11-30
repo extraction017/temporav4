@@ -1,13 +1,12 @@
 import React, { useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import { API_BASE_URL } from '../utils/constants';
 import FormField from './FormField';
 import ScoreImpact from './ScoreImpact';
 import EditScopeDialog from './EditScopeDialog';
 import { VALIDATION } from '../utils/constants';
 import { useScoreImpact } from '../hooks/useScoreImpact';
-
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 
 /**
  * EditEventModal Component

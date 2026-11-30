@@ -12,7 +12,7 @@ HTTP endpoints for event CRUD operations:
 
 from flask import request, jsonify
 from datetime import timedelta
-from database import db
+from database import EventConflictError, LockedEventError, db
 from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime
 from scheduling.recurring_handler import handle_recurring_event
@@ -114,29 +114,25 @@ def register_event_routes(app):
         
         print(f"Event found: {event.get('title')} (type: {event.get('type')}, parent_id: {event.get('parent_id')})")
         
-        # Record history before deletion
-        try:
-            record_history(event_id, 'delete', event)
-        except Exception as e:
-            print(f"Warning: Failed to record history: {e}")
-        
         deleted_count = 0
         
         if mode == 'this_instance' and event['type'] == 'recurring_instance':
             # Delete only this specific instance
+            record_history(event_id, 'delete', event)
             success = db.delete_recurring_instance(event_id)
             if success:
                 deleted_count = 1
         
         elif mode == 'all_future' and event['type'] == 'recurring_instance':
             # Delete this and all future instances
+            record_history(event_id, 'delete', event)
             print(f"  Mode: all_future, deleting future instances...")
             deleted_count = db.delete_future_recurring_instances(event_id)
             print(f"  deleted_count = {deleted_count}")
         
         else:
             # Default mode: delete the event (and all its instances if it's a parent)
-            success = db.delete_event(event_id)
+            success = db.delete_event(event_id, history_operation="delete")
             if success:
                 deleted_count = 1
         
@@ -261,25 +257,19 @@ def register_event_routes(app):
                     return jsonify({"error": "Updated duration conflicts with another event"}), 409
         
         # Time fields - check for conflicts if changing times
-        time_changed = False
         if "start" in data or "end" in data:
-            # Record history before update
-            try:
-                record_history(event_id, 'update', event)
-            except Exception as e:
-                print(f"Warning: Failed to record history: {e}")
-            
-            time_changed = True
             # Use the API payload value if provided, otherwise fall back to the stored event fields
             new_start = data.get("start", event.get("start"))
             new_end = data.get("end", event.get("end"))
 
             # Validate datetime format
             try:
-                parse_datetime(new_start)
-                parse_datetime(new_end)
+                start_dt = parse_datetime(new_start)
+                end_dt = parse_datetime(new_end)
             except ValueError as e:
                 return jsonify({"error": f"Invalid datetime format: {str(e)}"}), 400
+            if start_dt is None or end_dt is None or end_dt <= start_dt:
+                return jsonify({"error": "Event end time must be after its start time"}), 400
 
             # Check for conflicts with other events (excluding this event)
             conflicts = db.check_conflicts(new_start, new_end, exclude_id=event_id)
@@ -291,7 +281,16 @@ def register_event_routes(app):
             updates["end_time"] = new_end
         
         # Update the event in database
-        success = db.update_event(event_id, updates)
+        try:
+            success = db.update_event(
+                event_id, updates, history_operation="update" if updates else None
+            )
+        except EventConflictError as error:
+            return jsonify({"error": str(error)}), 409
+        except LockedEventError as error:
+            return jsonify({"error": str(error)}), 409
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
         
         if not success:
             return jsonify({"error": "Failed to update event"}), 500
@@ -360,13 +359,12 @@ def register_event_routes(app):
             })
             if _check_conflicts(new_event):
                 return jsonify({"error": "Time slot is occupied"}), 409
-            created_event = db.create_event(new_event)
-            
-            # Record history for new event
             try:
-                record_history(created_event['id'], 'create', created_event)
-            except Exception as e:
-                print(f"Warning: Failed to record history: {e}")
+                created_event = db.create_event(
+                    new_event, history_operation="create"
+                )
+            except EventConflictError as error:
+                return jsonify({"error": str(error)}), 409
             
             return jsonify(created_event), 201
             
@@ -377,7 +375,10 @@ def register_event_routes(app):
             return jsonify(new_event), 201
             
         elif event_type == "floating":
-            success = handle_floating_event(data, new_event)
+            try:
+                success = handle_floating_event(data, new_event)
+            except EventConflictError:
+                return jsonify({"error": "Time slot is occupied"}), 409
             if not success:
                 return jsonify({"error": "Could not schedule floating event"}), 409
             return jsonify(new_event), 201

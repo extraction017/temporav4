@@ -77,5 +77,5 @@ def handle_floating_event(data, new_event):
         "deadline": deadline.isoformat(),
         "preferred_time": preferred,
     })
-    db.create_event(new_event)
+    db.create_event(new_event, history_operation="create")
     return True

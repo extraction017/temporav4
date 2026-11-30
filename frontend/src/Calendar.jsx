@@ -1,4 +1,4 @@
-import React, { useCallback, useState, useEffect, useRef, useMemo } from 'react';
+import React, { Suspense, lazy, useCallback, useState, useEffect, useRef, useMemo } from 'react';
 import FullCalendar from "@fullcalendar/react";
 import "@fullcalendar/react/skeleton.css";
 import dayGridPlugin from "@fullcalendar/react/daygrid";
@@ -9,7 +9,6 @@ import '@fullcalendar/react/themes/monarch/theme.css';
 import '@fullcalendar/react/themes/monarch/palettes/blue.css';
 import axios from "axios";
 import toast from 'react-hot-toast';
-import { Chart as ChartJS, ArcElement, BarElement, Tooltip, Legend } from 'chart.js';
 
 // Styles
 import './Calendar.css';
@@ -22,7 +21,7 @@ import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useUndo } from './hooks/useUndo';
 
 // Components
-import Analytics from './components/Analytics';
+const Analytics = lazy(() => import('./components/Analytics.jsx'));
 import GuideModal from './components/GuideModal';
 import TemplateLibrary from './components/TemplateLibrary';
 import EventContextMenu from './components/EventContextMenu';
@@ -38,8 +37,6 @@ import RescheduleForm from './components/EventForms/RescheduleForm';
 
 // Utils
 import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_URL } from './utils/constants';
-
-ChartJS.register(ArcElement, BarElement, Tooltip, Legend);
 
 const ChevronIcon = ({ direction = 'right' }) => (
   <svg
@@ -575,16 +572,20 @@ const Calendar = ({ theme, onThemeChange }) => {
       )}
 
       {/* Analytics Dashboard */}
-      <Analytics 
-        statistics={statistics} 
-        theme={theme}
-        onClose={() => {
-          setStatistics(null);
-          setWeekOffset(0);
-        }}
-        onWeekChange={handleWeekNavigation}
-        weekOffset={weekOffset}
-      />
+      {statistics && (
+        <Suspense fallback={null}>
+          <Analytics
+            statistics={statistics}
+            theme={theme}
+            onClose={() => {
+              setStatistics(null);
+              setWeekOffset(0);
+            }}
+            onWeekChange={handleWeekNavigation}
+            weekOffset={weekOffset}
+          />
+        </Suspense>
+      )}
 
       {activeForm && (
         <div

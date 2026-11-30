@@ -14,6 +14,20 @@ Read PRODUCT.md and ARCHITECTURE.md before making changes. This is a product rei
 - No placeholder implementations, fake functionality, speculative abstractions, unnecessary wrappers, duplicate implementations, TODO substitutes, meaningless comments or tests that merely mirror implementation. Remove superseded code after verifying replacement. Prefer simpler UX over explanatory copy or additional settings.
 - No arbitrary LOC targets, blind upgrades or rewrites for novelty. Verify compatibility, licensing and actual benefit. Keep one source of truth for each business rule.
 
+## Visual acceptance
+
+A passing build is not evidence of a functioning or well-designed user interface.
+
+For significant UI changes, verify that all primary working surfaces and essential content are actually visible and interactive in a real browser.
+
+Inspect populated application states and rendered screenshots.
+
+A missing primary interface, invisible calendar, broken layout or inaccessible core workflow is a release-blocking regression.
+
+Never report visual success based solely on DOM existence, component rendering, HTTP status codes or successful compilation.
+
+If the user reports a visual or functional regression, treat it as a failed acceptance test. Reproduce and resolve it rather than defending previous implementation decisions.
+
 ## Verification and stopping
 - Establish a baseline first. For each completed slice, run applicable tests, type checks, lint and build; add behavioral regression tests. Verify rendered UI and real interactions with browser tools if available. Never weaken tests to manufacture success.
 - Make local commits at verified checkpoints if possible; never push. Leave a buildable state, or clearly report the actual blocker. If time/credits run low, finish or safely revert the incomplete slice. Stop after the requested scope/time budget as best you can; do not pretend to have a reliable clock if unavailable.
