@@ -182,6 +182,21 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
     }
   };
 
+  const toggleLock = async task => {
+    setLoading(true);
+    try {
+      await axios.post(`${API_BASE_URL}/events/${task.allocation.id}/lock`);
+      await onRefresh();
+      await fetchTasks();
+      await previewPlan();
+      toast.success(task.allocation.locked ? 'Time block unlocked' : 'Time block locked');
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not change lock state');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   if (!open) return null;
 
   return (
@@ -327,11 +342,73 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
           <ul className="task-list">
             {scheduledTasks.map(task => (
               <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
-                <div className="task-item-copy">
-                  <strong>{task.title}</strong>
-                  <span>{task.duration} min · {new Date(task.allocation.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span>
-                </div>
-                <button type="button" onClick={() => removeAllocation(task)} disabled={loading}>Remove block</button>
+                {editingId === task.id ? (
+                  <form className="task-edit" onSubmit={saveTask}>
+                    <label className="visually-hidden" htmlFor={`edit-title-${task.id}`}>Task title</label>
+                    <input
+                      id={`edit-title-${task.id}`}
+                      value={editTitle}
+                      onChange={event => setEditTitle(event.target.value)}
+                    />
+                    <div className="task-edit-fields">
+                      <label>
+                        Duration
+                        <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))}>
+                          <option value={30}>30 min</option>
+                          <option value={60}>1 hour</option>
+                          <option value={90}>1.5 hours</option>
+                          <option value={120}>2 hours</option>
+                        </select>
+                      </label>
+                      <label>
+                        Due
+                        <input type="datetime-local" value={editDeadline} onChange={event => setEditDeadline(event.target.value)} />
+                      </label>
+                    </div>
+                    <div className="task-edit-actions">
+                      <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
+                      <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="task-complete"
+                      onClick={() => removeTask(task, true)}
+                      aria-label={`Complete ${task.title}`}
+                    >
+                      <svg viewBox="0 0 18 18" aria-hidden="true">
+                        <circle cx="9" cy="9" r="6.5" />
+                        <path d="m6 9 2 2 4-4" />
+                      </svg>
+                    </button>
+                    <div className="task-item-copy">
+                      <strong>{task.title}</strong>
+                      <span>
+                        {task.duration} min · {new Date(task.allocation.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}
+                        {task.allocation.locked ? ' · Locked' : ''}
+                      </span>
+                    </div>
+                    <details className="task-actions-menu">
+                      <summary aria-label={`Actions for ${task.title}`}>
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <circle cx="3" cy="8" r="1.2" fill="currentColor" />
+                          <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+                          <circle cx="13" cy="8" r="1.2" fill="currentColor" />
+                        </svg>
+                      </summary>
+                      <div>
+                        <button type="button" onClick={() => startEditing(task)}>Edit task</button>
+                        <button type="button" onClick={() => toggleLock(task)}>
+                          {task.allocation.locked ? 'Unlock block' : 'Lock block'}
+                        </button>
+                        <button type="button" onClick={() => removeAllocation(task)}>Remove block</button>
+                        <button type="button" onClick={() => removeTask(task)}>Cancel task</button>
+                      </div>
+                    </details>
+                  </>
+                )}
               </li>
             ))}
           </ul>
@@ -346,9 +423,19 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               <li className="task-item" key={task.id}>
                 <div className="task-item-copy"><strong>{task.title}</strong><span>Completed</span></div>
                 <button type="button" onClick={async () => {
-                  await axios.post(`${API_BASE_URL}/tasks/${task.id}/reopen`);
-                  await fetchTasks();
-                }}>Reopen</button>
+                  setLoading(true);
+                  try {
+                    await axios.post(`${API_BASE_URL}/tasks/${task.id}/reopen`);
+                    await onRefresh();
+                    await fetchTasks();
+                    await previewPlan();
+                    toast.success('Task reopened');
+                  } catch (error) {
+                    toast.error(error.response?.data?.error || 'Could not reopen task');
+                  } finally {
+                    setLoading(false);
+                  }
+                }} disabled={loading}>Reopen</button>
               </li>
             ))}
           </ul>
