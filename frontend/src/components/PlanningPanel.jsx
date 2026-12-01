@@ -41,11 +41,15 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   const [editTitle, setEditTitle] = useState('');
   const [editDuration, setEditDuration] = useState(60);
   const [editDeadline, setEditDeadline] = useState('');
+  const [tasks, setTasks] = useState([]);
 
-  const tasks = useMemo(
-    () => events.filter(event => event.type === 'floating'),
-    [events],
-  );
+  const openTasks = useMemo(() => tasks.filter(task => task.status === 'open'), [tasks]);
+  const completedTasks = useMemo(() => tasks.filter(task => task.status === 'completed'), [tasks]);
+
+  const fetchTasks = useCallback(async () => {
+    const response = await axios.get(`${API_BASE_URL}/tasks`);
+    setTasks(response.data);
+  }, []);
 
   const previewPlan = useCallback(async () => {
     setLoading(true);
@@ -66,12 +70,13 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
 
   useEffect(() => {
     if (open) {
+      void fetchTasks();
       void previewPlan();
     } else {
       setPreview(null);
       onPreviewChange(null);
     }
-  }, [open, events, onPreviewChange, previewPlan]);
+  }, [open, events, onPreviewChange, previewPlan, fetchTasks]);
 
   const addTask = async event => {
     event.preventDefault();
@@ -79,18 +84,17 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
 
     setLoading(true);
     try {
-      await axios.post(`${API_BASE_URL}/events`, {
-        type: 'floating',
+      await axios.post(`${API_BASE_URL}/tasks`, {
         title: title.trim(),
         priority: 'medium',
         category: 'Work',
-        duration: String(duration),
+        duration,
         earliest_start: formatLocalDateTime(new Date()),
         deadline,
         preferred_time: { enabled: false, start: null, end: null },
       });
       setTitle('');
-      await onRefresh();
+      await fetchTasks();
       toast.success('Task added to the plan');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not add task');
@@ -106,8 +110,10 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
       await axios.post(`${API_BASE_URL}/planning/apply`, {
         plan_id: preview.plan_id,
         moves: preview.moves,
+        new_allocations: preview.new_allocations || [],
       });
       await onRefresh();
+      await fetchTasks();
       await previewPlan();
       toast.success('Flexible tasks rescheduled');
     } catch (error) {
@@ -128,13 +134,13 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
     event.preventDefault();
     setLoading(true);
     try {
-      await axios.put(`${API_BASE_URL}/events/${editingId}`, {
+      await axios.put(`${API_BASE_URL}/tasks/${editingId}`, {
         title: editTitle.trim(),
         duration: editDuration,
         deadline: editDeadline,
       });
       setEditingId(null);
-      await onRefresh();
+      await fetchTasks();
       toast.success('Task updated');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not update task');
@@ -146,8 +152,8 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   const removeTask = async (task, completed = false) => {
     setLoading(true);
     try {
-      await axios.delete(`${API_BASE_URL}/events/${task.id}`);
-      await onRefresh();
+      await axios.post(`${API_BASE_URL}/tasks/${task.id}/${completed ? 'complete' : 'cancel'}`);
+      await fetchTasks();
       toast.success(completed ? 'Task completed' : 'Task removed');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not remove task');
@@ -163,7 +169,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
       <header className="task-lane-header">
         <div>
           <h2>Plan your time</h2>
-          <p>{tasks.length === 0 ? 'Schedule tasks intelligently around your commitments, deadlines and focus time.' : `${tasks.length} task${tasks.length === 1 ? '' : 's'} ready for time`}</p>
+          <p>{openTasks.length === 0 ? 'Capture work even when the calendar is full.' : `${openTasks.length} open task${openTasks.length === 1 ? '' : 's'}`}</p>
         </div>
         <button type="button" className="lane-close" onClick={onClose} aria-label="Close task lane">
           <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -214,11 +220,11 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
           </button>
         </div>
 
-        {tasks.length === 0 ? (
+        {openTasks.length === 0 ? (
           <p className="queue-empty">Your commitments stay fixed. Add a task and Tempora will look for a clear window.</p>
         ) : (
           <ul className="task-list">
-            {tasks.map(task => (
+            {openTasks.map(task => (
               <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
                 {editingId === task.id ? (
                   <form className="task-edit" onSubmit={saveTask}>
@@ -293,6 +299,23 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         )}
       </section>
 
+      {completedTasks.length > 0 && (
+        <details className="task-queue completed-tasks">
+          <summary>Completed ({completedTasks.length})</summary>
+          <ul className="task-list">
+            {completedTasks.map(task => (
+              <li className="task-item" key={task.id}>
+                <div className="task-item-copy"><strong>{task.title}</strong><span>Completed</span></div>
+                <button type="button" onClick={async () => {
+                  await axios.post(`${API_BASE_URL}/tasks/${task.id}/reopen`);
+                  await fetchTasks();
+                }}>Reopen</button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
       <section className="schedule-preview" aria-label="Suggested schedule changes" aria-live="polite">
         <div className="lane-section-heading">
           <h3>Schedule preview</h3>
@@ -306,7 +329,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               {loading ? 'Preparing…' : 'Apply schedule'}
             </button>
           </>
-        ) : preview.moves.length === 0 ? (
+        ) : preview.moves.length === 0 && !(preview.new_allocations || []).length ? (
           <>
             <p className="preview-empty">
               {preview.infeasible.length
@@ -320,11 +343,16 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         ) : (
           <>
             <ul className="suggested-moves">
-              {preview.moves.map(move => (
+              {(preview.moves || []).concat((preview.new_allocations || []).map(allocation => ({
+                ...allocation,
+                id: `new-${allocation.task_id}`,
+                old_start: null,
+                new_start: allocation.new_start,
+              }))).map(move => (
                 <li className="suggested-move" key={move.id}>
                   <strong>{move.title}</strong>
                   <div className="move-route">
-                    <time dateTime={move.old_start}>{formatDateTime(move.old_start)}</time>
+                    <time dateTime={move.old_start}>{move.old_start ? formatDateTime(move.old_start) : 'Inbox'}</time>
                     <svg viewBox="0 0 18 12" aria-hidden="true">
                       <path d="M1 6h15m-4-4 4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
                     </svg>
@@ -335,7 +363,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               ))}
             </ul>
             <button type="button" className="apply-plan" onClick={applyPlan} disabled={loading}>
-              {loading ? 'Applying…' : `Apply ${preview.moves.length} change${preview.moves.length === 1 ? '' : 's'}`}
+              {loading ? 'Applying…' : `Apply ${(preview.moves.length || 0) + (preview.new_allocations?.length || 0)} change${(preview.moves.length || 0) + (preview.new_allocations?.length || 0) === 1 ? '' : 's'}`}
             </button>
           </>
         )}
