@@ -20,5 +20,7 @@ Adaptive planning uses one simulation model: fixed, recurring and locked events 
 
 Shared floating-task feasibility is authoritative in `backend/scheduling/core.py`. Initial placement, replanning and recurring slot discovery use its work-hour, sleep, occupancy, deadline, earliest-start and grid-rounding semantics; recurring expansion retains its own occurrence-series lifecycle.
 
+Scheduling timestamps use Europe/Berlin local wall time for persistence and display. Candidate generation skips nonexistent local starts and rejects allocations whose start or end is ambiguous, because persisted wall timestamps do not retain the repeated-hour fold; offset-aware inputs retain their represented instant for bounds and conflict comparisons. Task durations and interval overlap use elapsed UTC time, while recurring occurrences retain their local wall-clock semantics.
+
 ## Data and verification
 Protect existing data with compatible or reversible migrations; use disposable local test data during overhaul. Establish a build/test baseline and verify representative scheduling invariants, boundary conditions and user workflows. For UI changes, inspect rendered results and test actual interactions when possible. Record only enduring system boundaries and invariants here, not progress or test logs.

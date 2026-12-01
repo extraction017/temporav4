@@ -5,6 +5,7 @@ from utils.datetime_utils import (
     parse_datetime,
     parse_time_string,
     resolve_local_datetime,
+    schedule_now,
 )
 
 
@@ -19,7 +20,7 @@ def wall_datetime(value):
 
 
 def add_elapsed_minutes(start, duration_minutes):
-    start_aware = resolve_local_datetime(wall_datetime(start), ambiguous="reject")
+    start_aware = resolve_local_datetime(start, ambiguous="reject")
     if start_aware is None:
         return None
     return (start_aware.astimezone(timezone.utc) + timedelta(minutes=duration_minutes)).astimezone(
@@ -48,9 +49,8 @@ def overlaps_sleep(start, end, preferences):
     if sleep_start == sleep_end:
         return False
     sleep_end_is_next_day = sleep_end <= sleep_start
-    current = start
-    while current < end:
-        day = current.date()
+    day = start.date() - timedelta(days=1)
+    while day <= end.date():
         sleep_begin = datetime.combine(day, sleep_start)
         sleep_finish = datetime.combine(
             day + timedelta(days=1) if sleep_end_is_next_day else day,
@@ -58,25 +58,55 @@ def overlaps_sleep(start, end, preferences):
         )
         if sleep_finish <= sleep_begin:
             sleep_finish += timedelta(days=1)
-        if current < sleep_finish and end > sleep_begin:
+        if start < sleep_finish and end > sleep_begin:
             return True
-        current = datetime.combine(day + timedelta(days=1), time.min)
+        day += timedelta(days=1)
     return False
 
 
+def _instant(value):
+    aware = resolve_local_datetime(value, ambiguous="reject")
+    if aware is None:
+        raise ValueError("A timestamp is required")
+    return aware.astimezone(timezone.utc)
+
+
+def _bound(value, *, allow_nonexistent=False):
+    if isinstance(value, str):
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        parsed = datetime.fromisoformat(normalized)
+    else:
+        parsed = value
+    if parsed is None:
+        return None, None
+    if parsed.tzinfo is None:
+        try:
+            aware = resolve_local_datetime(parsed, ambiguous="reject")
+        except ValueError as error:
+            if allow_nonexistent and "Nonexistent local time" in str(error):
+                return parsed, None
+            raise
+    else:
+        aware = resolve_local_datetime(parsed)
+    return (
+        aware.astimezone(get_schedule_timezone()).replace(tzinfo=None),
+        aware.astimezone(timezone.utc),
+    )
+
+
 def overlaps_events(start, end, events, exclude_id=None):
-    start_utc = resolve_local_datetime(wall_datetime(start), ambiguous="earlier").astimezone(timezone.utc)
-    end_utc = resolve_local_datetime(wall_datetime(end), ambiguous="earlier").astimezone(timezone.utc)
+    start_utc = _instant(start)
+    end_utc = _instant(end)
     for event in events:
         if exclude_id is not None and event.get("id") == exclude_id:
             continue
-        event_start = parse_datetime(event.get("start"))
-        event_end = parse_datetime(event.get("end"))
-        if event_start and event_end:
-            event_start_utc = resolve_local_datetime(wall_datetime(event_start), ambiguous="earlier").astimezone(timezone.utc)
-            event_end_utc = resolve_local_datetime(wall_datetime(event_end), ambiguous="earlier").astimezone(timezone.utc)
-            if start_utc < event_end_utc and end_utc > event_start_utc:
-                return True
+        try:
+            event_start_utc = _instant(event.get("start"))
+            event_end_utc = _instant(event.get("end"))
+        except (TypeError, ValueError):
+            return True
+        if start_utc < event_end_utc and end_utc > event_start_utc:
+            return True
     return False
 
 
@@ -110,14 +140,15 @@ def daily_load(events, day):
     total = 0
     day_start = datetime.combine(day, time.min)
     day_end = datetime.combine(day + timedelta(days=1), time.min)
-    day_start_utc = resolve_local_datetime(day_start).astimezone(timezone.utc)
-    day_end_utc = resolve_local_datetime(day_end).astimezone(timezone.utc)
+    day_start_utc = _instant(day_start)
+    day_end_utc = _instant(day_end)
     for event in events:
-        start = parse_datetime(event.get("start"))
-        end = parse_datetime(event.get("end"))
-        if start and end:
-            start_utc = resolve_local_datetime(start).astimezone(timezone.utc)
-            end_utc = resolve_local_datetime(end).astimezone(timezone.utc)
+        try:
+            start_utc = _instant(event.get("start"))
+            end_utc = _instant(event.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if end_utc > start_utc:
             overlap_start = max(start_utc, day_start_utc)
             overlap_end = min(end_utc, day_end_utc)
             if overlap_end > overlap_start:
@@ -127,7 +158,11 @@ def daily_load(events, day):
 
 def score_candidate(task, start, end, schedule, preferences, deadline):
     preferred = preferred_time_score(start, task.get("preferred_time"))
-    slack_minutes = max(0, int((deadline - start).total_seconds() / 60))
+    start_utc = _instant(start)
+    end_utc = _instant(end)
+    slack_minutes = max(
+        0, int((_instant(deadline) - start_utc).total_seconds() / 60)
+    )
     urgency_score = (
         140 if slack_minutes <= 4 * 60
         else 100 if slack_minutes <= 24 * 60
@@ -140,14 +175,15 @@ def score_candidate(task, start, end, schedule, preferences, deadline):
 
     nearest_gap = None
     for event in schedule:
-        event_start = parse_datetime(event.get("start"))
-        event_end = parse_datetime(event.get("end"))
-        if not event_start or not event_end:
+        try:
+            event_start = _instant(event.get("start"))
+            event_end = _instant(event.get("end"))
+        except (TypeError, ValueError):
             continue
-        if event_end <= start:
-            gap = int((start - event_end).total_seconds() / 60)
-        elif event_start >= end:
-            gap = int((event_start - end).total_seconds() / 60)
+        if event_end <= start_utc:
+            gap = int((start_utc - event_end).total_seconds() / 60)
+        elif event_start >= end_utc:
+            gap = int((event_start - end_utc).total_seconds() / 60)
         else:
             continue
         nearest_gap = gap if nearest_gap is None else min(nearest_gap, gap)
@@ -155,18 +191,28 @@ def score_candidate(task, start, end, schedule, preferences, deadline):
         10 if nearest_gap is not None else 5
     )
 
-    category_score = sum(
-        4 for event in schedule
-        if parse_datetime(event.get("start")) is not None
-        and parse_datetime(event["start"]).date() == start.date()
-        and event.get("category") == task.get("category")
-    )
+    category_score = 0
+    for event in schedule:
+        if event.get("category") != task.get("category") or not event.get("start"):
+            continue
+        try:
+            event_day, _ = _bound(event["start"])
+        except (TypeError, ValueError):
+            continue
+        if event_day.date() == start.date():
+            category_score += 4
 
     stability_score = 0
-    current_start = parse_datetime(task.get("_existing_start")) if task.get("_existing_start") else None
+    if task.get("_existing_start"):
+        try:
+            current_start, current_start_utc = _bound(task["_existing_start"])
+        except (TypeError, ValueError):
+            current_start = current_start_utc = None
+    else:
+        current_start = current_start_utc = None
     if current_start:
         stability_score = max(0, 20 - abs((start.date() - current_start.date()).days) * 5)
-        if start == current_start:
+        if start_utc == current_start_utc:
             stability_score += 500
 
     return (
@@ -182,21 +228,53 @@ def score_candidate(task, start, end, schedule, preferences, deadline):
 
 def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
                          horizon_end=None):
-    current_start = parse_datetime(task.get("start"))
-    current_end = parse_datetime(task.get("end"))
-    earliest = parse_datetime(earliest) if isinstance(earliest, str) else earliest
-    deadline = parse_datetime(deadline) if isinstance(deadline, str) else deadline
-    now = wall_datetime(now or datetime.now())
+    try:
+        current_start, current_start_utc = (
+            _bound(task.get("start")) if task.get("start") else (None, None)
+        )
+        current_end, current_end_utc = (
+            _bound(task.get("end")) if task.get("end") else (None, None)
+        )
+        earliest, earliest_utc = _bound(earliest, allow_nonexistent=True)
+        deadline, deadline_utc = _bound(deadline)
+        now, now_utc = _bound(now or schedule_now())
+        horizon_end, horizon_end_utc = _bound(horizon_end)
+    except (TypeError, ValueError):
+        return []
+
     earliest = earliest or current_start or now
-    earliest = max(earliest, now)
+    if earliest_utc is None:
+        earliest = max(earliest, now)
+    elif now_utc is not None and earliest_utc < now_utc:
+        earliest = now
+        earliest_utc = now_utc
     deadline = deadline or horizon_end
-    if not deadline or earliest > deadline:
+    deadline_utc = deadline_utc or horizon_end_utc
+    if horizon_end and deadline:
+        if (
+            deadline_utc is not None
+            and horizon_end_utc is not None
+            and horizon_end_utc < deadline_utc
+        ) or (
+            deadline_utc is None
+            and horizon_end_utc is not None
+            and deadline > horizon_end
+        ):
+            deadline = horizon_end
+            deadline_utc = horizon_end_utc
+    if not deadline or (
+        earliest_utc is None and earliest > deadline
+    ) or (
+        earliest_utc is not None
+        and deadline_utc is not None
+        and earliest_utc > deadline_utc
+    ):
         return []
 
     duration = task.get("duration")
     try:
         duration_minutes = int(duration) if duration is not None else int(
-            (current_end - current_start).total_seconds() / 60
+            (current_end_utc - current_start_utc).total_seconds() / 60
         )
     except (TypeError, ValueError):
         return []
@@ -206,52 +284,57 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
     candidates = []
 
     day = earliest.date()
-    while datetime.combine(day, time.min) <= deadline:
-        cursor = ceil_to_interval(
-            max(datetime.combine(day, parse_time_string(
-                preferences.get("work_start", "09:00")
-            ),), earliest),
-            interval,
+    while day <= deadline.date():
+        work_start = datetime.combine(
+            day, parse_time_string(preferences.get("work_start", "09:00"))
         )
+        cursor = ceil_to_interval(max(work_start, earliest), interval)
         day_end = datetime.combine(
             day, parse_time_string(preferences.get("work_end", "18:00"))
         )
-        while True:
+        while cursor <= day_end and cursor <= deadline:
             try:
-                cursor = resolve_local_datetime(
-                    cursor, ambiguous="earlier"
-                ).replace(tzinfo=None)
-                slot_end_aware = add_elapsed_minutes(cursor, duration_minutes)
+                start_aware = resolve_local_datetime(cursor, ambiguous="reject")
+                slot_end_aware = (
+                    start_aware.astimezone(timezone.utc)
+                    + timedelta(minutes=duration_minutes)
+                ).astimezone(get_schedule_timezone())
                 slot_end = slot_end_aware.replace(tzinfo=None)
+                resolve_local_datetime(slot_end, ambiguous="reject")
             except ValueError:
-                next_candidate = resolve_local_datetime(
-                    wall_datetime(cursor) + timedelta(minutes=interval),
-                    ambiguous="earlier",
-                )
-                if next_candidate is None:
-                    break
-                cursor = next_candidate.replace(tzinfo=None)
+                cursor += timedelta(minutes=interval)
                 continue
-            if wall_datetime(slot_end) > min(day_end, deadline):
-                break
+            start_utc = start_aware.astimezone(timezone.utc)
+            end_utc = slot_end_aware.astimezone(timezone.utc)
+            if (
+                earliest_utc is not None and start_utc < earliest_utc
+            ) or (
+                now_utc is not None and start_utc < now_utc
+            ):
+                cursor += timedelta(minutes=interval)
+                continue
+            if deadline_utc is not None and end_utc > deadline_utc:
+                cursor += timedelta(minutes=interval)
+                continue
+            if slot_end > min(day_end, deadline):
+                cursor += timedelta(minutes=interval)
+                continue
             if (
                 within_work_hours(cursor, slot_end, preferences)
                 and not overlaps_sleep(cursor, slot_end, preferences)
                 and not overlaps_events(cursor, slot_end, schedule)
             ):
                 score = score_candidate(
-                    task, cursor, slot_end, schedule, preferences, deadline
+                    task,
+                    cursor,
+                    slot_end,
+                    schedule,
+                    preferences,
+                    deadline_utc or deadline,
                 )
-                candidates.append((score, cursor, slot_end))
-            next_cursor = add_elapsed_minutes(cursor, interval)
-            if next_cursor is None:
-                break
-            cursor = next_cursor.replace(tzinfo=None)
+                candidates.append((score, cursor, slot_end, start_utc))
+            cursor += timedelta(minutes=interval)
         day += timedelta(days=1)
 
-    candidates.sort(key=lambda candidate: (
-        -candidate[0],
-        candidate[1],
-        candidate[2],
-    ))
-    return candidates
+    candidates.sort(key=lambda candidate: (-candidate[0], candidate[3]))
+    return [(score, start, end) for score, start, end, _ in candidates]

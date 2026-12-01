@@ -461,8 +461,8 @@ def test_dst_earliest_and_deadline_reject_outside_window():
     preferences = {
         "work_start": "01:00",
         "work_end": "05:00",
-        "sleep_start": "23:00",
-        "sleep_end": "07:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
         "round_to_minutes": 15,
     }
     earliest = resolve_local_datetime(
@@ -486,6 +486,338 @@ def test_dst_earliest_and_deadline_reject_outside_window():
     _, start, end = spring_gap_candidates[0]
     assert start.isoformat() == "2027-03-28T03:00:00"
     assert end.isoformat() == "2027-03-28T04:00:00"
+
+
+def test_overnight_sleep_protects_the_previous_day_interval():
+    from scheduling.core import overlaps_sleep
+
+    preferences = {"sleep_start": "23:00", "sleep_end": "07:00"}
+
+    assert overlaps_sleep(
+        datetime(2027, 3, 29, 2), datetime(2027, 3, 29, 3), preferences
+    )
+    assert not overlaps_sleep(
+        datetime(2027, 3, 29, 7), datetime(2027, 3, 29, 8), preferences
+    )
+
+
+def test_candidate_iteration_skips_nonexistent_spring_starts():
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 30,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+
+    candidates = find_candidate_slots(
+        task,
+        [],
+        preferences,
+        datetime(2027, 3, 28, 2, 15),
+        datetime(2027, 3, 28, 4),
+        datetime(2027, 3, 28, 1),
+    )
+
+    assert candidates
+    assert candidates[0][1] == datetime(2027, 3, 28, 3)
+    assert all(candidate[1].hour != 2 for candidate in candidates)
+
+
+def test_candidate_iteration_skips_both_repeated_autumn_hours():
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "04:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 30,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+
+    candidates = find_candidate_slots(
+        task,
+        [],
+        preferences,
+        datetime(2027, 10, 31, 1, 30),
+        datetime(2027, 10, 31, 3, 30),
+        datetime(2027, 10, 31, 0, 30),
+    )
+
+    assert candidates
+    assert candidates[0][1] == datetime(2027, 10, 31, 3)
+    assert all(candidate[1].hour != 2 for candidate in candidates)
+
+
+def test_autumn_transition_candidate_duration_uses_elapsed_time():
+    from scheduling.core import find_candidate_slots
+    from utils.datetime_utils import resolve_local_datetime
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "04:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 180,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+    candidates = find_candidate_slots(
+        task,
+        [],
+        preferences,
+        datetime(2027, 10, 31, 1, 30),
+        datetime(2027, 10, 31, 3, 45),
+        datetime(2027, 10, 31, 0, 30),
+    )
+    slot = next(
+        candidate for candidate in candidates
+        if candidate[1] == datetime(2027, 10, 31, 1, 30)
+    )
+    start = resolve_local_datetime(slot[1], "Europe/Berlin")
+    end = resolve_local_datetime(slot[2], "Europe/Berlin")
+
+    assert slot[2] == datetime(2027, 10, 31, 3, 30)
+    assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) == timedelta(minutes=180)
+
+
+def test_spring_candidate_duration_uses_elapsed_time():
+    from scheduling.core import find_candidate_slots
+    from utils.datetime_utils import resolve_local_datetime
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 60,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+    candidates = find_candidate_slots(
+        task,
+        [],
+        preferences,
+        datetime(2027, 3, 28, 1, 30),
+        datetime(2027, 3, 28, 4),
+        datetime(2027, 3, 28, 1),
+    )
+    slot = next(
+        candidate for candidate in candidates
+        if candidate[1] == datetime(2027, 3, 28, 1, 30)
+    )
+    start = resolve_local_datetime(slot[1], "Europe/Berlin")
+    end = resolve_local_datetime(slot[2], "Europe/Berlin")
+
+    assert slot[2] == datetime(2027, 3, 28, 3, 30)
+    assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) == timedelta(minutes=60)
+
+
+def test_candidate_scoring_uses_elapsed_deadline_slack_across_spring_gap():
+    from scheduling.core import score_candidate
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "07:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 60,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+    start = datetime(2027, 3, 28, 1, 30)
+    end = datetime(2027, 3, 28, 3, 30)
+
+    near_score = score_candidate(
+        task, start, end, [], preferences, datetime(2027, 3, 28, 5, 45)
+    )
+    distant_score = score_candidate(
+        task, start, end, [], preferences, datetime(2027, 3, 28, 6, 45)
+    )
+
+    assert near_score - distant_score == 40
+
+
+def test_impossible_nonexistent_spring_window_returns_no_candidates():
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {"duration": 15, "priority": "medium", "category": "Work"}
+
+    assert find_candidate_slots(
+        task,
+        [],
+        preferences,
+        datetime(2027, 3, 28, 2, 15),
+        datetime(2027, 3, 28, 2, 45),
+        datetime(2027, 3, 28, 1),
+    ) == []
+
+
+def test_conflict_and_deadline_comparisons_preserve_offset_aware_instants():
+    from scheduling.core import find_candidate_slots, overlaps_events
+    from utils.datetime_utils import resolve_local_datetime
+
+    repeated_hour_event = [{
+        "start": "2027-10-31T02:00:00+01:00",
+        "end": "2027-10-31T02:30:00+01:00",
+    }]
+    assert not overlaps_events(
+        "2027-10-31T02:15:00+02:00",
+        "2027-10-31T02:20:00+02:00",
+        repeated_hour_event,
+    )
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "04:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {"duration": 30, "priority": "medium", "category": "Work"}
+    candidates = find_candidate_slots(
+        task,
+        [],
+        preferences,
+        "2027-10-31T01:00:00+02:00",
+        "2027-10-31T02:30:00+02:00",
+        "2027-10-31T00:30:00+02:00",
+    )
+
+    assert candidates
+    deadline_utc = resolve_local_datetime(
+        "2027-10-31T02:30:00+02:00", "Europe/Berlin"
+    ).astimezone(timezone.utc)
+    assert all(
+        resolve_local_datetime(candidate[2], "Europe/Berlin").astimezone(timezone.utc)
+        <= deadline_utc
+        for candidate in candidates
+    )
+
+
+def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
+    import planning_engine
+    from utils.datetime_utils import resolve_local_datetime
+
+    preferences = db.get_user_preferences()
+    preferences.update({
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    })
+    db.update_user_preferences(preferences)
+    day = datetime(2027, 3, 28)
+    task = db.create_event({
+        "title": "DST transition task",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": day.replace(hour=4).isoformat(),
+        "end": day.replace(hour=5).isoformat(),
+        "duration": 60,
+        "earliest_start": day.replace(hour=1, minute=30).isoformat(),
+        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "preferred_time": {"enabled": False},
+    })
+    monkeypatch.setattr(
+        planning_engine, "schedule_now", lambda: day.replace(hour=0, minute=30)
+    )
+    client = app.test_client()
+
+    preview = _preview(client)
+
+    assert len(preview["moves"]) == 1
+    move = preview["moves"][0]
+    assert move["new_start"] == "2027-03-28T01:30:00"
+    assert move["new_end"] == "2027-03-28T03:30:00"
+    applied = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert applied.status_code == 200, applied.get_json()
+    updated = db.get_event_by_id(task["id"])
+    assert updated["start"] == move["new_start"]
+    assert updated["end"] == move["new_end"]
+    assert (
+        resolve_local_datetime(updated["end"], "Europe/Berlin").astimezone(timezone.utc)
+        - resolve_local_datetime(updated["start"], "Europe/Berlin").astimezone(timezone.utc)
+    ) == timedelta(minutes=60)
+
+
+def test_preview_is_not_persisted_if_schedule_changes_during_planning(monkeypatch):
+    import planning_engine
+
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day)
+    entered_build = Event()
+    continue_build = Event()
+    result = {}
+    original_preview_id = planning_engine._preview_id
+
+    def pause_after_snapshot(*args):
+        plan_id = original_preview_id(*args)
+        entered_build.set()
+        assert continue_build.wait(timeout=5)
+        return plan_id
+
+    monkeypatch.setattr(planning_engine, "_preview_id", pause_after_snapshot)
+
+    def create_preview():
+        result["plan"] = planning_engine.plan_tasks(
+            horizon_days=3, now=day.replace(hour=8)
+        )
+
+    worker = Thread(target=copy_context().run, args=(create_preview,))
+    worker.start()
+    assert entered_build.wait(timeout=5)
+    db.update_event(task["id"], {"title": "Changed during preview"})
+    continue_build.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert result["plan"]["moves"]
+    with db.get_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM planning_previews WHERE plan_id = ?",
+            (result["plan"]["plan_id"],),
+        ).fetchone()[0] == 0
 
 
 def test_ordinary_timestamp_is_unambiguous_with_strict_policy():
@@ -547,3 +879,19 @@ def test_daily_load_counts_midnight_overlap_only_on_its_day():
     }]
     assert daily_load(events, day) == 30
     assert daily_load(events, day + timedelta(days=1)) == 90
+
+
+def test_daily_load_uses_actual_duration_on_dst_transition_days():
+    from scheduling.core import daily_load
+
+    spring_events = [{
+        "start": "2027-03-28T00:30:00",
+        "end": "2027-03-28T04:30:00",
+    }]
+    autumn_events = [{
+        "start": "2027-10-31T00:30:00",
+        "end": "2027-10-31T04:30:00",
+    }]
+
+    assert daily_load(spring_events, datetime(2027, 3, 28).date()) == 180
+    assert daily_load(autumn_events, datetime(2027, 10, 31).date()) == 300

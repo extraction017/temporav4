@@ -1,10 +1,14 @@
 import hashlib
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from database import db
-from utils.datetime_utils import parse_datetime, schedule_now, elapsed_minutes
-from datetime import timezone
+from utils.datetime_utils import (
+    get_schedule_timezone,
+    parse_datetime,
+    resolve_local_datetime,
+    schedule_now,
+)
 from scheduling.core import find_candidate_slots, within_work_hours, overlaps_sleep
 
 
@@ -71,23 +75,42 @@ def _minutes(start, end):
     return max(0, int((end - start).total_seconds() / 60))
 
 
+def _schedule_instant(value):
+    aware = resolve_local_datetime(value, ambiguous="reject")
+    if aware is None:
+        raise ValueError("A timestamp is required")
+    return aware.astimezone(timezone.utc)
+
+
+def _allocation_timestamp(value):
+    aware = resolve_local_datetime(value, ambiguous="reject")
+    if aware is None:
+        raise ValueError("A timestamp is required")
+    local = aware.astimezone(get_schedule_timezone())
+    wall = local.replace(tzinfo=None)
+    resolve_local_datetime(wall, ambiguous="reject")
+    return aware.astimezone(timezone.utc), wall
+
+
 def _candidate_slots(task, schedule, preferences, horizon_end, now):
-    earliest = parse_datetime(task.get("earliest_start")) or parse_datetime(task["start"]) or now
-    deadline = parse_datetime(task.get("deadline")) or horizon_end
+    earliest = task.get("earliest_start") or task.get("start") or now
+    deadline = task.get("deadline") or horizon_end
     return find_candidate_slots(
         task,
         schedule,
         preferences,
         earliest,
-        min(deadline, horizon_end),
+        deadline,
         now,
         horizon_end,
     )
 
 
 def _move_reason(task, score, now):
-    deadline = parse_datetime(task.get("deadline"))
-    if deadline and (deadline - now).total_seconds() <= 24 * 60 * 60:
+    deadline = task.get("deadline")
+    if deadline and (
+        _schedule_instant(deadline) - _schedule_instant(now)
+    ).total_seconds() <= 24 * 60 * 60:
         return "Moved to protect an urgent deadline"
     if score >= 180:
         return "Placed in a protected, low-load work window"
@@ -174,21 +197,27 @@ def plan_tasks(horizon_days=14, now=None):
         events, preferences = _read_schedule(conn)
         result = _build_plan(events, preferences, horizon_days, now)
         snapshot_id = _plan_id(events, preferences)
-        plan_id = _preview_id(snapshot_id, result["moves"])
-        if result["moves"]:
-            conn.execute(
-                "DELETE FROM planning_previews WHERE snapshot_id != ?",
-                (snapshot_id,),
-            )
-            conn.execute(
-                "INSERT OR REPLACE INTO planning_previews "
-                "(plan_id, snapshot_id, moves_json) VALUES (?, ?, ?)",
-                (
-                    plan_id,
-                    snapshot_id,
-                    json.dumps(_move_signature(result["moves"]), sort_keys=True),
-                ),
-            )
+    plan_id = _preview_id(snapshot_id, result["moves"])
+    if result["moves"]:
+        with db.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current_events, current_preferences = _read_schedule(conn)
+            if _plan_id(current_events, current_preferences) == snapshot_id:
+                conn.execute(
+                    "DELETE FROM planning_previews WHERE snapshot_id != ?",
+                    (snapshot_id,),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO planning_previews "
+                    "(plan_id, snapshot_id, moves_json) VALUES (?, ?, ?)",
+                    (
+                        plan_id,
+                        snapshot_id,
+                        json.dumps(
+                            _move_signature(result["moves"]), sort_keys=True
+                        ),
+                    ),
+                )
     result["plan_id"] = plan_id
     return result
 
@@ -198,6 +227,7 @@ def _validate_moves(events, preferences, moves, now):
     updates = []
     rejected = []
     seen = set()
+    now_utc = _schedule_instant(now)
 
     for move in moves:
         event_id = move["id"]
@@ -211,36 +241,42 @@ def _validate_moves(events, preferences, moves, now):
             continue
 
         try:
-            old_start = parse_datetime(move["old_start"])
-            old_end = parse_datetime(move["old_end"])
-            start = parse_datetime(move["new_start"])
-            end = parse_datetime(move["new_end"])
+            old_start = _schedule_instant(move["old_start"])
+            old_end = _schedule_instant(move["old_end"])
+            start_utc, start = _allocation_timestamp(move["new_start"])
+            end_utc, end = _allocation_timestamp(move["new_end"])
+            current_start = _schedule_instant(event["start"])
+            current_end = _schedule_instant(event["end"])
         except (TypeError, ValueError):
             rejected.append(event_id)
             continue
-        current_start = parse_datetime(event["start"])
-        current_end = parse_datetime(event["end"])
         if (
-            not old_start
-            or not old_end
-            or not start
-            or not end
-            or old_start != current_start
+            old_start != current_start
             or old_end != current_end
-            or end <= start
-            or start < now
-            or start == current_start and end == current_end
+            or end_utc <= start_utc
+            or start_utc < now_utc
+            or start_utc == current_start and end_utc == current_end
         ):
             rejected.append(event_id)
             continue
 
         duration = int(event.get("duration") or _minutes(current_start, current_end))
-        deadline = parse_datetime(event.get("deadline"))
-        earliest = parse_datetime(event.get("earliest_start"))
+        try:
+            deadline = (
+                _schedule_instant(event["deadline"])
+                if event.get("deadline") else None
+            )
+            earliest = (
+                _schedule_instant(event["earliest_start"])
+                if event.get("earliest_start") else None
+            )
+        except (TypeError, ValueError):
+            rejected.append(event_id)
+            continue
         if (
-            elapsed_minutes(start, end) != duration
-            or (deadline and end > deadline)
-            or (earliest and start < earliest)
+            int((end_utc - start_utc).total_seconds() / 60) != duration
+            or (deadline and end_utc > deadline)
+            or (earliest and start_utc < earliest)
             or not within_work_hours(start, end, preferences)
             or overlaps_sleep(start, end, preferences)
         ):
@@ -250,8 +286,8 @@ def _validate_moves(events, preferences, moves, now):
             "id": event_id,
             "start": start.isoformat(),
             "end": end.isoformat(),
-            "parsed_start": start,
-            "parsed_end": end,
+            "parsed_start": start_utc,
+            "parsed_end": end_utc,
         })
 
     moving_ids = {update["id"] for update in updates}
@@ -259,14 +295,13 @@ def _validate_moves(events, preferences, moves, now):
         for event in events:
             if event["id"] in moving_ids:
                 continue
-            start = parse_datetime(event["start"])
-            end = parse_datetime(event["end"])
-            if (
-                start
-                and end
-                and update["parsed_start"] < end
-                and update["parsed_end"] > start
-            ):
+            try:
+                start = _schedule_instant(event["start"])
+                end = _schedule_instant(event["end"])
+            except (TypeError, ValueError):
+                rejected.append(update["id"])
+                break
+            if update["parsed_start"] < end and update["parsed_end"] > start:
                 rejected.append(update["id"])
                 break
 
