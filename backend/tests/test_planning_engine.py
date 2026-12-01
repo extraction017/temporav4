@@ -101,6 +101,13 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
     assert repeated.status_code == 409
     assert repeated.get_json()["applied"] == 0
 
+    # The former slot became ineligible when work hours changed. Undo cannot
+    # restore it until those hours allow it again.
+    rejected_undo = client.post("/undo")
+    assert rejected_undo.status_code == 409
+    assert db.get_event_by_id(task["id"]) == updated
+    db.update_user_preferences({"work_start": "09:00"})
+
     undone = client.post("/undo")
     assert undone.status_code == 200
     assert undone.get_json()["operation"] == "optimize"

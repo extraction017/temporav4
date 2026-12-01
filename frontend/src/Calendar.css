@@ -863,7 +863,7 @@
 }
 
 .event-lock {
-  color: var(--ink-soft);
+  color: inherit;
   font-size: 10px;
   font-weight: 600;
 }

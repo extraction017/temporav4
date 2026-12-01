@@ -71,9 +71,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     updatePreference
   } = usePreferences();
 
-  const { canUndo, isUndoing, performUndo } = useUndo(() => {
-    fetchEvents(); // Refresh events after undo
-  });
+  const { canUndo, isUndoing, performUndo, checkUndoAvailable } = useUndo(fetchEvents);
 
   const {
     formData,
@@ -165,6 +163,10 @@ const Calendar = ({ theme, onThemeChange }) => {
   }, [fetchEvents]);
 
   useEffect(() => {
+    void checkUndoAvailable();
+  }, [events, checkUndoAvailable]);
+
+  useEffect(() => {
     const planningRailBreakpoint = window.matchMedia('(min-width: 901px)');
     const syncPlanningRail = event => setShowPlanning(event.matches);
     planningRailBreakpoint.addEventListener('change', syncPlanningRail);
@@ -240,7 +242,7 @@ const Calendar = ({ theme, onThemeChange }) => {
 
     // Check for conflicts with other events (excluding the current event)
     const hasConflict = events.some(existingEvent => {
-      if (existingEvent.id === event.id) return false; // Skip self
+      if (String(existingEvent.id) === String(event.id)) return false; // Skip self
       
       const existingStart = new Date(existingEvent.start);
       const existingEnd = new Date(existingEvent.end || existingStart.getTime() + 60 * 60 * 1000);

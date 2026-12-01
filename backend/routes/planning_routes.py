@@ -25,8 +25,11 @@ def apply_plan():
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be an object"}), 400
     moves = data.get("moves")
-    if not isinstance(moves, list) or not moves:
-        return jsonify({"error": "moves must be a non-empty list"}), 400
+    new_allocations = data.get("new_allocations", [])
+    if not isinstance(moves, list) or not isinstance(new_allocations, list):
+        return jsonify({"error": "moves and new_allocations must be lists"}), 400
+    if not moves and not new_allocations:
+        return jsonify({"error": "moves or new_allocations must be non-empty"}), 400
     plan_id = data.get("plan_id")
     if not isinstance(plan_id, str) or len(plan_id) != 64:
         return jsonify({"error": "plan_id must be a valid preview identifier"}), 400
@@ -40,9 +43,17 @@ def apply_plan():
             or any(not isinstance(move[field], str) for field in required_fields - {"id"})
         ):
             return jsonify({"error": "Each move must contain an id and valid preview times"}), 400
+    for allocation in new_allocations:
+        if (
+            not isinstance(allocation, dict)
+            or not isinstance(allocation.get("task_id"), int)
+            or not isinstance(allocation.get("new_start"), str)
+            or not isinstance(allocation.get("new_end"), str)
+        ):
+            return jsonify({"error": "Each new allocation must contain a task_id and preview times"}), 400
 
     try:
-        applied = apply_schedule_plan(plan_id, moves)
+        applied = apply_schedule_plan(plan_id, moves, new_allocations)
     except PlanRejected as error:
         return jsonify({
             "success": False,

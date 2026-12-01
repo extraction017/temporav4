@@ -201,6 +201,7 @@
 
 .task-queue {
   min-height: 0;
+  flex: 0 0 auto;
 }
 
 .lane-section-heading {
@@ -569,6 +570,7 @@
 }
 
 .schedule-preview {
+  flex: 0 0 auto;
   margin-top: 18px;
   padding: 12px;
   border: 1px solid var(--line);

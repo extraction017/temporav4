@@ -112,13 +112,79 @@ class DatabaseManager:
                 }
                 if "series_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
+                if "task_id" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+            task_history_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
+            ).fetchone()
+            if task_history_exists:
+                task_history_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(task_history)")
+                }
+                if "undone_at" not in task_history_columns:
+                    conn.execute("ALTER TABLE task_history ADD COLUMN undone_at TEXT")
             conn.commit()
-            conn.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
+            before_schema = "DROP TRIGGER IF EXISTS cleanup_old_history;\n"
+            after_schema = ""
+            if conn.execute("PRAGMA foreign_key_list(task_history)").fetchone():
+                before_schema += """
+                    ALTER TABLE task_history RENAME TO old_task_history;
+                    DROP INDEX IF EXISTS idx_task_history_task;
+                """
+                after_schema = """
+                    INSERT INTO task_history
+                        (id, task_id, operation, snapshot, undone_at, timestamp)
+                    SELECT id, task_id, operation, snapshot, undone_at, timestamp
+                    FROM old_task_history;
+                    DROP TABLE old_task_history;
+                """
+            conn.executescript(
+                "BEGIN IMMEDIATE;\n" + before_schema + schema_sql + after_schema + "\nCOMMIT;"
+            )
+            self._migrate_legacy_floating_tasks()
+
+    def _migrate_legacy_floating_tasks(self):
+        """Create durable tasks for legacy floating events without duplicating them."""
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            floating = conn.execute(
+                "SELECT * FROM events WHERE type = 'floating' AND task_id IS NULL"
+            ).fetchall()
+            for event in floating:
+                cursor = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tasks (
+                        title, notes, priority, category, duration,
+                        earliest_start, deadline, preferred_time, legacy_event_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event["title"], event["notes"] or "", event["priority"],
+                        event["category"], event["duration"] or max(
+                            1,
+                            int((parse_datetime(event["end_time"]) -
+                                 parse_datetime(event["start_time"])).total_seconds() / 60)
+                        ),
+                        event["earliest_start"], event["deadline"],
+                        event["preferred_time"], event["id"],
+                        event["created_at"] or datetime.now().isoformat(),
+                        event["updated_at"] or datetime.now().isoformat(),
+                    ),
+                )
+                task = conn.execute(
+                    "SELECT id FROM tasks WHERE legacy_event_id = ?", (event["id"],)
+                ).fetchone()
+                if task:
+                    conn.execute(
+                        "UPDATE events SET task_id = ? WHERE id = ?",
+                        (task["id"], event["id"]),
+                    )
     
     def get_all_events(self):
         """Retrieve all events from database as list of dictionaries."""
         with self.get_connection() as conn:
-            events = [self._row_to_dict(row) for row in conn.execute(
+            events = [self._project_task_metadata(conn, self._row_to_dict(row)) for row in conn.execute(
                 "SELECT * FROM events"
             )]
             return sorted(events, key=lambda event: parse_datetime(event["start"]))
@@ -152,7 +218,27 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,))
             row = cursor.fetchone()
-            return self._row_to_dict(row) if row else None
+            return self._project_task_metadata(conn, self._row_to_dict(row)) if row else None
+
+    @staticmethod
+    def _project_task_metadata(conn, event):
+        if not event or not event.get("task_id"):
+            return event
+        task = conn.execute(
+            "SELECT title, notes, priority, category, duration, earliest_start, "
+            "deadline, preferred_time, status FROM tasks WHERE id = ?",
+            (event["task_id"],),
+        ).fetchone()
+        if not task:
+            return event
+        if task["status"] != "open":
+            event["task_status"] = task["status"]
+        for field in ("title", "notes", "priority", "category", "duration",
+                      "earliest_start", "deadline"):
+            event[field] = task[field]
+        if task["preferred_time"] is not None:
+            event["preferred_time"] = json.loads(task["preferred_time"])
+        return event
     
     def _insert_event(self, conn, event_dict, history_operation=None):
         preferred_time = event_dict.get('preferred_time')
@@ -162,8 +248,8 @@ class DatabaseManager:
             INSERT INTO events (
                 title, priority, type, category, start_time, end_time, locked,
                 parent_id, series_id, duration, frequency, earliest_start, deadline,
-                preferred_time, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preferred_time, notes, task_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         start = event_dict.get("start", event_dict.get("start_time"))
         end = event_dict.get("end", event_dict.get("end_time"))
@@ -189,6 +275,7 @@ class DatabaseManager:
             event_dict.get('deadline'),
             preferred_time,
             event_dict.get('notes', ''),
+            event_dict.get('task_id'),
         )
         if self._has_conflict(conn, start, end):
             raise EventConflictError("Time slot is occupied")
@@ -384,6 +471,8 @@ class DatabaseManager:
             else:
                 rows = [event]
 
+            if any(row["type"] == "floating" and row["locked"] for row in rows):
+                raise LockedEventError("Locked allocations cannot be removed")
             if history_operation:
                 snapshots = [dict(row) for row in rows]
                 if len(snapshots) > 1:
@@ -416,6 +505,7 @@ class DatabaseManager:
             "title", "priority", "type", "category", "start_time", "end_time",
             "locked", "parent_id", "duration", "frequency", "earliest_start",
             "deadline", "preferred_time", "notes",
+            "task_id",
         }
         invalid_fields = set(updates) - allowed_fields
         if invalid_fields:
@@ -430,6 +520,8 @@ class DatabaseManager:
             if current is None:
                 return False
 
+            if current["task_id"] is not None:
+                raise ValueError("Task allocations must be updated through the task service")
             current_start = parse_datetime(current["start_time"])
             current_end = parse_datetime(current["end_time"])
             if current_start is None or current_end is None or current_end <= current_start:
@@ -643,6 +735,8 @@ class DatabaseManager:
             event['deadline'] = row['deadline']
         if row['preferred_time'] is not None:
             event['preferred_time'] = json.loads(row['preferred_time'])
+        if row['task_id'] is not None:
+            event['task_id'] = row['task_id']
         
         return event
     

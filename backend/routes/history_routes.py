@@ -1,8 +1,10 @@
 """
 Undo/history routes for reverting operations
 """
-from flask import Blueprint, request, jsonify
-from database import db
+from flask import Blueprint, jsonify
+from database import EventConflictError, LockedEventError, db
+from task_service import restore_task_operation
+from utils.datetime_utils import local_datetime_to_utc
 from datetime import datetime, timedelta, timezone
 import json
 
@@ -37,31 +39,33 @@ def _restorable_intervals(conn, snapshots, replaced_ids=()):
     existing = []
     current_by_id = {}
     for row in conn.execute(
-        "SELECT id, start_time, end_time, locked FROM events"
+        "SELECT id, start_time, end_time, locked, task_id FROM events"
     ):
         current_by_id[row["id"]] = row
         if row["id"] in replaced_ids:
             continue
         existing.append((
             row["id"],
-            datetime.fromisoformat(row["start_time"]),
-            datetime.fromisoformat(row["end_time"]),
+            local_datetime_to_utc(row["start_time"]),
+            local_datetime_to_utc(row["end_time"]),
         ))
 
     planned = []
     for snapshot in snapshots:
-        start = datetime.fromisoformat(
+        start = local_datetime_to_utc(
             snapshot.get("start_time", snapshot.get("start"))
         )
-        end = datetime.fromisoformat(
+        end = local_datetime_to_utc(
             snapshot.get("end_time", snapshot.get("end"))
         )
         if end <= start:
             return False
         current = current_by_id.get(snapshot.get("id"))
+        if current and (current["task_id"] is not None or current["id"] not in replaced_ids):
+            return False
         if current and current["locked"]:
-            current_start = datetime.fromisoformat(current["start_time"])
-            current_end = datetime.fromisoformat(current["end_time"])
+            current_start = local_datetime_to_utc(current["start_time"])
+            current_end = local_datetime_to_utc(current["end_time"])
             if start != current_start or end != current_end:
                 return False
         if any(start < other_end and end > other_start
@@ -74,6 +78,26 @@ def _restorable_intervals(conn, snapshots, replaced_ids=()):
     return True
 
 
+def _history_time(value):
+    parsed = datetime.fromisoformat(value)
+    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+
+
+def _latest_action(conn):
+    for entry in conn.execute("SELECT * FROM event_history ORDER BY id DESC"):
+        details = json.loads(entry["operation_details"] or "{}")
+        if details.get("task_changes"):
+            return entry, details
+        if entry["operation"] not in {"create", "update", "drag", "delete"}:
+            continue
+        snapshot = json.loads(entry["snapshot"])
+        targets = details.get("affected_events") or [snapshot]
+        if any(target.get("type") == "floating" or target.get("task_id") for target in targets):
+            continue
+        return entry, details
+    return None, {}
+
+
 @history_bp.route('/undo', methods=['POST'])
 def undo_last_operation():
     """
@@ -84,18 +108,14 @@ def undo_last_operation():
     """
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        last_entry = conn.execute(
-            "SELECT * FROM event_history ORDER BY timestamp DESC, id DESC LIMIT 1"
-        ).fetchone()
+        last_entry, operation_details = _latest_action(conn)
         if not last_entry:
             return jsonify({
                 'success': False,
                 'message': 'No operations to undo'
             }), 404
 
-        operation_time = datetime.fromisoformat(last_entry['timestamp'])
-        if operation_time.tzinfo is None:
-            operation_time = operation_time.replace(tzinfo=timezone.utc)
+        operation_time = _history_time(last_entry["timestamp"])
         time_diff = datetime.now(timezone.utc) - operation_time
         if time_diff > timedelta(minutes=5):
             return jsonify({
@@ -105,16 +125,33 @@ def undo_last_operation():
             }), 400
 
         snapshot = json.loads(last_entry['snapshot'])
-        operation_details = json.loads(last_entry['operation_details'] or '{}')
         affected_events = operation_details.get('affected_events', [])
         event_id = last_entry['event_id']
         operation = last_entry['operation']
 
-        if operation == 'create':
-            created_ids = [event["id"] for event in affected_events] or [event_id]
+        if operation_details.get("task_changes"):
+            operation = operation_details["task_operation"]
+            try:
+                restore_task_operation(
+                    conn, operation_details["task_changes"], operation_details["task_fact_ids"]
+                )
+            except (ValueError, EventConflictError, LockedEventError) as error:
+                conn.rollback()
+                return jsonify({"success": False, "message": str(error)}), 409
+            message = (
+                "Undid schedule plan" if operation == "optimize"
+                else f"Undid {operation} for '{snapshot['title']}'"
+            )
+        elif operation == 'create':
+            ids = [event["id"] for event in affected_events] or [event_id]
+            if any(
+                conn.execute("SELECT 1 FROM events WHERE id = ? AND task_id IS NOT NULL", (item,)).fetchone()
+                for item in ids
+            ):
+                return jsonify({"success": False, "message": "The event is now a task allocation"}), 409
             conn.executemany(
                 "DELETE FROM events WHERE id = ?",
-                [(created_id,) for created_id in created_ids],
+                [(created_id,) for created_id in ids],
             )
             message = f"Undid creation of event '{snapshot.get('title', 'Untitled')}'"
         elif operation in ['update', 'drag']:
@@ -169,7 +206,7 @@ def undo_last_operation():
                 start_time = snapshot.get('start_time', snapshot.get('start'))
                 end_time = snapshot.get('end_time', snapshot.get('end'))
                 if not _restorable_intervals(
-                    conn, [snapshot], replaced_ids=[event_id]
+                    conn, [{**snapshot, "id": event_id}], replaced_ids=[event_id]
                 ):
                     return jsonify({
                         'success': False,
@@ -242,44 +279,6 @@ def undo_last_operation():
                     ),
                 )
             message = f"Restored deleted event '{snapshot.get('title', 'Untitled')}'"
-        elif operation == 'optimize':
-            operation_details = json.loads(last_entry['operation_details'] or '{}')
-            affected_events = operation_details.get('affected_events', [])
-            affected_ids = {event['id'] for event in affected_events}
-            restored = []
-            if not _restorable_intervals(
-                conn, affected_events, replaced_ids=affected_ids
-            ):
-                return jsonify({
-                    'success': False,
-                    'message': (
-                        'Cannot undo because a previous time conflicts or an '
-                        'event is now locked'
-                    ),
-                }), 409
-            for event_snapshot in affected_events:
-                start = datetime.fromisoformat(event_snapshot["start_time"])
-                end = datetime.fromisoformat(event_snapshot["end_time"])
-                restored.append((event_snapshot, start, end))
-
-            for event_snapshot, start, end in restored:
-                conn.execute(
-                    "UPDATE events SET start_time = ?, end_time = ?, "
-                    "updated_at = ? WHERE id = ?",
-                    (
-                        start.isoformat(),
-                        end.isoformat(),
-                        datetime.now().isoformat(timespec='microseconds'),
-                        event_snapshot["id"],
-                    ),
-                )
-            message = f"Undid optimization affecting {len(affected_events)} event(s)"
-        else:
-            return jsonify({
-                'success': False,
-                'message': f"Unsupported history operation: {operation}",
-            }), 409
-
         conn.execute("DELETE FROM event_history WHERE id = ?", (last_entry['id'],))
         return jsonify({
             'success': True,
@@ -288,6 +287,7 @@ def undo_last_operation():
             'event_id': event_id
         })
 
+@history_bp.route('/history/undo-status', methods=['GET'])
 @history_bp.route('/undo-status', methods=['GET'])
 def undo_status():
     """
@@ -296,52 +296,23 @@ def undo_status():
     Returns:
         JSON with undo availability and last operation info
     """
-    try:
-        # Get the most recent history entry
-        history_entries = db.execute_query(
-            """SELECT * FROM event_history 
-               ORDER BY timestamp DESC 
-               LIMIT 1"""
-        )
-        
-        if not history_entries:
-            return jsonify({
-                'can_undo': False,
-                'message': 'No operations to undo'
-            }), 200
-        
-        last_entry = history_entries[0]
-        
-        # Check if within 5-minute window
-        operation_time = datetime.fromisoformat(last_entry['timestamp'])
-        if operation_time.tzinfo is None:
-            operation_time = operation_time.replace(tzinfo=timezone.utc)
-        time_diff = datetime.now(timezone.utc) - operation_time
-        seconds_remaining = max(0, 300 - time_diff.total_seconds())
-        
-        if time_diff > timedelta(minutes=5):
-            return jsonify({
-                'can_undo': False,
-                'message': 'Undo window expired'
-            }), 200
-        
-        # Parse snapshot for title
-        snapshot = json.loads(last_entry['snapshot'])
-        
-        return jsonify({
-            'can_undo': True,
-            'last_operation': {
-                'type': last_entry['operation'],
-                'event_title': snapshot.get('title', 'Untitled'),
-                'seconds_remaining': int(seconds_remaining)
-            }
-        }), 200
-        
-    except Exception as e:
-        return jsonify({
-            'can_undo': False,
-            'error': str(e)
-        }), 500
+    with db.get_connection() as conn:
+        last_entry, details = _latest_action(conn)
+    if not last_entry:
+        return jsonify({"can_undo": False, "message": "No operations to undo"})
+    age = datetime.now(timezone.utc) - _history_time(last_entry["timestamp"])
+    if age > timedelta(minutes=5):
+        return jsonify({"can_undo": False, "message": "Undo window expired"})
+    snapshot = json.loads(last_entry["snapshot"])
+    return jsonify({
+        "can_undo": True,
+        "last_operation": {
+            "type": details.get("task_operation", last_entry["operation"]),
+            "event_title": snapshot.get("title", "Untitled"),
+            "seconds_remaining": max(0, int(300 - age.total_seconds())),
+        },
+    })
+
 
 @history_bp.route('/history', methods=['GET'])
 def get_history():

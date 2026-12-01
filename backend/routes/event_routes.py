@@ -16,7 +16,9 @@ from database import EventConflictError, LockedEventError, db
 from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime, resolve_local_datetime
 from scheduling.recurring_handler import handle_recurring_event
-from scheduling.floating_handler import handle_floating_event
+from task_service import (
+    create_task, mutate_task_and_allocation, unschedule_task,
+)
 from score_predictor import predict_score_impact
 
 
@@ -110,6 +112,17 @@ def register_event_routes(app):
         if not event:
             print(f"ERROR: Event {event_id} not found in database")
             return jsonify({"error": "Event not found"}), 404
+
+        if event.get("task_id"):
+            try:
+                task = unschedule_task(event["task_id"], allocation_id=event_id)
+            except (ValueError, EventConflictError) as error:
+                return jsonify({"error": str(error)}), 409
+            return jsonify({
+                "message": "Task time block removed; task kept",
+                "deleted_events": 1,
+                "task": task,
+            }), 200
         
         print(f"Event found: {event.get('title')} (type: {event.get('type')}, parent_id: {event.get('parent_id')})")
         
@@ -131,9 +144,10 @@ def register_event_routes(app):
         
         else:
             # Default mode: delete the event (and all its instances if it's a parent)
-            deleted_count = db.delete_event(
-                event_id, history_operation="delete"
-            )
+            try:
+                deleted_count = db.delete_event(event_id, history_operation="delete")
+            except LockedEventError as error:
+                return jsonify({"error": str(error)}), 409
         
         if deleted_count == 0:
             return jsonify({"error": "Event not found or could not be deleted"}), 404
@@ -157,6 +171,36 @@ def register_event_routes(app):
         event = db.get_event_by_id(event_id)
         if not event:
             return jsonify({"error": "Event not found"}), 404
+
+        task_id = event.get("task_id")
+        if task_id:
+            task_updates = {
+                key: data[key] for key in (
+                    "title", "priority", "category", "notes", "duration",
+                    "earliest_start", "deadline", "preferred_time",
+                ) if key in data
+            }
+            allocation_fields = {"start", "end", "locked"}
+            if task_updates or any(key in data for key in allocation_fields):
+                try:
+                    task = mutate_task_and_allocation(
+                        task_id,
+                        task_updates,
+                        start=data.get("start"),
+                        end=data.get("end"),
+                        locked=data.get("locked"),
+                        allocation_id=event_id,
+                    )
+                except (EventConflictError, LockedEventError) as error:
+                    return jsonify({"error": str(error)}), 409
+                except ValueError as error:
+                    return jsonify({"error": str(error)}), 400
+                if task and task.get("allocation_removed"):
+                    return jsonify({
+                        "message": "Task updated; its invalid time block was removed",
+                        "task": task,
+                    }), 200
+                return jsonify({"success": True, "message": "Task updated", "task": task}), 200
         
         # Check if this is a recurring event
         is_recurring = event.get('type') in ['recurring', 'recurring_instance']
@@ -318,7 +362,17 @@ def register_event_routes(app):
     @app.route("/events/<int:event_id>/lock", methods=["POST"])
     def toggle_lock_event(event_id):
         """Toggle the locked status of an event."""
-        updated_event = db.toggle_lock(event_id)
+        event = db.get_event_by_id(event_id)
+        if event and event.get("task_id"):
+            try:
+                task = mutate_task_and_allocation(
+                    event["task_id"], {}, allocation_id=event_id, toggle_lock=True,
+                )
+            except EventConflictError as error:
+                return jsonify({"error": str(error)}), 409
+            updated_event = db.get_event_by_id(event_id) if task else None
+        else:
+            updated_event = db.toggle_lock(event_id)
         
         if not updated_event:
             return jsonify({"error": "Event not found"}), 404
@@ -395,14 +449,21 @@ def register_event_routes(app):
             
         elif event_type == "floating":
             try:
-                success = handle_floating_event(data, new_event)
+                task = create_task({
+                    "title": data["title"],
+                    "priority": data["priority"],
+                    "category": data.get("category", "Personal"),
+                    "notes": data.get("notes", ""),
+                    "duration": data["duration"],
+                    "earliest_start": data["earliest_start"],
+                    "deadline": data["deadline"],
+                    "preferred_time": data.get("preferred_time"),
+                }, auto_allocate=True)
+                return jsonify(task), 201
             except EventConflictError:
                 return jsonify({"error": "Time slot is occupied"}), 409
             except ValueError as error:
                 return jsonify({"error": str(error)}), 400
-            if not success:
-                return jsonify({"error": "Could not schedule floating event"}), 409
-            return jsonify(new_event), 201
             
         return jsonify(new_event), 201
 

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS events (
     
     -- Preferred time window (stored as JSON string)
     preferred_time TEXT,        -- JSON: {"enabled": bool, "start": "HH:MM", "end": "HH:MM"}
+    task_id INTEGER,             -- Optional durable task identity for floating allocations
     
     -- Extra information field
     notes TEXT,                 -- Optional notes/extra info (max 200 chars enforced in app)
@@ -49,6 +50,41 @@ CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);
 CREATE INDEX IF NOT EXISTS idx_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_priority ON events(priority);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_task_id
+    ON events(task_id) WHERE task_id IS NOT NULL;
+
+-- Durable task identity is independent from calendar allocation.
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'medium'
+        CHECK(priority IN ('high', 'medium', 'low')),
+    category TEXT NOT NULL DEFAULT 'Personal'
+        CHECK(category IN ('Work', 'Meeting', 'Personal', 'Recreational', 'Meal')),
+    duration INTEGER NOT NULL CHECK(duration > 0),
+    earliest_start TEXT,
+    deadline TEXT,
+    preferred_time TEXT,
+    status TEXT NOT NULL DEFAULT 'open'
+        CHECK(status IN ('open', 'completed', 'cancelled')),
+    completed_at TEXT,
+    actual_duration INTEGER CHECK(actual_duration IS NULL OR actual_duration > 0),
+    legacy_event_id INTEGER UNIQUE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status_deadline ON tasks(status, deadline);
+
+CREATE TABLE IF NOT EXISTS task_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL,
+    operation TEXT NOT NULL CHECK(operation IN ('create', 'update', 'schedule', 'unschedule', 'complete', 'reopen', 'cancel', 'delete')),
+    snapshot TEXT NOT NULL,
+    undone_at TEXT,
+    timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, timestamp);
 
 -- Event history table for undo functionality
 CREATE TABLE IF NOT EXISTS event_history (
@@ -77,7 +113,7 @@ BEGIN
     DELETE FROM event_history
     WHERE id NOT IN (
         SELECT id FROM event_history
-        ORDER BY timestamp DESC
+        ORDER BY id DESC
         LIMIT 50
     );
 END;

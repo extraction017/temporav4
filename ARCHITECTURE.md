@@ -16,6 +16,10 @@ Separate scheduling logic from rendering and persistence where justified. Define
 
 Recurring occurrences share an explicit series identity. Multi-occurrence creation, updates, deletion and their undo history are committed atomically; legacy occurrences without an identity are never grouped by matching descriptive fields.
 
+Tasks are durable records in `tasks`, independent of calendar allocations. An open task may have no allocation; a scheduled task has at most one floating event allocation linked by `events.task_id`. Completion and cancellation preserve task identity, record durable task history, and remove future allocations. Reopening never recreates an allocation implicitly.
+
+`DatabaseManager.init_db()` adds the task tables and links legacy floating events transactionally and idempotently. Existing event rows, locks, fixed events, recurring events and event history remain intact; task history is separate from the bounded undo history.
+
 Adaptive planning uses one simulation model: fixed, recurring and locked events are immutable anchors; floating tasks are ordered by priority-adjusted deadline pressure and placed into conflict-free work blocks. Candidate quality combines deadline slack, priority, daily load, protected buffers and stability of an existing slot. Preview and apply are separate operations. Apply revalidates task identity, lock state, interval validity and conflicts, including conflicts between proposed moves, before an atomic database update.
 
 Shared floating-task feasibility is authoritative in `backend/scheduling/core.py`. Initial placement, replanning and recurring slot discovery use its work-hour, sleep, occupancy, deadline, earliest-start and grid-rounding semantics; recurring expansion retains its own occurrence-series lifecycle.
