@@ -31,6 +31,8 @@ def resolve_local_datetime(value, timezone_name=None, ambiguous="reject",
         parsed = value
     if parsed is None:
         return None
+    if not isinstance(parsed, datetime):
+        raise ValueError("A datetime is required")
     tz = get_schedule_timezone(timezone_name)
     if parsed.tzinfo is not None:
         return parsed.astimezone(tz)
@@ -73,6 +75,16 @@ def resolve_local_datetime(value, timezone_name=None, ambiguous="reject",
             f"Ambiguous local time: {local.isoformat()} in {tz.key}"
         )
     raise ValueError("ambiguous must be 'earlier', 'later', or 'reject'")
+
+
+def allocation_endpoint(value):
+    """Resolve an endpoint that can round-trip through local wall-time storage."""
+    aware = resolve_local_datetime(value)
+    if aware is None:
+        raise ValueError("Allocation timestamps are required")
+    wall = aware.replace(tzinfo=None)
+    resolve_local_datetime(wall)
+    return aware, wall
 
 
 def local_datetime_to_utc(value, timezone_name=None):

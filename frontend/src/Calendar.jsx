@@ -71,9 +71,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     updatePreference
   } = usePreferences();
 
-  const { canUndo, isUndoing, performUndo } = useUndo(() => {
-    fetchEvents(); // Refresh events after undo
-  });
+  const { canUndo, isUndoing, performUndo, checkUndoAvailable } = useUndo(fetchEvents);
 
   const {
     formData,
@@ -163,6 +161,10 @@ const Calendar = ({ theme, onThemeChange }) => {
   useEffect(() => {
     fetchEvents();
   }, [fetchEvents]);
+
+  useEffect(() => {
+    void checkUndoAvailable();
+  }, [events, checkUndoAvailable]);
 
   useEffect(() => {
     const planningRailBreakpoint = window.matchMedia('(min-width: 901px)');

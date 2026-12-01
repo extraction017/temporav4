@@ -6,7 +6,7 @@ Test data generation and other dev utilities
 from flask import Blueprint, request, jsonify
 from datetime import datetime, timedelta
 import random
-from database import db
+from database import LockedEventError, db
 from scheduling.recurring_handler import handle_recurring_event
 from scheduling.floating_handler import handle_floating_event
 
@@ -288,5 +288,7 @@ def clear_all_events():
             'deleted_count': deleted_count
         }), 200
         
+    except LockedEventError as error:
+        return jsonify({"error": str(error)}), 409
     except Exception as e:
         return jsonify({'error': str(e)}), 500

@@ -124,7 +124,23 @@ class DatabaseManager:
                 if "undone_at" not in task_history_columns:
                     conn.execute("ALTER TABLE task_history ADD COLUMN undone_at TEXT")
             conn.commit()
-            conn.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
+            before_schema = "DROP TRIGGER IF EXISTS cleanup_old_history;\n"
+            after_schema = ""
+            if conn.execute("PRAGMA foreign_key_list(task_history)").fetchone():
+                before_schema += """
+                    ALTER TABLE task_history RENAME TO old_task_history;
+                    DROP INDEX IF EXISTS idx_task_history_task;
+                """
+                after_schema = """
+                    INSERT INTO task_history
+                        (id, task_id, operation, snapshot, undone_at, timestamp)
+                    SELECT id, task_id, operation, snapshot, undone_at, timestamp
+                    FROM old_task_history;
+                    DROP TABLE old_task_history;
+                """
+            conn.executescript(
+                "BEGIN IMMEDIATE;\n" + before_schema + schema_sql + after_schema + "\nCOMMIT;"
+            )
             self._migrate_legacy_floating_tasks()
 
     def _migrate_legacy_floating_tasks(self):
@@ -455,6 +471,8 @@ class DatabaseManager:
             else:
                 rows = [event]
 
+            if any(row["type"] == "floating" and row["locked"] for row in rows):
+                raise LockedEventError("Locked allocations cannot be removed")
             if history_operation:
                 snapshots = [dict(row) for row in rows]
                 if len(snapshots) > 1:
@@ -502,6 +520,8 @@ class DatabaseManager:
             if current is None:
                 return False
 
+            if current["task_id"] is not None:
+                raise ValueError("Task allocations must be updated through the task service")
             current_start = parse_datetime(current["start_time"])
             current_end = parse_datetime(current["end_time"])
             if current_start is None or current_end is None or current_end <= current_start:

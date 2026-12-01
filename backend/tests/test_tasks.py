@@ -1,7 +1,11 @@
 import sqlite3
+from datetime import timedelta
+
+import pytest
 
 from app import app
-from database import DatabaseManager
+from database import DatabaseManager, db
+from utils.datetime_utils import schedule_now
 
 
 def test_task_can_be_created_without_an_allocation():
@@ -302,3 +306,191 @@ def test_task_unschedule_undo_restores_the_same_allocation():
     assert undone.status_code == 200
     restored = client.get(f"/tasks/{task['id']}").get_json()
     assert restored["allocation"]["id"] == allocation["allocation"]["id"]
+
+def _allocated_task(client, *, locked=False):
+    task = client.post("/tasks", json={"title": "Scheduled work", "duration": 30}).get_json()
+    response = client.post(
+        f"/tasks/{task['id']}/schedule", json={"start": "2099-01-02T10:00:00", "locked": locked},
+    )
+    assert response.status_code == 200
+    return response.get_json()
+
+
+def _database_state():
+    with db.get_connection() as conn:
+        return list(conn.iterdump())
+
+
+def test_locked_allocation_requires_a_separate_unlock_before_a_valid_move():
+    client = app.test_client()
+    task = _allocated_task(client, locked=True)
+    event = f"/events/{task['allocation']['id']}"
+    move = {"start": "2099-01-02T11:00:00+01:00", "end": "2099-01-02T11:30:00+01:00"}
+    baseline = _database_state()
+
+    assert client.put(event, json=move).status_code == 409
+    assert client.put(event, json={**move, "locked": False}).status_code == 409
+    assert client.delete(event).status_code == 409
+    assert client.post("/dev/clear-all-events").status_code == 409
+    assert client.put(f"/tasks/{task['id']}", json={"duration": 60}).status_code == 400
+    assert _database_state() == baseline
+
+    assert client.post(f"{event}/lock").get_json()["event"]["locked"] is False
+    assert client.put(event, json=move).status_code == 200
+    assert client.post("/undo").get_json()["operation"] == "update"
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == {
+        **task["allocation"], "locked": False,
+    }
+
+
+@pytest.mark.parametrize("operation", ["complete", "unschedule"])
+def test_undo_rejects_an_occupied_former_slot_without_mutating_the_database(operation):
+    client = app.test_client()
+    task = _allocated_task(client)
+    assert client.post(f"/tasks/{task['id']}/{operation}").status_code == 200
+    # A commitment without an undo entry leaves the task action at the top.
+    db.create_event({
+        "title": "New commitment", "type": "event", "priority": "high",
+        "start": task["allocation"]["start"], "end": task["allocation"]["end"],
+    })
+    state = _database_state()
+    rejected = client.post("/undo")
+    assert rejected.status_code == 409
+    assert "occupied" in rejected.get_json()["message"]
+    assert _database_state() == state
+
+
+def test_same_second_actions_use_database_operation_order_and_preserve_task_facts():
+    client = app.test_client()
+    task = _allocated_task(client)
+    fixed = client.post("/events", json={
+        "title": "Appointment", "type": "event", "priority": "high",
+        "start": "2099-01-02T12:00:00", "end": "2099-01-02T13:00:00",
+    }).get_json()
+    assert client.post(f"/tasks/{task['id']}/complete").status_code == 200
+    with db.get_connection() as conn:
+        for table in ("task_history", "event_history"):
+            conn.execute(f"UPDATE {table} SET timestamp = CURRENT_TIMESTAMP")
+
+    assert client.get("/history/undo-status").get_json()["last_operation"]["type"] == "complete"
+    assert client.post("/undo").get_json()["operation"] == "complete"
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == task["allocation"]
+    fact = db.execute_query("SELECT undone_at FROM task_history WHERE operation = 'complete'")[0]
+    assert fact["undone_at"]
+    assert client.post("/undo").get_json()["event_id"] == fixed["id"]
+    assert db.get_event_by_id(fixed["id"]) is None
+    assert client.post("/undo").get_json()["operation"] == "schedule"
+    assert client.post("/undo").get_json()["operation"] == "create"
+    assert client.get(f"/tasks/{task['id']}").status_code == 404
+    assert all(fact["undone_at"] for fact in db.execute_query("SELECT undone_at FROM task_history"))
+    assert not client.get("/history/undo-status").get_json()["can_undo"]
+
+
+def test_mixed_plan_undo_restores_the_original_allocation_and_inbox():
+    client = app.test_client()
+    day = (schedule_now() + timedelta(days=1)).date().isoformat()
+    moving = client.post("/tasks", json={
+        "title": "Flexible work", "priority": "low", "duration": 60,
+        "earliest_start": f"{day}T09:00:00", "deadline": f"{day}T17:00:00",
+    }).get_json()
+    previous = client.post(
+        f"/tasks/{moving['id']}/schedule", json={"start": f"{day}T10:00:00"},
+    ).get_json()["allocation"]
+    inbox = client.post("/tasks", json={
+        "title": "Urgent inbox task", "priority": "high", "duration": 60,
+        "earliest_start": f"{day}T10:00:00", "deadline": f"{day}T11:00:00",
+    }).get_json()
+    preview = client.post("/planning/preview", json={"horizon_days": 3}).get_json()
+    assert [move["id"] for move in preview["moves"]] == [previous["id"]]
+    assert [item["task_id"] for item in preview["new_allocations"]] == [inbox["id"]]
+    assert client.post("/planning/apply", json={
+        key: preview[key] for key in ("plan_id", "moves", "new_allocations")
+    }).status_code == 200
+    assert client.get(f"/tasks/{moving['id']}").get_json()["allocation"]["start"] != previous["start"]
+    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocation"]["start"] == previous["start"]
+
+    assert client.post("/undo").get_json()["operation"] == "optimize"
+    assert client.get(f"/tasks/{moving['id']}").get_json()["allocation"] == previous
+    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocation"] is None
+    facts = db.execute_query(
+        "SELECT operation, undone_at FROM task_history WHERE undone_at IS NOT NULL ORDER BY id"
+    )
+    assert [fact["operation"] for fact in facts] == ["update", "schedule"]
+
+
+@pytest.mark.parametrize("interval", [
+    {"start": "2099-10-25T02:15:00+02:00", "end": "2099-10-25T02:45:00+02:00"},
+    {"start": "2099-10-25T02:15:00+01:00", "end": "2099-10-25T02:45:00+01:00"},
+    {"start": "2099-10-25T01:45:00+02:00"},
+])
+def test_repeated_hour_allocation_endpoints_cannot_be_persisted(interval):
+    db.update_user_preferences({
+        "work_start": "01:00", "work_end": "05:00", "sleep_start": "19:00", "sleep_end": "00:00",
+    })
+    client = app.test_client()
+    task = client.post("/tasks", json={"title": "Overnight work", "duration": 30}).get_json()
+    before = _database_state()
+    rejected = client.post(f"/tasks/{task['id']}/schedule", json=interval)
+    assert rejected.status_code == 400
+    assert "Ambiguous local time" in rejected.get_json()["error"]
+    assert _database_state() == before
+
+
+def test_legacy_task_history_is_preserved_and_does_not_block_safe_calendar_undo():
+    client = app.test_client()
+    task = _allocated_task(client)
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM event_history")  # Records from before operation IDs.
+    fixed = client.post("/events", json={
+        "title": "Appointment", "type": "event", "priority": "high",
+        "start": "2099-01-02T12:00:00", "end": "2099-01-02T13:00:00",
+    }).get_json()
+    with db.get_connection() as conn:
+        conn.execute("UPDATE task_history SET timestamp = '2099-01-01 00:00:00'")
+
+    assert client.post("/undo").get_json()["event_id"] == fixed["id"]
+    assert client.post("/undo").status_code == 404
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == task["allocation"]
+    assert len(db.execute_query("SELECT id FROM task_history")) == 2
+
+
+def test_calendar_task_creation_with_allocation_is_one_operation():
+    client = app.test_client()
+    response = client.post("/events", json={
+        "title": "Calendar capture", "type": "floating", "priority": "medium",
+        "duration": 30, "earliest_start": "2099-01-02T09:00:00",
+        "deadline": "2099-01-02T12:00:00",
+    })
+    assert response.status_code == 201
+    task = response.get_json()
+    assert task["allocation"]
+    assert client.post("/undo").get_json()["operation"] == "create"
+    assert client.get(f"/tasks/{task['id']}").status_code == 404
+    assert db.get_event_by_id(task["allocation"]["id"]) is None
+    assert client.post("/undo").status_code == 404
+
+def test_upgrade_preserves_existing_lifecycle_facts_when_a_task_is_deleted(isolated_database):
+    client = app.test_client()
+    task = client.post("/tasks", json={"title": "Task with legacy history"}).get_json()
+    with isolated_database.get_connection() as conn:
+        conn.executescript("""
+            ALTER TABLE task_history RENAME TO new_task_history;
+            CREATE TABLE task_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                operation TEXT NOT NULL, snapshot TEXT NOT NULL,
+                timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            INSERT INTO task_history (id, task_id, operation, snapshot, timestamp)
+            SELECT id, task_id, operation, snapshot, timestamp FROM new_task_history;
+            DROP TABLE new_task_history;
+            DELETE FROM event_history;
+        """)
+    isolated_database.init_db()
+    isolated_database.init_db()
+    assert client.delete(f"/tasks/{task['id']}").status_code == 200
+    assert [row["operation"] for row in db.execute_query(
+        "SELECT operation FROM task_history ORDER BY id"
+    )] == ["create", "delete"]
+    assert client.post("/undo").get_json()["operation"] == "delete"
+    assert client.get(f"/tasks/{task['id']}").get_json() == task

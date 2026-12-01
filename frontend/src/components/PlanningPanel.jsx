@@ -42,6 +42,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   const [editDuration, setEditDuration] = useState(60);
   const [editDeadline, setEditDeadline] = useState('');
   const [tasks, setTasks] = useState([]);
+  const changeCount = (preview?.moves.length ?? 0) + (preview?.new_allocations?.length ?? 0);
 
   const openTasks = useMemo(() => tasks.filter(task => task.status === 'open'), [tasks]);
   const inboxTasks = useMemo(() => openTasks.filter(task => !task.scheduled), [openTasks]);
@@ -96,8 +97,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         preferred_time: { enabled: false, start: null, end: null },
       });
       setTitle('');
-      await fetchTasks();
-      await previewPlan();
+      await onRefresh();
       toast.success('Task added to the plan');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not add task');
@@ -107,7 +107,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   };
 
   const applyPlan = async () => {
-    if (!preview || (!(preview.moves || []).length && !(preview.new_allocations || []).length)) return;
+    if (!preview || !changeCount) return;
     setLoading(true);
     try {
       await axios.post(`${API_BASE_URL}/planning/apply`, {
@@ -445,7 +445,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
       <section className="schedule-preview" aria-label="Suggested schedule changes" aria-live="polite">
         <div className="lane-section-heading">
           <h3>Schedule preview</h3>
-          {preview?.moves?.length > 0 && <span>{preview.moves.length} suggested</span>}
+          {changeCount > 0 && <span>{changeCount} suggested</span>}
         </div>
 
         {!preview ? (
@@ -455,7 +455,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               {loading ? 'Preparing…' : 'Apply schedule'}
             </button>
           </>
-        ) : preview.moves.length === 0 && !(preview.new_allocations || []).length ? (
+        ) : changeCount === 0 ? (
           <>
             <p className="preview-empty">
               {preview.infeasible.length
@@ -489,7 +489,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               ))}
             </ul>
             <button type="button" className="apply-plan" onClick={applyPlan} disabled={loading}>
-              {loading ? 'Applying…' : `Apply ${(preview.moves.length || 0) + (preview.new_allocations?.length || 0)} change${(preview.moves.length || 0) + (preview.new_allocations?.length || 0) === 1 ? '' : 's'}`}
+              {loading ? 'Applying…' : `Apply ${changeCount} change${changeCount === 1 ? '' : 's'}`}
             </button>
           </>
         )}

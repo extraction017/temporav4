@@ -17,10 +17,8 @@ from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime, resolve_local_datetime
 from scheduling.recurring_handler import handle_recurring_event
 from task_service import (
-    create_task, mutate_task_and_allocation, schedule_task, unschedule_task,
+    create_task, mutate_task_and_allocation, unschedule_task,
 )
-from scheduling.core import find_candidate_slots
-from utils.datetime_utils import schedule_now
 from score_predictor import predict_score_impact
 
 
@@ -117,8 +115,8 @@ def register_event_routes(app):
 
         if event.get("task_id"):
             try:
-                task = unschedule_task(event["task_id"])
-            except ValueError as error:
+                task = unschedule_task(event["task_id"], allocation_id=event_id)
+            except (ValueError, EventConflictError) as error:
                 return jsonify({"error": str(error)}), 409
             return jsonify({
                 "message": "Task time block removed; task kept",
@@ -146,9 +144,10 @@ def register_event_routes(app):
         
         else:
             # Default mode: delete the event (and all its instances if it's a parent)
-            deleted_count = db.delete_event(
-                event_id, history_operation="delete"
-            )
+            try:
+                deleted_count = db.delete_event(event_id, history_operation="delete")
+            except LockedEventError as error:
+                return jsonify({"error": str(error)}), 409
         
         if deleted_count == 0:
             return jsonify({"error": "Event not found or could not be deleted"}), 404
@@ -190,8 +189,9 @@ def register_event_routes(app):
                         start=data.get("start"),
                         end=data.get("end"),
                         locked=data.get("locked"),
+                        allocation_id=event_id,
                     )
-                except EventConflictError as error:
+                except (EventConflictError, LockedEventError) as error:
                     return jsonify({"error": str(error)}), 409
                 except ValueError as error:
                     return jsonify({"error": str(error)}), 400
@@ -200,7 +200,7 @@ def register_event_routes(app):
                         "message": "Task updated; its invalid time block was removed",
                         "task": task,
                     }), 200
-                return jsonify({"message": "Task updated", "task": task}), 200
+                return jsonify({"success": True, "message": "Task updated", "task": task}), 200
         
         # Check if this is a recurring event
         is_recurring = event.get('type') in ['recurring', 'recurring_instance']
@@ -362,7 +362,17 @@ def register_event_routes(app):
     @app.route("/events/<int:event_id>/lock", methods=["POST"])
     def toggle_lock_event(event_id):
         """Toggle the locked status of an event."""
-        updated_event = db.toggle_lock(event_id)
+        event = db.get_event_by_id(event_id)
+        if event and event.get("task_id"):
+            try:
+                task = mutate_task_and_allocation(
+                    event["task_id"], {}, allocation_id=event_id, toggle_lock=True,
+                )
+            except EventConflictError as error:
+                return jsonify({"error": str(error)}), 409
+            updated_event = db.get_event_by_id(event_id) if task else None
+        else:
+            updated_event = db.toggle_lock(event_id)
         
         if not updated_event:
             return jsonify({"error": "Event not found"}), 404
@@ -448,18 +458,7 @@ def register_event_routes(app):
                     "earliest_start": data["earliest_start"],
                     "deadline": data["deadline"],
                     "preferred_time": data.get("preferred_time"),
-                })
-                candidates = find_candidate_slots(
-                    task,
-                    db.get_all_events(),
-                    db.get_user_preferences(),
-                    task["earliest_start"],
-                    task["deadline"],
-                    schedule_now(preserve_instant=True),
-                )
-                if candidates:
-                    _, start, end = candidates[0]
-                    task = schedule_task(task["id"], start.isoformat(), end.isoformat())
+                }, auto_allocate=True)
                 return jsonify(task), 201
             except EventConflictError:
                 return jsonify({"error": "Time slot is occupied"}), 409

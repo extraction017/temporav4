@@ -3,7 +3,7 @@
  * Manages undo functionality with 5-minute window
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../utils/constants';
@@ -49,9 +49,6 @@ export const useUndo = (onSuccess) => {
           duration: 3000,
         });
         
-        setCanUndo(false);
-        setLastOperation(null);
-        
         if (onSuccess) {
           await onSuccess();
         }
@@ -67,24 +64,16 @@ export const useUndo = (onSuccess) => {
     }
   }, [canUndo, isUndoing, onSuccess]);
 
-  /**
-   * Track operation performed (to enable undo)
-   */
-  const trackOperation = useCallback(() => {
-    setCanUndo(true);
-    // Auto-disable after 5 minutes
-    setTimeout(() => {
-      setCanUndo(false);
-      setLastOperation(null);
-    }, 5 * 60 * 1000);
-  }, []);
+  useEffect(() => {
+    if (!lastOperation) return undefined;
+    const timeout = setTimeout(checkUndoAvailable, (lastOperation.seconds_remaining + 1) * 1000);
+    return () => clearTimeout(timeout);
+  }, [lastOperation, checkUndoAvailable]);
 
   return {
     canUndo,
     isUndoing,
-    lastOperation,
     performUndo,
-    trackOperation,
     checkUndoAvailable
   };
 };

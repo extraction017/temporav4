@@ -4,13 +4,14 @@ from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, db
 from utils.datetime_utils import (
+    allocation_endpoint,
     get_schedule_timezone,
     parse_datetime,
     resolve_local_datetime,
     schedule_now,
 )
-from scheduling.core import find_candidate_slots, within_work_hours, overlaps_sleep
-from task_service import _allocation_bounds
+from scheduling.core import find_candidate_slots
+from task_service import _allocation_bounds, record_task_fact, record_task_operation, task_state
 
 
 class PlanRejected(Exception):
@@ -124,13 +125,9 @@ def _schedule_instant(value):
 
 
 def _allocation_timestamp(value):
-    aware = resolve_local_datetime(value, ambiguous="reject")
-    if aware is None:
-        raise ValueError("A timestamp is required")
-    local = aware.astimezone(get_schedule_timezone())
-    wall = local.replace(tzinfo=None)
-    resolve_local_datetime(wall, ambiguous="reject")
+    aware, wall = allocation_endpoint(value)
     return aware.astimezone(timezone.utc), wall
+
 
 
 def _candidate_slots(task, schedule, preferences, horizon_end, now):
@@ -324,26 +321,10 @@ def _validate_moves(events, preferences, moves, now):
             rejected.append(event_id)
             continue
 
-        duration = int(event.get("duration") or _minutes(current_start, current_end))
+        task = {**event, "duration": event.get("duration") or _minutes(current_start, current_end)}
         try:
-            deadline = (
-                _schedule_instant(event["deadline"])
-                if event.get("deadline") else None
-            )
-            earliest = (
-                _schedule_instant(event["earliest_start"])
-                if event.get("earliest_start") else None
-            )
-        except (TypeError, ValueError):
-            rejected.append(event_id)
-            continue
-        if (
-            int((end_utc - start_utc).total_seconds() / 60) != duration
-            or (deadline and end_utc > deadline)
-            or (earliest and start_utc < earliest)
-            or not within_work_hours(start, end, preferences)
-            or overlaps_sleep(start, end, preferences)
-        ):
+            _allocation_bounds(task, start, end, preferences, (), now)
+        except ValueError:
             rejected.append(event_id)
             continue
         updates.append({
@@ -485,13 +466,20 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                     item[0] for item in final_intervals
                 ])
 
-        snapshots = []
+        changes = []
+        fact_ids = []
         for update in updates:
-            row = conn.execute(
-                "SELECT id, start_time, end_time FROM events WHERE id = ?",
-                (update["id"],),
-            ).fetchone()
-            snapshots.append(dict(row))
+            row = dict(conn.execute(
+                "SELECT * FROM events WHERE id = ?", (update["id"],)
+            ).fetchone())
+            task_id = row["task_id"]
+            before = task_state(conn, task_id) if task_id is not None else {
+                "task": None, "allocation": row,
+            }
+            if task_id is not None:
+                if not before["task"] or before["task"]["status"] != "open":
+                    raise PlanRejected("A task is no longer open", [update["id"]])
+                fact_ids.append(record_task_fact(conn, task_id, "update", before))
             cursor = conn.execute(
                 "UPDATE events SET start_time = ?, end_time = ?, "
                 "updated_at = ? "
@@ -507,21 +495,16 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 raise RuntimeError(
                     f"Schedule update lost its target event {update['id']}"
                 )
-            task_row = conn.execute(
-                "SELECT task_id FROM events WHERE id = ?", (update["id"],)
+            updated = conn.execute(
+                "SELECT * FROM events WHERE id = ?", (update["id"],)
             ).fetchone()
-            if task_row and task_row["task_id"] is not None:
-                conn.execute(
-                    "INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'schedule', ?)",
-                    (task_row["task_id"], json.dumps({
-                        "event_id": update["id"],
-                        "start": update["start"],
-                        "end": update["end"],
-                    })),
-                )
+            changes.append({
+                "before": before,
+                "after": {"task": before["task"], "allocation": dict(updated)},
+            })
 
-        created_allocations = []
         for allocation, task, start, end in validated_allocations:
+            before = task_state(conn, task["id"])
             cursor = conn.execute(
                 """
                 INSERT INTO events (
@@ -536,44 +519,14 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                     task["notes"], task["id"],
                 ),
             )
-            created = conn.execute(
-                "SELECT * FROM events WHERE id = ?", (cursor.lastrowid,)
-            ).fetchone()
-            created_allocations.append(dict(created))
-            conn.execute(
-                "INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'schedule', ?)",
-                (task["id"], json.dumps({
-                    "event_id": cursor.lastrowid,
-                    "start": start[1].isoformat(),
-                    "end": end[1].isoformat(),
-                })),
-            )
+            fact_ids.append(record_task_fact(conn, task["id"], "schedule", {
+                "event_id": cursor.lastrowid,
+                "start": start[1].isoformat(),
+                "end": end[1].isoformat(),
+            }))
+            changes.append({"before": before, "after": task_state(conn, task["id"])})
 
-        if snapshots:
-            details = json.dumps({
-                "affected_events": snapshots,
-                "created_events": created_allocations,
-            })
-            conn.execute(
-                "INSERT INTO event_history "
-                "(event_id, operation, snapshot, operation_details) "
-                "VALUES (?, 'optimize', ?, ?)",
-                (
-                    snapshots[0]["id"],
-                    json.dumps({"title": "Schedule plan"}),
-                    details,
-                ),
-            )
-        elif created_allocations:
-            conn.execute(
-                "INSERT INTO event_history "
-                "(event_id, operation, snapshot, operation_details) VALUES (?, 'optimize', ?, ?)",
-                (
-                    created_allocations[0]["id"],
-                    json.dumps(created_allocations[0]),
-                    json.dumps({"affected_events": [], "created_events": created_allocations}),
-                ),
-            )
+        record_task_operation(conn, "optimize", "Schedule plan", changes, fact_ids)
         conn.execute(
             "DELETE FROM planning_previews WHERE plan_id = ?",
             (plan_id,),

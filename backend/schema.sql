@@ -82,8 +82,7 @@ CREATE TABLE IF NOT EXISTS task_history (
     operation TEXT NOT NULL CHECK(operation IN ('create', 'update', 'schedule', 'unschedule', 'complete', 'reopen', 'cancel', 'delete')),
     snapshot TEXT NOT NULL,
     undone_at TEXT,
-    timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, timestamp);
 
@@ -114,7 +113,7 @@ BEGIN
     DELETE FROM event_history
     WHERE id NOT IN (
         SELECT id FROM event_history
-        ORDER BY timestamp DESC
+        ORDER BY id DESC
         LIMIT 50
     );
 END;
