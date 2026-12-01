@@ -322,4 +322,3 @@ def update_goal_progress(goal_id: int, db_path: Optional[str] = None) -> Dict[st
             }
         
         return {'goal_id': goal_id, 'message': 'Goal type does not support auto-update'}
-        

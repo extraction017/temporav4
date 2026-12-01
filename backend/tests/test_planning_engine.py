@@ -1,4 +1,6 @@
+from contextvars import copy_context
 from datetime import datetime, timedelta
+from threading import Event, Thread
 
 from app import app
 from database import db
@@ -161,6 +163,48 @@ def test_stale_preview_is_rejected_after_task_or_anchor_changes():
     changed = db.get_event_by_id(task["id"])
     assert changed["start"] == task["start"]
     assert changed["title"] == "Changed after preview"
+
+
+def test_apply_rejects_preview_after_a_concurrent_database_change():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    started = Event()
+    result = {}
+
+    def apply_preview():
+        started.set()
+        with app.test_client() as concurrent_client:
+            result["response"] = concurrent_client.post(
+                "/planning/apply",
+                json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+            )
+
+    worker = Thread(target=copy_context().run, args=(apply_preview,))
+    with db.get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "UPDATE events SET title = ?, updated_at = ? WHERE id = ?",
+            (
+                "Concurrent change",
+                datetime.now().isoformat(timespec="microseconds"),
+                task["id"],
+            ),
+        )
+        worker.start()
+        assert started.wait(timeout=5)
+
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    response = result["response"]
+
+    assert response.status_code == 409
+    assert "stale" in response.get_json()["error"]
+    changed = db.get_event_by_id(task["id"])
+    assert changed["title"] == "Concurrent change"
+    assert changed["start"] == task["start"]
 
 
 def test_apply_rejects_valid_but_unpreviewed_schedule_changes():
