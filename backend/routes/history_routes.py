@@ -31,6 +31,49 @@ def record_history(event_id, operation, snapshot, operation_details=None):
         )
         conn.commit()
 
+
+def _restorable_intervals(conn, snapshots, replaced_ids=()):
+    replaced_ids = set(replaced_ids)
+    existing = []
+    current_by_id = {}
+    for row in conn.execute(
+        "SELECT id, start_time, end_time, locked FROM events"
+    ):
+        current_by_id[row["id"]] = row
+        if row["id"] in replaced_ids:
+            continue
+        existing.append((
+            row["id"],
+            datetime.fromisoformat(row["start_time"]),
+            datetime.fromisoformat(row["end_time"]),
+        ))
+
+    planned = []
+    for snapshot in snapshots:
+        start = datetime.fromisoformat(
+            snapshot.get("start_time", snapshot.get("start"))
+        )
+        end = datetime.fromisoformat(
+            snapshot.get("end_time", snapshot.get("end"))
+        )
+        if end <= start:
+            return False
+        current = current_by_id.get(snapshot.get("id"))
+        if current and current["locked"]:
+            current_start = datetime.fromisoformat(current["start_time"])
+            current_end = datetime.fromisoformat(current["end_time"])
+            if start != current_start or end != current_end:
+                return False
+        if any(start < other_end and end > other_start
+               for _, other_start, other_end in existing):
+            return False
+        if any(start < other_end and end > other_start
+               for _, other_start, other_end in planned):
+            return False
+        planned.append((snapshot.get("id"), start, end))
+    return True
+
+
 @history_bp.route('/undo', methods=['POST'])
 def undo_last_operation():
     """
@@ -62,108 +105,162 @@ def undo_last_operation():
             }), 400
 
         snapshot = json.loads(last_entry['snapshot'])
+        operation_details = json.loads(last_entry['operation_details'] or '{}')
+        affected_events = operation_details.get('affected_events', [])
         event_id = last_entry['event_id']
         operation = last_entry['operation']
 
         if operation == 'create':
-            conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+            created_ids = [event["id"] for event in affected_events] or [event_id]
+            conn.executemany(
+                "DELETE FROM events WHERE id = ?",
+                [(created_id,) for created_id in created_ids],
+            )
             message = f"Undid creation of event '{snapshot.get('title', 'Untitled')}'"
         elif operation in ['update', 'drag']:
-            start_time = snapshot.get('start_time', snapshot.get('start'))
-            end_time = snapshot.get('end_time', snapshot.get('end'))
-            if db._has_conflict(conn, start_time, end_time, exclude_id=event_id):
-                return jsonify({
-                    'success': False,
-                    'message': 'Cannot undo because the previous time now conflicts',
-                }), 409
-            preferred_time = snapshot.get('preferred_time')
-            if isinstance(preferred_time, dict):
-                preferred_time = json.dumps(preferred_time)
-            conn.execute(
-                """UPDATE events SET
-                   title = ?, priority = ?, type = ?, category = ?,
-                   start_time = ?, end_time = ?, locked = ?,
-                   parent_id = ?, duration = ?, frequency = ?,
-                   earliest_start = ?, deadline = ?, updated_at = ?,
-                   preferred_time = ?, notes = ?
-                   WHERE id = ?""",
-                (
-                    snapshot.get('title'), snapshot.get('priority'), 
-                    snapshot.get('type'), snapshot.get('category'),
-                    start_time, end_time,
-                    snapshot.get('locked', 0),
-                    snapshot.get('parent_id'), snapshot.get('duration'),
-                    snapshot.get('frequency'),
-                    snapshot.get('earliest_start'), snapshot.get('deadline'),
-                    datetime.now().isoformat(timespec='microseconds'),
-                    preferred_time, snapshot.get('notes'),
-                    event_id
+            if affected_events:
+                affected_ids = [event["id"] for event in affected_events]
+                if not _restorable_intervals(
+                    conn, affected_events, replaced_ids=affected_ids
+                ):
+                    return jsonify({
+                        'success': False,
+                        'message': (
+                            'Cannot undo because a previous time conflicts or an '
+                            'event is now locked'
+                        ),
+                    }), 409
+                for event_snapshot in affected_events:
+                    preferred_time = event_snapshot.get('preferred_time')
+                    if isinstance(preferred_time, dict):
+                        preferred_time = json.dumps(preferred_time)
+                    conn.execute(
+                        """UPDATE events SET
+                           title = ?, priority = ?, type = ?, category = ?,
+                           start_time = ?, end_time = ?, locked = ?,
+                           parent_id = ?, series_id = ?, duration = ?, frequency = ?,
+                           earliest_start = ?, deadline = ?, preferred_time = ?,
+                           notes = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (
+                            event_snapshot.get('title'),
+                            event_snapshot.get('priority'),
+                            event_snapshot.get('type'),
+                            event_snapshot.get('category'),
+                            event_snapshot.get('start_time', event_snapshot.get('start')),
+                            event_snapshot.get('end_time', event_snapshot.get('end')),
+                            event_snapshot.get('locked', 0),
+                            event_snapshot.get('parent_id'),
+                            event_snapshot.get('series_id'),
+                            event_snapshot.get('duration'),
+                            event_snapshot.get('frequency'),
+                            event_snapshot.get('earliest_start'),
+                            event_snapshot.get('deadline'),
+                            preferred_time,
+                            event_snapshot.get('notes'),
+                            datetime.now().isoformat(timespec='microseconds'),
+                            event_snapshot["id"],
+                        ),
+                    )
+                message = (
+                    f"Undid changes to {len(affected_events)} recurring event(s)"
                 )
-            )
-            message = f"Undid changes to event '{snapshot.get('title', 'Untitled')}'"
+            else:
+                start_time = snapshot.get('start_time', snapshot.get('start'))
+                end_time = snapshot.get('end_time', snapshot.get('end'))
+                if not _restorable_intervals(
+                    conn, [snapshot], replaced_ids=[event_id]
+                ):
+                    return jsonify({
+                        'success': False,
+                        'message': (
+                            'Cannot undo because the previous time conflicts or the '
+                            'event is now locked'
+                        ),
+                    }), 409
+                preferred_time = snapshot.get('preferred_time')
+                if isinstance(preferred_time, dict):
+                    preferred_time = json.dumps(preferred_time)
+                conn.execute(
+                    """UPDATE events SET
+                       title = ?, priority = ?, type = ?, category = ?,
+                       start_time = ?, end_time = ?, locked = ?,
+                       parent_id = ?, series_id = ?, duration = ?, frequency = ?,
+                       earliest_start = ?, deadline = ?, updated_at = ?,
+                       preferred_time = ?, notes = ?
+                       WHERE id = ?""",
+                    (
+                        snapshot.get('title'), snapshot.get('priority'),
+                        snapshot.get('type'), snapshot.get('category'),
+                        start_time, end_time,
+                        snapshot.get('locked', 0),
+                        snapshot.get('parent_id'), snapshot.get('series_id'),
+                        snapshot.get('duration'), snapshot.get('frequency'),
+                        snapshot.get('earliest_start'), snapshot.get('deadline'),
+                        datetime.now().isoformat(timespec='microseconds'),
+                        preferred_time, snapshot.get('notes'),
+                        event_id
+                    )
+                )
+                message = f"Undid changes to event '{snapshot.get('title', 'Untitled')}'"
         elif operation == 'delete':
-            start_time = snapshot.get('start_time', snapshot.get('start'))
-            end_time = snapshot.get('end_time', snapshot.get('end'))
-            if db._has_conflict(conn, start_time, end_time):
+            deleted_events = affected_events or [snapshot]
+            if not _restorable_intervals(conn, deleted_events):
                 return jsonify({
                     'success': False,
                     'message': 'Cannot restore because the previous time now conflicts',
                 }), 409
-            preferred_time = snapshot.get('preferred_time')
-            if isinstance(preferred_time, dict):
-                preferred_time = json.dumps(preferred_time)
-            conn.execute(
-                """INSERT INTO events 
-                   (id, title, priority, type, category, start_time, end_time, locked,
-                    parent_id, duration, frequency, earliest_start, deadline,
-                    preferred_time, notes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    event_id, snapshot.get('title'), snapshot.get('priority'),
-                    snapshot.get('type'), snapshot.get('category'),
-                    start_time, end_time,
-                    snapshot.get('locked', 0),
-                    snapshot.get('parent_id'), snapshot.get('duration'),
-                    snapshot.get('frequency'),
-                    snapshot.get('earliest_start'), snapshot.get('deadline'),
-                    preferred_time, snapshot.get('notes')
+            for event_snapshot in sorted(
+                deleted_events, key=lambda event: event.get('id', 0)
+            ):
+                preferred_time = event_snapshot.get('preferred_time')
+                if isinstance(preferred_time, dict):
+                    preferred_time = json.dumps(preferred_time)
+                conn.execute(
+                    """INSERT INTO events
+                       (id, title, priority, type, category, start_time, end_time,
+                        locked, parent_id, series_id, duration, frequency,
+                        earliest_start, deadline, preferred_time, notes)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        event_snapshot.get('id'),
+                        event_snapshot.get('title'),
+                        event_snapshot.get('priority'),
+                        event_snapshot.get('type'),
+                        event_snapshot.get('category'),
+                        event_snapshot.get('start_time', event_snapshot.get('start')),
+                        event_snapshot.get('end_time', event_snapshot.get('end')),
+                        event_snapshot.get('locked', 0),
+                        event_snapshot.get('parent_id'),
+                        event_snapshot.get('series_id'),
+                        event_snapshot.get('duration'),
+                        event_snapshot.get('frequency'),
+                        event_snapshot.get('earliest_start'),
+                        event_snapshot.get('deadline'),
+                        preferred_time,
+                        event_snapshot.get('notes'),
+                    ),
                 )
-            )
             message = f"Restored deleted event '{snapshot.get('title', 'Untitled')}'"
         elif operation == 'optimize':
             operation_details = json.loads(last_entry['operation_details'] or '{}')
             affected_events = operation_details.get('affected_events', [])
             affected_ids = {event['id'] for event in affected_events}
             restored = []
+            if not _restorable_intervals(
+                conn, affected_events, replaced_ids=affected_ids
+            ):
+                return jsonify({
+                    'success': False,
+                    'message': (
+                        'Cannot undo because a previous time conflicts or an '
+                        'event is now locked'
+                    ),
+                }), 409
             for event_snapshot in affected_events:
                 start = datetime.fromisoformat(event_snapshot["start_time"])
                 end = datetime.fromisoformat(event_snapshot["end_time"])
-                if end <= start:
-                    return jsonify({
-                        'success': False,
-                        'message': 'Cannot restore an invalid previous interval',
-                    }), 409
                 restored.append((event_snapshot, start, end))
-
-            for index, (event_snapshot, start, end) in enumerate(restored):
-                for event in conn.execute(
-                    "SELECT id, start_time, end_time FROM events"
-                ):
-                    if event["id"] in affected_ids:
-                        continue
-                    event_start = datetime.fromisoformat(event["start_time"])
-                    event_end = datetime.fromisoformat(event["end_time"])
-                    if start < event_end and end > event_start:
-                        return jsonify({
-                            'success': False,
-                            'message': 'Cannot undo because a previous time now conflicts',
-                        }), 409
-                for _, other_start, other_end in restored[index + 1:]:
-                    if start < other_end and end > other_start:
-                        return jsonify({
-                            'success': False,
-                            'message': 'Cannot undo because previous times now conflict',
-                        }), 409
 
             for event_snapshot, start, end in restored:
                 conn.execute(

@@ -17,7 +17,6 @@ from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime
 from scheduling.recurring_handler import handle_recurring_event
 from scheduling.floating_handler import handle_floating_event
-from routes.history_routes import record_history
 from score_predictor import predict_score_impact
 
 
@@ -118,23 +117,23 @@ def register_event_routes(app):
         
         if mode == 'this_instance' and event['type'] == 'recurring_instance':
             # Delete only this specific instance
-            record_history(event_id, 'delete', event)
-            success = db.delete_recurring_instance(event_id)
+            success = db.delete_recurring_instance(
+                event_id, history_operation="delete"
+            )
             if success:
                 deleted_count = 1
         
         elif mode == 'all_future' and event['type'] == 'recurring_instance':
             # Delete this and all future instances
-            record_history(event_id, 'delete', event)
-            print(f"  Mode: all_future, deleting future instances...")
-            deleted_count = db.delete_future_recurring_instances(event_id)
-            print(f"  deleted_count = {deleted_count}")
+            deleted_count = db.delete_future_recurring_instances(
+                event_id, history_operation="delete"
+            )
         
         else:
             # Default mode: delete the event (and all its instances if it's a parent)
-            success = db.delete_event(event_id, history_operation="delete")
-            if success:
-                deleted_count = 1
+            deleted_count = db.delete_event(
+                event_id, history_operation="delete"
+            )
         
         if deleted_count == 0:
             return jsonify({"error": "Event not found or could not be deleted"}), 404
@@ -161,6 +160,8 @@ def register_event_routes(app):
         
         # Check if this is a recurring event
         is_recurring = event.get('type') in ['recurring', 'recurring_instance']
+        if is_recurring and scope not in {'this', 'future', 'all'}:
+            return jsonify({"error": "Invalid recurring event scope"}), 400
         
         # If recurring and scope is not 'this', use the recurring series update
         if is_recurring and scope in ['future', 'all']:
@@ -186,13 +187,15 @@ def register_event_routes(app):
                 updates["duration"] = data["duration"]
             
             # Record history before bulk update
-            try:
-                record_history(event_id, 'update', event)
-            except Exception as e:
-                print(f"Warning: Failed to record history: {e}")
-            
             # Perform series update
-            result = update_recurring_series(event_id, updates, scope)
+            try:
+                result = update_recurring_series(event_id, updates, scope)
+            except EventConflictError as error:
+                return jsonify({"error": str(error)}), 409
+            except LockedEventError as error:
+                return jsonify({"error": str(error)}), 409
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
             
             if not result['success']:
                 return jsonify({"error": result.get('error', 'Failed to update series')}), 500
@@ -369,9 +372,16 @@ def register_event_routes(app):
             return jsonify(created_event), 201
             
         elif event_type == "recurring":
-            success = handle_recurring_event(data, new_event)
+            try:
+                success = handle_recurring_event(data, new_event)
+            except EventConflictError as error:
+                return jsonify({"error": str(error)}), 409
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
             if not success:
-                return jsonify({"error": "Could not schedule recurring event"}), 409
+                return jsonify({
+                    "error": "Could not schedule every occurrence in the recurring series"
+                }), 409
             return jsonify(new_event), 201
             
         elif event_type == "floating":

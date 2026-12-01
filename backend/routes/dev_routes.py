@@ -229,18 +229,18 @@ def generate_test_data():
             num_recurring = random.randint(1, 3)
             for _ in range(num_recurring):
                 event_data = generate_recurring_event(base_date, categories, priorities)
-            
-            # Use the recurring handler to properly create instances
-            preferences = db.get_user_preferences(1)
-            existing_events = db.get_all_events()
-            result = handle_recurring_event(event_data, existing_events, preferences)
-            
-            if result['success']:
-                generated_events.append({
-                    'type': 'recurring',
+                recurring_event = {
                     'title': event_data['title'],
-                    'frequency': event_data['frequency']
-                })
+                    'priority': event_data['priority'],
+                    'category': event_data['category'],
+                    'type': 'recurring',
+                }
+                if handle_recurring_event(event_data, recurring_event):
+                    generated_events.append({
+                        'type': 'recurring',
+                        'title': event_data['title'],
+                        'frequency': event_data['frequency']
+                    })
         
         return jsonify({
             'success': True,

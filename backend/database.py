@@ -8,7 +8,7 @@ import json
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import contextmanager
 from contextvars import ContextVar
 from utils.datetime_utils import parse_datetime
@@ -103,6 +103,16 @@ class DatabaseManager:
             schema_sql = f.read()
         
         with self.get_connection() as conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
+            ).fetchone()
+            if table_exists:
+                columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(events)")
+                }
+                if "series_id" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
+            conn.commit()
             conn.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
     
     def get_all_events(self):
@@ -144,25 +154,17 @@ class DatabaseManager:
             row = cursor.fetchone()
             return self._row_to_dict(row) if row else None
     
-    def create_event(self, event_dict, history_operation=None):
-        """
-        Insert a new event into database.
-        Returns the created event with its new ID.
-        """
-        # Handle preferred_time: convert dict to JSON string if present
+    def _insert_event(self, conn, event_dict, history_operation=None):
         preferred_time = event_dict.get('preferred_time')
         if isinstance(preferred_time, dict):
             preferred_time = json.dumps(preferred_time) if preferred_time else None
-        
-        # Build SQL INSERT query
         query = """
             INSERT INTO events (
                 title, priority, type, category, start_time, end_time, locked,
-                parent_id, duration, frequency, earliest_start, deadline, preferred_time, notes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                parent_id, series_id, duration, frequency, earliest_start, deadline,
+                preferred_time, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
-        
-        # Map field names: start/end → start_time/end_time for database
         start = event_dict.get("start", event_dict.get("start_time"))
         end = event_dict.get("end", event_dict.get("end_time"))
         start_dt = parse_datetime(start)
@@ -171,48 +173,194 @@ class DatabaseManager:
             raise ValueError("Events require a valid interval with end after start")
         start = start_dt.isoformat()
         end = end_dt.isoformat()
-
         values = (
             event_dict.get('title'),
             event_dict.get('priority'),
             event_dict.get('type'),
-            event_dict.get('category', 'Personal'),  # Default to Personal if not specified
+            event_dict.get('category', 'Personal'),
             start,
             end,
             1 if event_dict.get('locked', False) else 0,
             event_dict.get('parent_id'),
+            event_dict.get('series_id'),
             event_dict.get('duration'),
             event_dict.get('frequency'),
             event_dict.get('earliest_start'),
             event_dict.get('deadline'),
             preferred_time,
-            event_dict.get('notes', '')  # Add notes field
+            event_dict.get('notes', ''),
         )
-        
+        if self._has_conflict(conn, start, end):
+            raise EventConflictError("Time slot is occupied")
+        cursor = conn.execute(query, values)
+        event_id = cursor.lastrowid
+        if history_operation:
+            snapshot = dict(conn.execute(
+                "SELECT * FROM events WHERE id = ?", (event_id,)
+            ).fetchone())
+            conn.execute(
+                "INSERT INTO event_history (event_id, operation, snapshot) "
+                "VALUES (?, ?, ?)",
+                (event_id, history_operation, json.dumps(snapshot)),
+            )
+        return event_id
+
+    @staticmethod
+    def _record_batch_history(conn, operation, snapshots):
+        if not snapshots:
+            return
+        conn.execute(
+            "INSERT INTO event_history "
+            "(event_id, operation, snapshot, operation_details) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                snapshots[0]["id"],
+                operation,
+                json.dumps(snapshots[0]),
+                json.dumps({"affected_events": snapshots}),
+            ),
+        )
+
+    def create_event(self, event_dict, history_operation=None):
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            if self._has_conflict(conn, start, end):
-                raise EventConflictError("Time slot is occupied")
-            cursor = conn.execute(query, values)
-            event_id = cursor.lastrowid
-            if history_operation:
-                snapshot = dict(conn.execute(
-                    "SELECT * FROM events WHERE id = ?", (event_id,)
-                ).fetchone())
-                conn.execute(
-                    "INSERT INTO event_history (event_id, operation, snapshot) "
-                    "VALUES (?, ?, ?)",
-                    (event_id, history_operation, json.dumps(snapshot)),
-                )
-        
-        # Return the created event with its new ID
+            event_id = self._insert_event(conn, event_dict, history_operation)
         return self.get_event_by_id(event_id)
+
+    def create_event_batch(self, event_dicts, history_operation=None):
+        if not event_dicts:
+            return []
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event_ids = [self._insert_event(conn, event) for event in event_dicts]
+            if history_operation:
+                snapshots = [
+                    dict(conn.execute(
+                        "SELECT * FROM events WHERE id = ?", (event_id,)
+                    ).fetchone())
+                    for event_id in event_ids
+                ]
+                self._record_batch_history(conn, history_operation, snapshots)
+        return [self.get_event_by_id(event_id) for event_id in event_ids]
+
+    def update_recurring_series(self, event_id, updates, scope):
+        allowed_fields = {"title", "priority", "category", "notes", "duration"}
+        invalid_fields = set(updates) - allowed_fields
+        if invalid_fields:
+            raise ValueError(f"Unsupported recurring event fields: {sorted(invalid_fields)}")
+        if scope not in {"this", "future", "all"}:
+            raise ValueError("Invalid recurring event scope")
+        if "duration" in updates:
+            try:
+                duration = int(updates["duration"])
+            except (TypeError, ValueError):
+                raise ValueError("Duration must be a positive integer") from None
+            if duration <= 0:
+                raise ValueError("Duration must be a positive integer")
+            updates = {**updates, "duration": duration}
+
+        with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ?", (event_id,)
+            ).fetchone()
+            if event is None:
+                return {"success": False, "error": "Event not found"}
+
+            if scope == "this":
+                rows = [event]
+            elif event["series_id"]:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE series_id = ? ORDER BY start_time, id",
+                    (event["series_id"],),
+                ).fetchall()
+            elif event["parent_id"] or event["type"] == "recurring":
+                parent_id = event["parent_id"] or event["id"]
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE id = ? OR parent_id = ? "
+                    "ORDER BY start_time, id",
+                    (parent_id, parent_id),
+                ).fetchall()
+            else:
+                rows = [event]
+
+            if scope == "future":
+                event_start = parse_datetime(event["start_time"])
+                rows = [
+                    row for row in rows
+                    if parse_datetime(row["start_time"]) >= event_start
+                ]
+
+            if not rows or not updates:
+                return {"success": True, "updated_count": len(rows), "scope": scope}
+
+            row_ids = {row["id"] for row in rows}
+            changes = []
+            intervals_changed = False
+            for row in rows:
+                start = parse_datetime(row["start_time"])
+                end = parse_datetime(row["end_time"])
+                if start is None or end is None or end <= start:
+                    raise ValueError(f"Event {row['id']} has an invalid stored interval")
+                row_updates = dict(updates)
+                if "duration" in row_updates:
+                    end = start + timedelta(minutes=row_updates["duration"])
+                    row_updates["end_time"] = end.isoformat()
+                if end <= start:
+                    raise ValueError("Events require an interval with end after start")
+                interval_changed = end.isoformat() != parse_datetime(
+                    row["end_time"]
+                ).isoformat()
+                if interval_changed and row["locked"]:
+                    raise LockedEventError("Locked events cannot be moved")
+                intervals_changed = intervals_changed or interval_changed
+                changes.append((row, row_updates, start, end))
+
+            if intervals_changed:
+                existing = [
+                    row for row in conn.execute(
+                        "SELECT id, start_time, end_time FROM events"
+                    )
+                    if row["id"] not in row_ids
+                ]
+                planned = []
+                for row, _, start, end in changes:
+                    for existing_row in existing:
+                        existing_start = parse_datetime(existing_row["start_time"])
+                        existing_end = parse_datetime(existing_row["end_time"])
+                        if (
+                            existing_start and existing_end
+                            and start < existing_end and end > existing_start
+                        ):
+                            raise EventConflictError("Time slot is occupied")
+                    for other_id, other_start, other_end in planned:
+                        if (
+                            other_id != row["id"]
+                            and start < other_end and end > other_start
+                        ):
+                            raise EventConflictError("Recurring instances would overlap")
+                    planned.append((row["id"], start, end))
+
+            self._record_batch_history(
+                conn, "update", [dict(row) for row in rows]
+            )
+            updated_at = datetime.now().isoformat(timespec="microseconds")
+            for row, row_updates, _, _ in changes:
+                set_clauses = [f"{key} = ?" for key in row_updates]
+                values = list(row_updates.values())
+                set_clauses.append("updated_at = ?")
+                values.extend((updated_at, row["id"]))
+                conn.execute(
+                    f"UPDATE events SET {', '.join(set_clauses)} WHERE id = ?",
+                    values,
+                )
+            return {"success": True, "updated_count": len(rows), "scope": scope}
     
     def delete_event(self, event_id, history_operation=None):
         """
         Delete an event by ID.
         Cascades to delete recurring instances due to foreign key constraint.
-        Returns True if deleted, False if not found.
+        Returns the number of deleted events.
         """
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -220,15 +368,35 @@ class DatabaseManager:
                 "SELECT * FROM events WHERE id = ?", (event_id,)
             ).fetchone()
             if event is None:
-                return False
+                return 0
+
+            if event["series_id"]:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE series_id = ? ORDER BY id",
+                    (event["series_id"],),
+                ).fetchall()
+            elif event["type"] == "recurring" or event["parent_id"]:
+                parent_id = event["parent_id"] or event_id
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE id = ? OR parent_id = ? ORDER BY id",
+                    (parent_id, parent_id),
+                ).fetchall()
+            else:
+                rows = [event]
+
             if history_operation:
-                conn.execute(
-                    "INSERT INTO event_history (event_id, operation, snapshot) "
-                    "VALUES (?, ?, ?)",
-                    (event_id, history_operation, json.dumps(dict(event))),
-                )
-            cursor = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
-            return cursor.rowcount > 0
+                snapshots = [dict(row) for row in rows]
+                if len(snapshots) > 1:
+                    self._record_batch_history(conn, history_operation, snapshots)
+                else:
+                    conn.execute(
+                        "INSERT INTO event_history (event_id, operation, snapshot) "
+                        "VALUES (?, ?, ?)",
+                        (event_id, history_operation, json.dumps(snapshots[0])),
+                    )
+            for row in reversed(rows):
+                conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+            return len(rows)
     
     def update_event(self, event_id, updates, history_operation=None):
         """
@@ -316,149 +484,91 @@ class DatabaseManager:
                 return True
         return False
     
-    def delete_recurring_instance(self, event_id):
-        """
-        Delete a single recurring instance by ID.
-        Does NOT delete other instances.
-        Returns True if deleted, False if not found.
-        """
+    def delete_recurring_instance(self, event_id, history_operation=None):
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ? AND type = 'recurring_instance'",
+                (event_id,),
+            ).fetchone()
+            if event is None:
+                return False
+            if history_operation:
+                conn.execute(
+                    "INSERT INTO event_history (event_id, operation, snapshot) "
+                    "VALUES (?, ?, ?)",
+                    (event_id, history_operation, json.dumps(dict(event))),
+                )
             cursor = conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
             return cursor.rowcount > 0
-    
-    def delete_future_recurring_instances(self, event_id):
-        """
-        Delete this recurring instance and all future instances (same parent_id, later start time).
-        
-        Args:
-            event_id: ID of the recurring instance to delete from
-        
-        Returns:
-            Number of instances deleted
-        """
-        # First, get the event to find its parent_id and start_time (separate connection)
-        event = self.get_event_by_id(event_id)
-        print(f"  delete_future_recurring_instances: event_id={event_id}")
-        print(f"  Event retrieved: {event}")
-        
-        if not event or event['type'] != 'recurring_instance':
-            print(f"  ERROR: Event not found or not recurring_instance (type={event.get('type') if event else 'None'})")
-            return 0
-        
-        parent_id = event.get('parent_id')
-        start_time = event.get('start')  # _row_to_dict maps start_time → 'start'
-        
-        print(f"  parent_id={parent_id}, start_time={start_time}")
-        
-        if not start_time:
-            print(f"  ERROR: Missing start_time")
-            return 0
-        
-        # Now delete this instance and all future instances
+
+    def delete_future_recurring_instances(self, event_id, history_operation=None):
         with self.get_connection() as conn:
-            if parent_id:
-                # Standard case: instances have parent_id
-                # First, let's see what we're about to delete
-                test_cursor = conn.execute("""
-                    SELECT id, title, start_time FROM events 
-                    WHERE parent_id = ? 
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (parent_id, start_time))
-                matching_events = test_cursor.fetchall()
-                print(f"  SQL query will match {len(matching_events)} events:")
-                for evt in matching_events:
-                    print(f"    - ID {evt['id']}: {evt['title']} at {evt['start_time']}")
-                
-                # Now actually delete them
-                cursor = conn.execute("""
-                    DELETE FROM events 
-                    WHERE parent_id = ? 
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (parent_id, start_time))
+            conn.execute("BEGIN IMMEDIATE")
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ? AND type = 'recurring_instance'",
+                (event_id,),
+            ).fetchone()
+            if event is None:
+                return 0
+
+            if event["series_id"]:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE series_id = ? "
+                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "ORDER BY start_time, id",
+                    (event["series_id"], event["start_time"]),
+                ).fetchall()
+            elif event["parent_id"]:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE parent_id = ? "
+                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "ORDER BY start_time, id",
+                    (event["parent_id"], event["start_time"]),
+                ).fetchall()
             else:
-                # Fallback: no parent_id, find by matching title, duration, frequency
-                print(f"  No parent_id - finding siblings by title/duration/frequency")
-                title = event.get('title')
-                duration = event.get('duration')
-                frequency = event.get('frequency')
-                
-                test_cursor = conn.execute("""
-                    SELECT id, title, start_time FROM events 
-                    WHERE title = ?
-                    AND duration = ?
-                    AND frequency = ?
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (title, duration, frequency, start_time))
-                matching_events = test_cursor.fetchall()
-                print(f"  SQL query will match {len(matching_events)} events:")
-                for evt in matching_events:
-                    print(f"    - ID {evt['id']}: {evt['title']} at {evt['start_time']}")
-                
-                # Now actually delete them
-                cursor = conn.execute("""
-                    DELETE FROM events 
-                    WHERE title = ?
-                    AND duration = ?
-                    AND frequency = ?
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (title, duration, frequency, start_time))
-            
-            deleted = cursor.rowcount
-            print(f"  Deleted {deleted} instances")
-            return deleted
-    
+                rows = [event]
+
+            snapshots = [dict(row) for row in rows]
+            if history_operation:
+                if len(snapshots) > 1:
+                    self._record_batch_history(conn, history_operation, snapshots)
+                elif snapshots:
+                    conn.execute(
+                        "INSERT INTO event_history (event_id, operation, snapshot) "
+                        "VALUES (?, ?, ?)",
+                        (event_id, history_operation, json.dumps(snapshots[0])),
+                    )
+            for row in rows:
+                conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
+            return len(rows)
+
     def get_future_recurring_instances(self, event_id):
-        """
-        Get IDs of this recurring instance and all future instances (same parent_id, later start time).
-        Used to find breaks before deletion.
-        
-        Args:
-            event_id: ID of the recurring instance
-        
-        Returns:
-            List of event IDs
-        """
-        # First, get the event to find its parent_id and start_time
-        event = self.get_event_by_id(event_id)
-        if not event or event['type'] != 'recurring_instance':
-            return []
-        
-        parent_id = event.get('parent_id')
-        start_time = event.get('start')
-        
-        if not start_time:
-            return []
-        
-        # Get all future instances with the same parent
         with self.get_connection() as conn:
-            if parent_id:
-                # Standard case: instances have parent_id
-                cursor = conn.execute("""
-                    SELECT id FROM events 
-                    WHERE parent_id = ? 
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (parent_id, start_time))
+            event = conn.execute(
+                "SELECT * FROM events WHERE id = ? AND type = 'recurring_instance'",
+                (event_id,),
+            ).fetchone()
+            if event is None:
+                return []
+
+            if event["series_id"]:
+                rows = conn.execute(
+                    "SELECT id FROM events WHERE series_id = ? "
+                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "ORDER BY start_time, id",
+                    (event["series_id"], event["start_time"]),
+                ).fetchall()
+            elif event["parent_id"]:
+                rows = conn.execute(
+                    "SELECT id FROM events WHERE parent_id = ? "
+                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "ORDER BY start_time, id",
+                    (event["parent_id"], event["start_time"]),
+                ).fetchall()
             else:
-                # Fallback: no parent_id, find by matching title, duration, frequency
-                title = event.get('title')
-                duration = event.get('duration')
-                frequency = event.get('frequency')
-                
-                cursor = conn.execute("""
-                    SELECT id FROM events 
-                    WHERE title = ?
-                    AND duration = ?
-                    AND frequency = ?
-                    AND start_time >= ?
-                    AND type = 'recurring_instance'
-                """, (title, duration, frequency, start_time))
-            
-            return [row['id'] for row in cursor.fetchall()]
+                rows = [event]
+            return [row["id"] for row in rows]
     
     def check_conflicts(self, start_time, end_time, exclude_id=None):
         """
@@ -521,6 +631,8 @@ class DatabaseManager:
         # Add optional fields only if they're not NULL
         if row['parent_id'] is not None:
             event['parent_id'] = row['parent_id']
+        if row['series_id'] is not None:
+            event['series_id'] = row['series_id']
         if row['duration'] is not None:
             event['duration'] = row['duration']
         if row['frequency'] is not None:

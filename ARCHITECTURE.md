@@ -14,6 +14,8 @@ Decision as of 2026-11-29: replace FullCalendar v6 with the official FullCalenda
 ## Domain invariants
 Separate scheduling logic from rendering and persistence where justified. Define hard constraints versus soft preferences; distinguish fixed commitments from flexible work and recurrence. Preserve task identity and duration, respect locked events and availability, and expose infeasible outcomes rather than silently violating hard constraints. Define interval boundaries, timezone/DST semantics and conflict rules consistently. Favor deterministic, reproducible scheduling and a coherent constraint model over ad hoc repair chains. Handle external failures, concurrency and untrusted inputs explicitly. Avoid gratuitous abstractions and duplicate business logic.
 
+Recurring occurrences share an explicit series identity. Multi-occurrence creation, updates, deletion and their undo history are committed atomically; legacy occurrences without an identity are never grouped by matching descriptive fields.
+
 Adaptive planning uses one simulation model: fixed, recurring and locked events are immutable anchors; floating tasks are ordered by priority-adjusted deadline pressure and placed into conflict-free work blocks. Candidate quality combines deadline slack, priority, daily load, protected buffers and stability of an existing slot. Preview and apply are separate operations. Apply revalidates task identity, lock state, interval validity and conflicts, including conflicts between proposed moves, before an atomic database update.
 
 ## Data and verification

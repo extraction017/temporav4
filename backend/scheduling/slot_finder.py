@@ -15,7 +15,9 @@ from database import db
 from score_predictor import predict_score_impact
 
 
-def find_available_slot(start_time, end_time, duration, interval_minutes=15):
+def find_available_slot(
+    start_time, end_time, duration, interval_minutes=15, additional_events=None
+):
     """
     Finds the BEST available time slot (not just the first empty one).
     Creates balanced schedules by scoring multiple options and choosing the highest-quality slot.
@@ -41,7 +43,7 @@ def find_available_slot(start_time, end_time, duration, interval_minutes=15):
     # Get user preferences and existing events to make smart decisions
     prefs = db.get_user_preferences()
     round_to = prefs['round_to_minutes']
-    all_events = db.get_all_events()
+    all_events = db.get_all_events() + list(additional_events or [])
     
     work_start = parse_time_string(prefs['work_start'])
     work_end = parse_time_string(prefs['work_end'])
@@ -79,13 +81,18 @@ def find_available_slot(start_time, end_time, duration, interval_minutes=15):
             current_time = round_to_interval(current_time, round_to)
             continue
         
-        proposed_event = {
-            "start": current_time.isoformat(),
-            "end": slot_end.isoformat()
-        }
-        
         # Check for conflicts with existing events
-        if not db.check_conflicts(proposed_event["start"], proposed_event["end"]):
+        has_conflict = False
+        for event in all_events:
+            event_start = parse_datetime(event.get("start"))
+            event_end = parse_datetime(event.get("end"))
+            if (
+                event_start and event_end
+                and current_time < event_end and slot_end > event_start
+            ):
+                has_conflict = True
+                break
+        if not has_conflict:
             candidate_slots.append((current_time, slot_end))
         
         # Move forward by rounding interval
