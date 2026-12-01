@@ -1,6 +1,8 @@
-from datetime import datetime
-from utils.datetime_utils import schedule_now
-from utils.datetime_utils import parse_datetime
+from utils.datetime_utils import (
+    parse_datetime,
+    resolve_local_datetime,
+    schedule_now,
+)
 from database import db
 from scheduling.core import find_candidate_slots
 
@@ -15,6 +17,7 @@ def handle_floating_event(data, new_event):
     deadline = parse_datetime(data["deadline"])
     if not earliest_start or not deadline or deadline <= earliest_start:
         return False
+    resolve_local_datetime(earliest_start, ambiguous="reject")
 
     now = schedule_now()
     if deadline < now:

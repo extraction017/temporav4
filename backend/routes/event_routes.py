@@ -14,7 +14,7 @@ from flask import request, jsonify
 from datetime import timedelta
 from database import EventConflictError, LockedEventError, db
 from event_validator import EventValidator
-from utils.datetime_utils import parse_datetime
+from utils.datetime_utils import parse_datetime, resolve_local_datetime
 from scheduling.recurring_handler import handle_recurring_event
 from scheduling.floating_handler import handle_floating_event
 from score_predictor import predict_score_impact
@@ -246,6 +246,7 @@ def register_event_routes(app):
                     earliest = parse_datetime(value)
                     if earliest is None:
                         raise ValueError("missing earliest start")
+                    resolve_local_datetime(earliest, ambiguous="reject")
                     updates["earliest_start"] = earliest.isoformat()
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid earliest start"}), 400
@@ -397,6 +398,8 @@ def register_event_routes(app):
                 success = handle_floating_event(data, new_event)
             except EventConflictError:
                 return jsonify({"error": "Time slot is occupied"}), 409
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 400
             if not success:
                 return jsonify({"error": "Could not schedule floating event"}), 409
             return jsonify(new_event), 201

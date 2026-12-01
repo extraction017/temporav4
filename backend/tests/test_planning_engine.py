@@ -501,7 +501,7 @@ def test_overnight_sleep_protects_the_previous_day_interval():
     )
 
 
-def test_candidate_iteration_skips_nonexistent_spring_starts():
+def test_candidate_iteration_skips_nonexistent_spring_hour():
     from scheduling.core import find_candidate_slots
 
     preferences = {
@@ -512,23 +512,29 @@ def test_candidate_iteration_skips_nonexistent_spring_starts():
         "round_to_minutes": 15,
     }
     task = {
-        "duration": 30,
+        "duration": 15,
         "priority": "medium",
         "category": "Work",
         "preferred_time": {"enabled": False},
     }
+    schedule = [{
+        "start": "2027-03-28T01:00:00",
+        "end": "2027-03-28T03:15:00",
+    }]
 
     candidates = find_candidate_slots(
         task,
-        [],
+        schedule,
         preferences,
-        datetime(2027, 3, 28, 2, 15),
+        datetime(2027, 3, 28, 1),
         datetime(2027, 3, 28, 4),
         datetime(2027, 3, 28, 1),
     )
 
     assert candidates
-    assert candidates[0][1] == datetime(2027, 3, 28, 3)
+    assert datetime(2027, 3, 28, 3, 15) in [
+        candidate[1] for candidate in candidates
+    ]
     assert all(candidate[1].hour != 2 for candidate in candidates)
 
 
@@ -686,6 +692,181 @@ def test_impossible_nonexistent_spring_window_returns_no_candidates():
     ) == []
 
 
+def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkeypatch):
+    import planning_engine
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    }
+    task = {
+        "duration": 30,
+        "priority": "high",
+        "category": "Work",
+        "start": "2027-03-28T04:00:00",
+        "end": "2027-03-28T04:30:00",
+        "earliest_start": "2027-03-28T02:30:00",
+        "deadline": "2027-03-28T04:30:00",
+    }
+
+    assert find_candidate_slots(
+        task,
+        [],
+        preferences,
+        task["earliest_start"],
+        task["deadline"],
+        datetime(2027, 3, 28, 1),
+    ) == []
+
+    db.update_user_preferences({
+        **db.get_user_preferences(),
+        **preferences,
+    })
+    event = db.create_event({
+        "title": "Nonexistent earliest task",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": task["start"],
+        "end": task["end"],
+        "duration": task["duration"],
+        "earliest_start": task["earliest_start"],
+        "deadline": task["deadline"],
+        "preferred_time": {"enabled": False},
+    })
+    monkeypatch.setattr(
+        planning_engine, "schedule_now",
+        lambda **kwargs: datetime(2027, 3, 28, 1),
+    )
+
+    preview = _preview(app.test_client())
+
+    assert preview["moves"] == []
+    assert preview["infeasible"] == [{
+        "id": event["id"],
+        "title": event["title"],
+        "reason": "No available work-time slot before its deadline",
+    }]
+    with db.get_connection() as connection:
+        events, current_preferences = planning_engine._read_schedule(connection)
+    proposed = {
+        "id": event["id"],
+        "old_start": event["start"],
+        "old_end": event["end"],
+        "new_start": "2027-03-28T03:00:00",
+        "new_end": "2027-03-28T03:30:00",
+    }
+
+    updates, rejected = planning_engine._validate_moves(
+        events, current_preferences, [proposed], datetime(2027, 3, 28, 1)
+    )
+
+    assert updates is None
+    assert rejected == [event["id"]]
+
+
+def test_nonexistent_earliest_start_is_rejected_on_create_and_update():
+    client = app.test_client()
+    invalid_earliest = "2027-03-28T02:30:00"
+    payload = {
+        "title": "Invalid earliest task",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "duration": 30,
+        "earliest_start": invalid_earliest,
+        "deadline": "2027-03-28T04:30:00",
+    }
+
+    created = client.post("/events", json=payload)
+
+    assert created.status_code == 400
+    assert "Nonexistent local time" in created.get_json()["error"]
+    assert db.get_all_events() == []
+
+    existing = db.create_event({
+        **payload,
+        "earliest_start": "2027-03-28T01:30:00",
+        "start": "2027-03-28T03:00:00",
+        "end": "2027-03-28T03:30:00",
+    })
+    updated = client.put(
+        f"/events/{existing['id']}",
+        json={"earliest_start": invalid_earliest},
+    )
+
+    assert updated.status_code == 400
+    assert updated.get_json()["error"] == "Invalid earliest start"
+    assert db.get_event_by_id(existing["id"])["earliest_start"] == "2027-03-28T01:30:00"
+
+
+def test_schedule_now_can_preserve_repeated_hour_instant(monkeypatch):
+    import utils.datetime_utils as datetime_utils
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2027, 10, 31, 1, 30, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(datetime_utils, "datetime", FixedDateTime)
+
+    now = datetime_utils.schedule_now(preserve_instant=True)
+
+    assert now.isoformat() == "2027-10-31T02:30:00+01:00"
+    assert now.fold == 1
+
+
+def test_preview_apply_preserves_actual_now_in_repeated_hour(monkeypatch):
+    import planning_engine
+    from utils.datetime_utils import resolve_local_datetime
+
+    preferences = db.get_user_preferences()
+    preferences.update({
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "20:00",
+        "sleep_end": "21:00",
+        "round_to_minutes": 15,
+    })
+    db.update_user_preferences(preferences)
+    day = datetime(2027, 10, 31)
+    _add_anchor(day, start_hour=4, duration_minutes=30, locked=True)
+    task = db.create_event({
+        "title": "Repeated-hour apply task",
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": day.replace(hour=5).isoformat(),
+        "end": day.replace(hour=5, minute=30).isoformat(),
+        "duration": 30,
+        "earliest_start": day.replace(hour=1).isoformat(),
+        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "preferred_time": {"enabled": False},
+    })
+    actual_now = resolve_local_datetime(
+        "2027-10-31T02:30:00+01:00", "Europe/Berlin"
+    )
+    monkeypatch.setattr(planning_engine, "schedule_now", lambda **kwargs: actual_now)
+    client = app.test_client()
+
+    preview = _preview(client)
+
+    assert len(preview["moves"]) == 1
+    assert preview["moves"][0]["new_start"] == "2027-10-31T03:00:00"
+    applied = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert applied.status_code == 200, applied.get_json()
+    updated = db.get_event_by_id(task["id"])
+    assert updated["start"] == "2027-10-31T03:00:00"
+
+
 def test_conflict_and_deadline_comparisons_preserve_offset_aware_instants():
     from scheduling.core import find_candidate_slots, overlaps_events
     from utils.datetime_utils import resolve_local_datetime
@@ -755,7 +936,8 @@ def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
         "preferred_time": {"enabled": False},
     })
     monkeypatch.setattr(
-        planning_engine, "schedule_now", lambda: day.replace(hour=0, minute=30)
+        planning_engine, "schedule_now",
+        lambda **kwargs: day.replace(hour=0, minute=30),
     )
     client = app.test_client()
 

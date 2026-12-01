@@ -118,11 +118,15 @@ def _move_reason(task, score, now):
 
 
 def _build_plan(events, preferences, horizon_days, now):
-    horizon_end = now + timedelta(days=horizon_days)
+    now_wall = (
+        now.astimezone(get_schedule_timezone()).replace(tzinfo=None)
+        if now.tzinfo is not None else now
+    )
+    horizon_end = now_wall + timedelta(days=horizon_days)
     anchors = [
         event for event in events
         if (event["type"] != "floating" or event.get("locked"))
-        and (parse_datetime(event["end"]) or now) >= now
+        and (parse_datetime(event["end"]) or now_wall) >= now_wall
     ]
     tasks = [
         dict(event) for event in events
@@ -191,7 +195,7 @@ def _build_plan(events, preferences, horizon_days, now):
 
 
 def plan_tasks(horizon_days=14, now=None):
-    now = now or schedule_now()
+    now = now or schedule_now(preserve_instant=True)
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
@@ -330,7 +334,7 @@ def _validate_moves(events, preferences, moves, now):
 def apply_plan(plan_id, moves, now=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        now = now or schedule_now()
+        now = now or schedule_now(preserve_instant=True)
         events, preferences = _read_schedule(conn)
         preview = conn.execute(
             "SELECT snapshot_id, moves_json FROM planning_previews WHERE plan_id = ?",

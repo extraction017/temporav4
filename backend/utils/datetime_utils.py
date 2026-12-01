@@ -108,10 +108,11 @@ def elapsed_minutes(start, end):
     return int((end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60)
 
 
-def schedule_now(timezone_name=None):
-    return datetime.now(timezone.utc).astimezone(
+def schedule_now(timezone_name=None, preserve_instant=False):
+    now = datetime.now(timezone.utc).astimezone(
         get_schedule_timezone(timezone_name)
-    ).replace(tzinfo=None)
+    )
+    return now if preserve_instant else now.replace(tzinfo=None)
 
 
 def parse_datetime(date_string):

@@ -71,7 +71,7 @@ def _instant(value):
     return aware.astimezone(timezone.utc)
 
 
-def _bound(value, *, allow_nonexistent=False):
+def _bound(value):
     if isinstance(value, str):
         normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
         parsed = datetime.fromisoformat(normalized)
@@ -80,12 +80,7 @@ def _bound(value, *, allow_nonexistent=False):
     if parsed is None:
         return None, None
     if parsed.tzinfo is None:
-        try:
-            aware = resolve_local_datetime(parsed, ambiguous="reject")
-        except ValueError as error:
-            if allow_nonexistent and "Nonexistent local time" in str(error):
-                return parsed, None
-            raise
+        aware = resolve_local_datetime(parsed, ambiguous="reject")
     else:
         aware = resolve_local_datetime(parsed)
     return (
@@ -235,9 +230,11 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
         current_end, current_end_utc = (
             _bound(task.get("end")) if task.get("end") else (None, None)
         )
-        earliest, earliest_utc = _bound(earliest, allow_nonexistent=True)
+        earliest, earliest_utc = _bound(earliest)
         deadline, deadline_utc = _bound(deadline)
-        now, now_utc = _bound(now or schedule_now())
+        now, now_utc = _bound(
+            now or schedule_now(preserve_instant=True)
+        )
         horizon_end, horizon_end_utc = _bound(horizon_end)
     except (TypeError, ValueError):
         return []
