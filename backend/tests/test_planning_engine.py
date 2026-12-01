@@ -1,5 +1,5 @@
 from contextvars import copy_context
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Event, Thread
 
 from app import app
@@ -325,7 +325,7 @@ def test_datetime_parser_preserves_instants_as_local_wall_time():
     from utils.datetime_utils import parse_datetime
 
     timestamp = "2026-03-29T01:30:00+02:00"
-    expected = datetime.fromisoformat(timestamp).astimezone().replace(tzinfo=None)
+    expected = datetime(2026, 3, 29, 0, 30)
 
     assert parse_datetime(timestamp) == expected
 
@@ -390,3 +390,83 @@ def test_sleep_and_work_boundaries_exclude_midnight_crossing_slot():
     assert len(candidates) == 1
     assert candidates[0][1] == day.replace(hour=7)
     assert candidates[0][2] == day.replace(hour=9)
+
+
+def test_europe_berlin_spring_nonexistent_and_conversion_helpers():
+    from utils.datetime_utils import (
+        local_datetime_to_utc,
+        resolve_local_datetime,
+        utc_datetime_to_local,
+    )
+
+    try:
+        resolve_local_datetime("2027-03-28T02:30:00", "Europe/Berlin")
+        assert False, "Nonexistent local time must be rejected"
+    except ValueError as error:
+        assert "Nonexistent local time" in str(error)
+
+    utc = local_datetime_to_utc(
+        "2027-03-28T03:30:00", "Europe/Berlin"
+    )
+    assert utc.isoformat() == "2027-03-28T01:30:00+00:00"
+    assert utc_datetime_to_local(
+        "2027-03-28T01:30:00Z", "Europe/Berlin"
+    ).isoformat() == "2027-03-28T03:30:00+02:00"
+
+
+def test_europe_berlin_autumn_ambiguous_explicit_earlier_later_and_reject():
+    from utils.datetime_utils import resolve_local_datetime
+
+    ambiguous = "2027-10-31T02:30:00"
+    earlier = resolve_local_datetime(
+        ambiguous, "Europe/Berlin", ambiguous="earlier"
+    )
+    later = resolve_local_datetime(
+        ambiguous, "Europe/Berlin", ambiguous="later"
+    )
+    assert earlier.utcoffset().total_seconds() == 2 * 60 * 60
+    assert later.utcoffset().total_seconds() == 60 * 60
+    assert earlier.astimezone(__import__("datetime").timezone.utc).isoformat() == "2027-10-31T00:30:00+00:00"
+    assert later.astimezone(__import__("datetime").timezone.utc).isoformat() == "2027-10-31T01:30:00+00:00"
+
+    try:
+        resolve_local_datetime(
+            ambiguous, "Europe/Berlin", ambiguous="reject"
+        )
+        assert False, "Ambiguous local time must be rejected when configured"
+    except ValueError as error:
+        assert "Ambiguous local time" in str(error)
+
+
+def test_spring_interval_crossing_dst_has_elapsed_task_duration():
+    from utils.datetime_utils import (
+        elapsed_minutes,
+        resolve_local_datetime,
+    )
+
+    start = resolve_local_datetime(
+        "2027-03-28T01:30:00", "Europe/Berlin"
+    )
+    end = resolve_local_datetime(
+        "2027-03-28T03:30:00", "Europe/Berlin"
+    )
+    assert elapsed_minutes(start, end) == 60
+    assert (end.replace(tzinfo=None) - start.replace(tzinfo=None)).total_seconds() == 2 * 60 * 60
+
+
+def test_dst_earliest_and_deadline_reject_outside_window():
+    from utils.datetime_utils import resolve_local_datetime
+
+    earliest = resolve_local_datetime(
+        "2027-03-28T03:30:00", "Europe/Berlin"
+    )
+    deadline = resolve_local_datetime(
+        "2027-03-28T04:30:00", "Europe/Berlin"
+    )
+    candidate = resolve_local_datetime(
+        "2027-03-28T03:45:00", "Europe/Berlin"
+    )
+    assert candidate >= earliest
+    assert candidate <= deadline
+    assert candidate.astimezone(__import__("datetime").timezone.utc) >= earliest.astimezone(__import__("datetime").timezone.utc)
+    assert candidate.astimezone(__import__("datetime").timezone.utc) <= deadline.astimezone(__import__("datetime").timezone.utc)

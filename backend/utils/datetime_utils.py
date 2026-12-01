@@ -5,15 +5,114 @@ Translates text-based timestamps from the frontend into Python datetime objects.
 Cleans up different formats (ISO 8601, timezone markers, milliseconds) so the backend can work with them.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+DEFAULT_SCHEDULE_TIMEZONE = "Europe/Berlin"
+
+
+def get_schedule_timezone(timezone_name=None):
+    try:
+        return ZoneInfo(timezone_name or DEFAULT_SCHEDULE_TIMEZONE)
+    except ZoneInfoNotFoundError:
+        raise ValueError("Unknown timezone") from None
+
+
+def resolve_local_datetime(value, timezone_name=None, ambiguous="earlier",
+                           nonexistent="reject"):
+    local = parse_datetime(value) if isinstance(value, str) else value
+    if local is None:
+        return None
+    if local.tzinfo is not None:
+        tz = get_schedule_timezone(timezone_name)
+        return local.astimezone(tz)
+
+    tz = get_schedule_timezone(timezone_name)
+    candidates = []
+    for fold in (0, 1):
+        aware = local.replace(tzinfo=tz, fold=fold)
+        utc = aware.astimezone(timezone.utc)
+        round_trip = utc.astimezone(tz)
+        if round_trip.replace(tzinfo=None) == local:
+            candidates.append(aware)
+
+    if not candidates:
+        if nonexistent == "shift_forward":
+            future = local
+            while True:
+                future += timedelta(minutes=15)
+                shifted = resolve_local_datetime(
+                    future, timezone_name, ambiguous, nonexistent="reject"
+                )
+                if shifted is not None:
+                    return shifted
+        raise ValueError(
+            f"Nonexistent local time: {local.isoformat()} in {tz.key}"
+        )
+
+    unique = []
+    seen = set()
+    for candidate in candidates:
+        utc_offset = candidate.utcoffset()
+        key = (utc_offset, candidate.fold)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+
+    if len(unique) == 1:
+        return unique[0]
+    if ambiguous == "earlier":
+        return min(unique, key=lambda candidate: candidate.astimezone(timezone.utc))
+    if ambiguous == "later":
+        return max(unique, key=lambda candidate: candidate.astimezone(timezone.utc))
+    if ambiguous == "reject":
+        raise ValueError(
+            f"Ambiguous local time: {local.isoformat()} in {tz.key}"
+        )
+    raise ValueError("ambiguous must be 'earlier', 'later', or 'reject'")
+
+
+def local_datetime_to_utc(value, timezone_name=None):
+    aware = resolve_local_datetime(value, timezone_name)
+    return aware.astimezone(timezone.utc)
+
+
+def utc_datetime_to_local(value, timezone_name=None):
+    if isinstance(value, str):
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid datetime format: {value}") from None
+    else:
+        parsed = value
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(get_schedule_timezone(timezone_name))
+
+
+def elapsed_minutes(start, end):
+    if isinstance(start, str):
+        start = parse_datetime(start)
+    if isinstance(end, str):
+        end = parse_datetime(end)
+    if start is None or end is None:
+        raise ValueError("Both interval endpoints are required")
+    if start.tzinfo is None or end.tzinfo is None:
+        return int((end - start).total_seconds() / 60)
+    return int((end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60)
 
 
 def parse_datetime(date_string):
     """
     Parse ISO 8601 timestamps as local wall time for scheduling.
 
-    Offset-aware inputs are converted to the host's local timezone before the
-    timezone is removed, matching the database's local-time storage format.
+    Offset-aware inputs are converted to the configured schedule timezone
+    (Europe/Berlin) before the timezone is removed, matching the database's
+    local-time storage format. Naive timestamps remain naive wall time.
     
     Args:
         date_string: Timestamp text (ISO format: YYYY-MM-DDTHH:MM:SS)
@@ -30,7 +129,7 @@ def parse_datetime(date_string):
     except (TypeError, ValueError):
         raise ValueError(f"Invalid datetime format: {date_string}") from None
     if parsed.tzinfo is not None:
-        return parsed.astimezone().replace(tzinfo=None)
+        return parsed.astimezone(get_schedule_timezone()).replace(tzinfo=None)
     return parsed
 
 

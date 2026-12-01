@@ -239,15 +239,18 @@ def register_event_routes(app):
             updates["duration"] = duration
         if "earliest_start" in data:
             try:
-                updates["earliest_start"] = parse_datetime(data["earliest_start"]).isoformat()
+                earliest = parse_datetime(data["earliest_start"]) if data["earliest_start"] else None
+                if earliest is not None:
+                    updates["earliest_start"] = earliest.isoformat()
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid earliest start"}), 400
         if "deadline" in data:
             try:
-                deadline = parse_datetime(data["deadline"])
-                if deadline is None:
-                    raise ValueError("missing deadline")
-                updates["deadline"] = deadline.isoformat()
+                if data["deadline"]:
+                    deadline = parse_datetime(data["deadline"])
+                    if deadline is None:
+                        raise ValueError("missing deadline")
+                    updates["deadline"] = deadline.isoformat()
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid deadline"}), 400
 
