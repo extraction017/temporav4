@@ -2,7 +2,7 @@ import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 
-from database import db
+from database import EventConflictError, db
 from utils.datetime_utils import (
     get_schedule_timezone,
     parse_datetime,
@@ -311,7 +311,7 @@ def _validate_moves(events, preferences, moves, now):
             end_utc, end = _allocation_timestamp(move["new_end"])
             current_start = _schedule_instant(event["start"])
             current_end = _schedule_instant(event["end"])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, EventConflictError):
             rejected.append(event_id)
             continue
         if (
@@ -458,7 +458,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 _allocation_bounds(
                     task_data, start[1], end[1], preferences, static_events, now
                 )
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, EventConflictError):
                 raise PlanRejected("A proposed task allocation is invalid", [
                     allocation.get("task_id")
                 ]) from None

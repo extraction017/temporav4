@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS task_history (
     task_id INTEGER NOT NULL,
     operation TEXT NOT NULL CHECK(operation IN ('create', 'update', 'schedule', 'unschedule', 'complete', 'reopen', 'cancel', 'delete')),
     snapshot TEXT NOT NULL,
+    undone_at TEXT,
     timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );

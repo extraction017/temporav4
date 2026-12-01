@@ -240,7 +240,7 @@ const Calendar = ({ theme, onThemeChange }) => {
 
     // Check for conflicts with other events (excluding the current event)
     const hasConflict = events.some(existingEvent => {
-      if (existingEvent.id === event.id) return false; // Skip self
+      if (String(existingEvent.id) === String(event.id)) return false; // Skip self
       
       const existingStart = new Date(existingEvent.start);
       const existingEnd = new Date(existingEvent.end || existingStart.getTime() + 60 * 60 * 1000);

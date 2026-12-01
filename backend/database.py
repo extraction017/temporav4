@@ -114,6 +114,15 @@ class DatabaseManager:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
                 if "task_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+            task_history_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
+            ).fetchone()
+            if task_history_exists:
+                task_history_columns = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(task_history)")
+                }
+                if "undone_at" not in task_history_columns:
+                    conn.execute("ALTER TABLE task_history ADD COLUMN undone_at TEXT")
             conn.commit()
             conn.executescript("BEGIN IMMEDIATE;\n" + schema_sql + "\nCOMMIT;")
             self._migrate_legacy_floating_tasks()

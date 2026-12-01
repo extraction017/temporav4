@@ -16,7 +16,9 @@ from database import EventConflictError, LockedEventError, db
 from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime, resolve_local_datetime
 from scheduling.recurring_handler import handle_recurring_event
-from task_service import create_task, schedule_task, unschedule_task, update_task
+from task_service import (
+    create_task, mutate_task_and_allocation, schedule_task, unschedule_task,
+)
 from scheduling.core import find_candidate_slots
 from utils.datetime_utils import schedule_now
 from score_predictor import predict_score_impact
@@ -179,19 +181,26 @@ def register_event_routes(app):
                     "earliest_start", "deadline", "preferred_time",
                 ) if key in data
             }
-            if task_updates:
+            allocation_fields = {"start", "end", "locked"}
+            if task_updates or any(key in data for key in allocation_fields):
                 try:
-                    task = update_task(task_id, task_updates)
-                except ValueError as error:
+                    task = mutate_task_and_allocation(
+                        task_id,
+                        task_updates,
+                        start=data.get("start"),
+                        end=data.get("end"),
+                        locked=data.get("locked"),
+                    )
+                except EventConflictError as error:
                     return jsonify({"error": str(error)}), 409
-                event = db.get_event_by_id(event_id)
-                if event is None:
+                except ValueError as error:
+                    return jsonify({"error": str(error)}), 400
+                if task and task.get("allocation_removed"):
                     return jsonify({
-                        "message": "Task updated and its invalid time block was removed",
-                        "task": task if 'task' in locals() else None,
+                        "message": "Task updated; its invalid time block was removed",
+                        "task": task,
                     }), 200
-            if not any(key in data for key in ("start", "end", "locked")):
-                return jsonify({"message": "Task updated", "event": event}), 200
+                return jsonify({"message": "Task updated", "task": task}), 200
         
         # Check if this is a recurring event
         is_recurring = event.get('type') in ['recurring', 'recurring_instance']

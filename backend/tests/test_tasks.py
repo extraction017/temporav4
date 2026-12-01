@@ -172,3 +172,133 @@ def test_actual_legacy_schema_migrates_without_duplicate_task(tmp_path):
     assert event["task_id"] == task["id"]
     assert event["locked"] == 1
     assert history["count"] == 1
+
+
+def _scheduled_task(client, title="Scheduled", duration=30):
+    task = client.post("/tasks", json={
+        "title": title, "duration": duration,
+        "earliest_start": "2099-01-01T09:00:00",
+        "deadline": "2099-01-01T18:00:00",
+    }).get_json()
+    allocation = client.post(
+        f"/tasks/{task['id']}/schedule",
+        json={"start": "2099-01-01T10:00:00"},
+    ).get_json()
+    return task, allocation
+
+
+def test_title_only_edit_preserves_a_valid_allocation():
+    client = app.test_client()
+    task, allocation = _scheduled_task(client)
+
+    response = client.put(f"/tasks/{task['id']}", json={"title": "Renamed"})
+
+    assert response.status_code == 200
+    updated = response.get_json()
+    assert updated["title"] == "Renamed"
+    assert updated["allocation"]["id"] == allocation["allocation"]["id"]
+
+
+def test_duration_change_invalidates_unlocked_allocation_and_records_unschedule():
+    client = app.test_client()
+    task, allocation = _scheduled_task(client)
+
+    response = client.put(f"/tasks/{task['id']}", json={"duration": 60})
+
+    assert response.status_code == 200
+    updated = response.get_json()
+    assert updated["scheduled"] is False
+    with client.application.test_request_context():
+        from database import db
+        with db.get_connection() as conn:
+            history = conn.execute(
+                "SELECT operation FROM task_history WHERE task_id = ? "
+                "ORDER BY id DESC LIMIT 2", (task["id"],)
+            ).fetchall()
+    assert [row["operation"] for row in history] == ["update", "unschedule"]
+
+
+def test_combined_calendar_task_update_is_atomic_on_rejected_time_change():
+    client = app.test_client()
+    task, allocation = _scheduled_task(client, title="Original")
+    anchor = client.post("/events", json={
+        "title": "Anchor", "priority": "medium", "type": "event",
+        "category": "Work", "start": "2099-01-01T11:00:00",
+        "end": "2099-01-01T12:00:00",
+    })
+    assert anchor.status_code == 201
+
+    response = client.put(
+        f"/events/{allocation['allocation']['id']}",
+        json={
+            "title": "Should not commit",
+            "start": "2099-01-01T11:30:00",
+            "end": "2099-01-01T12:00:00",
+        },
+    )
+
+    assert response.status_code == 409
+    current = client.get(f"/tasks/{task['id']}").get_json()
+    assert current["title"] == "Original"
+    assert current["allocation"]["start"] == "2099-01-01T10:00:00"
+
+
+def test_partial_task_bounds_reject_an_invalid_result_without_changes():
+    client = app.test_client()
+    task = client.post("/tasks", json={
+        "title": "Bounded", "duration": 30,
+        "earliest_start": "2099-01-01T09:00:00",
+        "deadline": "2099-01-01T18:00:00",
+    }).get_json()
+
+    response = client.put(
+        f"/tasks/{task['id']}", json={"earliest_start": "2099-01-02T09:00:00"}
+    )
+
+    assert response.status_code == 400
+    assert client.get(f"/tasks/{task['id']}").get_json()["earliest_start"] == (
+        "2099-01-01T09:00:00"
+    )
+
+
+def test_ambiguous_manual_allocation_is_rejected():
+    client = app.test_client()
+    task = client.post("/tasks", json={
+        "title": "DST", "duration": 30,
+        "earliest_start": "2099-10-25T01:00:00",
+        "deadline": "2099-10-25T04:00:00",
+    }).get_json()
+
+    response = client.post(
+        f"/tasks/{task['id']}/schedule",
+        json={"start": "2099-10-25T02:30:00", "end": "2099-10-25T03:00:00"},
+    )
+
+    assert response.status_code == 400
+
+
+def test_task_completion_undo_restores_lifecycle_and_allocation():
+    client = app.test_client()
+    task, allocation = _scheduled_task(client)
+
+    completed = client.post(f"/tasks/{task['id']}/complete")
+    undone = client.post("/undo")
+
+    assert completed.status_code == 200
+    assert undone.status_code == 200
+    restored = client.get(f"/tasks/{task['id']}").get_json()
+    assert restored["status"] == "open"
+    assert restored["allocation"]["id"] == allocation["allocation"]["id"]
+
+
+def test_task_unschedule_undo_restores_the_same_allocation():
+    client = app.test_client()
+    task, allocation = _scheduled_task(client)
+
+    removed = client.post(f"/tasks/{task['id']}/unschedule")
+    undone = client.post("/undo")
+
+    assert removed.status_code == 200
+    assert undone.status_code == 200
+    restored = client.get(f"/tasks/{task['id']}").get_json()
+    assert restored["allocation"]["id"] == allocation["allocation"]["id"]
