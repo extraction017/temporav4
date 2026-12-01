@@ -18,5 +18,7 @@ Recurring occurrences share an explicit series identity. Multi-occurrence creati
 
 Adaptive planning uses one simulation model: fixed, recurring and locked events are immutable anchors; floating tasks are ordered by priority-adjusted deadline pressure and placed into conflict-free work blocks. Candidate quality combines deadline slack, priority, daily load, protected buffers and stability of an existing slot. Preview and apply are separate operations. Apply revalidates task identity, lock state, interval validity and conflicts, including conflicts between proposed moves, before an atomic database update.
 
+Shared floating-task feasibility is authoritative in `backend/scheduling/core.py`. Initial placement, replanning and recurring slot discovery use its work-hour, sleep, occupancy, deadline, earliest-start and grid-rounding semantics; recurring expansion retains its own occurrence-series lifecycle.
+
 ## Data and verification
 Protect existing data with compatible or reversible migrations; use disposable local test data during overhaul. Establish a build/test baseline and verify representative scheduling invariants, boundary conditions and user workflows. For UI changes, inspect rendered results and test actual interactions when possible. Record only enduring system boundaries and invariants here, not progress or test logs.
