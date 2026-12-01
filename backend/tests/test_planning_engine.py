@@ -328,3 +328,65 @@ def test_datetime_parser_preserves_instants_as_local_wall_time():
     expected = datetime.fromisoformat(timestamp).astimezone().replace(tzinfo=None)
 
     assert parse_datetime(timestamp) == expected
+
+
+def test_candidate_slots_round_up_after_earliest_without_before_deadline():
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "09:00",
+        "work_end": "18:00",
+        "sleep_start": "23:00",
+        "sleep_end": "07:00",
+        "round_to_minutes": 15,
+    }
+    day = _next_workday()
+    earliest = day.replace(hour=9, minute=7)
+    deadline = day.replace(hour=10, minute=0)
+    task = {
+        "start": earliest.isoformat(),
+        "end": deadline.isoformat(),
+        "duration": 30,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+
+    candidates = find_candidate_slots(
+        task, [], preferences, earliest, deadline, day.replace(hour=8)
+    )
+
+    assert candidates
+    assert candidates[0][1] == day.replace(hour=9, minute=15)
+    assert candidates[0][2] <= deadline
+
+
+def test_sleep_and_work_boundaries_exclude_midnight_crossing_slot():
+    from scheduling.core import find_candidate_slots
+
+    preferences = {
+        "work_start": "07:00",
+        "work_end": "18:00",
+        "sleep_start": "23:00",
+        "sleep_end": "07:00",
+        "round_to_minutes": 15,
+    }
+    day = _next_workday()
+    earliest = day.replace(hour=7)
+    deadline = day.replace(hour=9)
+    task = {
+        "start": earliest.isoformat(),
+        "end": deadline.isoformat(),
+        "duration": 120,
+        "priority": "medium",
+        "category": "Personal",
+        "preferred_time": {"enabled": False},
+    }
+
+    candidates = find_candidate_slots(
+        task, [], preferences, earliest, deadline, day.replace(hour=6)
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0][1] == day.replace(hour=7)
+    assert candidates[0][2] == day.replace(hour=9)
