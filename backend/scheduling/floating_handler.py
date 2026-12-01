@@ -1,4 +1,5 @@
 from datetime import datetime
+from utils.datetime_utils import schedule_now
 from utils.datetime_utils import parse_datetime
 from database import db
 from scheduling.core import find_candidate_slots
@@ -15,14 +16,12 @@ def handle_floating_event(data, new_event):
     if not earliest_start or not deadline or deadline <= earliest_start:
         return False
 
-    now = datetime.now()
+    now = schedule_now()
     if deadline < now:
         return False
     prefs = db.get_user_preferences()
     preferred = data.get("preferred_time", {})
     task = {
-        "start": earliest_start.isoformat(),
-        "end": deadline.isoformat(),
         "duration": duration_minutes,
         "earliest_start": earliest_start.isoformat(),
         "deadline": deadline.isoformat(),

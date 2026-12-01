@@ -3,7 +3,8 @@ import json
 from datetime import datetime, timedelta
 
 from database import db
-from utils.datetime_utils import parse_datetime
+from utils.datetime_utils import parse_datetime, schedule_now, elapsed_minutes
+from datetime import timezone
 from scheduling.core import find_candidate_slots, within_work_hours, overlaps_sleep
 
 
@@ -101,7 +102,7 @@ def _build_plan(events, preferences, horizon_days, now):
         and (parse_datetime(event["end"]) or now) >= now
     ]
     tasks = [
-        event for event in events
+        dict(event) for event in events
         if event["type"] == "floating" and not event.get("locked")
     ]
 
@@ -123,6 +124,7 @@ def _build_plan(events, preferences, horizon_days, now):
     simulation = [dict(event) for event in anchors]
 
     for task in tasks:
+        task["_existing_start"] = task["start"]
         candidates = _candidate_slots(
             task, simulation, preferences, horizon_end, now
         )
@@ -166,23 +168,18 @@ def _build_plan(events, preferences, horizon_days, now):
 
 
 def plan_tasks(horizon_days=14, now=None):
-    now = now or datetime.now()
+    now = now or schedule_now()
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
         result = _build_plan(events, preferences, horizon_days, now)
         snapshot_id = _plan_id(events, preferences)
-
-    plan_id = _preview_id(snapshot_id, result["moves"])
-    if result["moves"]:
-        with db.get_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            current_events, current_preferences = _read_schedule(conn)
-            if _plan_id(current_events, current_preferences) == snapshot_id:
-                conn.execute(
-                    "DELETE FROM planning_previews WHERE snapshot_id != ?",
-                    (snapshot_id,),
-                )
+        plan_id = _preview_id(snapshot_id, result["moves"])
+        if result["moves"]:
+            conn.execute(
+                "DELETE FROM planning_previews WHERE snapshot_id != ?",
+                (snapshot_id,),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO planning_previews "
                 "(plan_id, snapshot_id, moves_json) VALUES (?, ?, ?)",
@@ -241,7 +238,7 @@ def _validate_moves(events, preferences, moves, now):
         deadline = parse_datetime(event.get("deadline"))
         earliest = parse_datetime(event.get("earliest_start"))
         if (
-            _minutes(start, end) != duration
+            elapsed_minutes(start, end) != duration
             or (deadline and end > deadline)
             or (earliest and start < earliest)
             or not within_work_hours(start, end, preferences)
@@ -298,7 +295,7 @@ def _validate_moves(events, preferences, moves, now):
 def apply_plan(plan_id, moves, now=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        now = now or datetime.now()
+        now = now or schedule_now()
         events, preferences = _read_schedule(conn)
         preview = conn.execute(
             "SELECT snapshot_id, moves_json FROM planning_previews WHERE plan_id = ?",

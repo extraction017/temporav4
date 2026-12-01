@@ -19,14 +19,26 @@ def get_schedule_timezone(timezone_name=None):
         raise ValueError("Unknown timezone") from None
 
 
-def resolve_local_datetime(value, timezone_name=None, ambiguous="earlier",
+def resolve_local_datetime(value, timezone_name=None, ambiguous="reject",
                            nonexistent="reject"):
-    local = parse_datetime(value) if isinstance(value, str) else value
-    if local is None:
+    if isinstance(value, str):
+        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except (TypeError, ValueError):
+            raise ValueError(f"Invalid datetime format: {value}") from None
+    else:
+        parsed = value
+    if parsed is None:
         return None
-    if local.tzinfo is not None:
-        tz = get_schedule_timezone(timezone_name)
-        return local.astimezone(tz)
+    tz = get_schedule_timezone(timezone_name)
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(tz)
+    local = parsed
+    if ambiguous not in ("earlier", "later", "reject"):
+        raise ValueError("ambiguous must be 'earlier', 'later', or 'reject'")
+    if nonexistent not in ("reject",):
+        raise ValueError("unsupported nonexistent resolution mode")
 
     tz = get_schedule_timezone(timezone_name)
     candidates = []
@@ -38,15 +50,6 @@ def resolve_local_datetime(value, timezone_name=None, ambiguous="earlier",
             candidates.append(aware)
 
     if not candidates:
-        if nonexistent == "shift_forward":
-            future = local
-            while True:
-                future += timedelta(minutes=15)
-                shifted = resolve_local_datetime(
-                    future, timezone_name, ambiguous, nonexistent="reject"
-                )
-                if shifted is not None:
-                    return shifted
         raise ValueError(
             f"Nonexistent local time: {local.isoformat()} in {tz.key}"
         )
@@ -54,10 +57,9 @@ def resolve_local_datetime(value, timezone_name=None, ambiguous="earlier",
     unique = []
     seen = set()
     for candidate in candidates:
-        utc_offset = candidate.utcoffset()
-        key = (utc_offset, candidate.fold)
-        if key not in seen:
-            seen.add(key)
+        instant = candidate.astimezone(timezone.utc)
+        if instant not in seen:
+            seen.add(instant)
             unique.append(candidate)
 
     if len(unique) == 1:
@@ -104,6 +106,12 @@ def elapsed_minutes(start, end):
     if start.tzinfo is None or end.tzinfo is None:
         return int((end - start).total_seconds() / 60)
     return int((end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60)
+
+
+def schedule_now(timezone_name=None):
+    return datetime.now(timezone.utc).astimezone(
+        get_schedule_timezone(timezone_name)
+    ).replace(tzinfo=None)
 
 
 def parse_datetime(date_string):

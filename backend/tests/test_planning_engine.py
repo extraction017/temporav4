@@ -88,7 +88,7 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
         "/planning/apply",
         json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
     )
-    assert result.status_code == 200
+    assert result.status_code == 200, result.get_json()
     assert result.get_json()["applied"] == 1
     updated = db.get_event_by_id(task["id"])
     assert updated["start"] == move["new_start"]
@@ -455,18 +455,95 @@ def test_spring_interval_crossing_dst_has_elapsed_task_duration():
 
 
 def test_dst_earliest_and_deadline_reject_outside_window():
+    from scheduling.core import find_candidate_slots
     from utils.datetime_utils import resolve_local_datetime
 
+    preferences = {
+        "work_start": "01:00",
+        "work_end": "05:00",
+        "sleep_start": "23:00",
+        "sleep_end": "07:00",
+        "round_to_minutes": 15,
+    }
     earliest = resolve_local_datetime(
-        "2027-03-28T03:30:00", "Europe/Berlin"
-    )
+        "2027-03-28T03:00:00", "Europe/Berlin"
+    ).replace(tzinfo=None)
     deadline = resolve_local_datetime(
-        "2027-03-28T04:30:00", "Europe/Berlin"
+        "2027-03-28T04:00:00", "Europe/Berlin"
+    ).replace(tzinfo=None)
+    task = {
+        "duration": 60,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+
+    spring_gap_candidates = find_candidate_slots(
+        task, [], preferences, earliest, deadline,
+        datetime(2027, 3, 28, 1),
     )
-    candidate = resolve_local_datetime(
-        "2027-03-28T03:45:00", "Europe/Berlin"
+    assert spring_gap_candidates
+    _, start, end = spring_gap_candidates[0]
+    assert start.isoformat() == "2027-03-28T03:00:00"
+    assert end.isoformat() == "2027-03-28T04:00:00"
+
+
+def test_ordinary_timestamp_is_unambiguous_with_strict_policy():
+    from utils.datetime_utils import resolve_local_datetime
+
+    resolved = resolve_local_datetime(
+        "2027-03-28T03:30:00", "Europe/Berlin", ambiguous="reject"
     )
-    assert candidate >= earliest
-    assert candidate <= deadline
-    assert candidate.astimezone(__import__("datetime").timezone.utc) >= earliest.astimezone(__import__("datetime").timezone.utc)
-    assert candidate.astimezone(__import__("datetime").timezone.utc) <= deadline.astimezone(__import__("datetime").timezone.utc)
+    assert resolved.isoformat() == "2027-03-28T03:30:00+02:00"
+
+
+def test_offset_aware_repeated_hour_preserves_original_instant():
+    from utils.datetime_utils import resolve_local_datetime
+
+    first = resolve_local_datetime(
+        "2027-10-31T02:30:00+02:00", "Europe/Berlin", ambiguous="reject"
+    )
+    second = resolve_local_datetime(
+        "2027-10-31T02:30:00+01:00", "Europe/Berlin", ambiguous="reject"
+    )
+    assert first.isoformat() == "2027-10-31T02:30:00+02:00"
+    assert second.isoformat() == "2027-10-31T02:30:00+01:00"
+
+
+def test_initial_placement_has_no_stability_bonus_but_replanning_does():
+    from scheduling.core import score_candidate
+
+    preferences = {
+        "work_start": "09:00",
+        "work_end": "18:00",
+        "sleep_start": "23:00",
+        "sleep_end": "07:00",
+        "round_to_minutes": 15,
+    }
+    deadline = datetime(2027, 3, 29, 18)
+    start = datetime(2027, 3, 29, 9)
+    end = datetime(2027, 3, 29, 10)
+    new_task = {
+        "duration": 60,
+        "priority": "medium",
+        "category": "Work",
+        "preferred_time": {"enabled": False},
+    }
+    existing_task = {**new_task, "_existing_start": start.isoformat()}
+
+    new_score = score_candidate(new_task, start, end, [], preferences, deadline)
+    existing_score = score_candidate(existing_task, start, end, [], preferences, deadline)
+    assert existing_score > new_score
+    assert existing_score - new_score >= 500
+
+
+def test_daily_load_counts_midnight_overlap_only_on_its_day():
+    from scheduling.core import daily_load
+
+    day = datetime(2027, 3, 28).date()
+    events = [{
+        "start": "2027-03-28T23:30:00",
+        "end": "2027-03-29T01:30:00",
+    }]
+    assert daily_load(events, day) == 30
+    assert daily_load(events, day + timedelta(days=1)) == 90

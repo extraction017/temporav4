@@ -239,8 +239,13 @@ def register_event_routes(app):
             updates["duration"] = duration
         if "earliest_start" in data:
             try:
-                earliest = parse_datetime(data["earliest_start"]) if data["earliest_start"] else None
-                if earliest is not None:
+                value = data["earliest_start"]
+                if value in (None, ""):
+                    updates["earliest_start"] = None
+                else:
+                    earliest = parse_datetime(value)
+                    if earliest is None:
+                        raise ValueError("missing earliest start")
                     updates["earliest_start"] = earliest.isoformat()
             except (TypeError, ValueError):
                 return jsonify({"error": "Invalid earliest start"}), 400
