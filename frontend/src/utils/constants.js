@@ -24,6 +24,8 @@ export const CATEGORY_OPTIONS = [
   { value: 'Meal', label: '🍽️ Meal' }
 ];
 
+export const SCHEDULE_TIME_ZONE = "Europe/Berlin";
+
 // Time format configuration for FullCalendar
 export const TIME_FORMAT = {
   hour: '2-digit',

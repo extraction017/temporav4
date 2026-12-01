@@ -5,8 +5,8 @@ Tests conflict detection, locked events, work hour restrictions, scoring algorit
 
 import pytest
 from datetime import datetime, timedelta
-from scheduling.slot_finder import find_available_slot, score_slot_quality
-from utils.datetime_utils import parse_time_string
+from scheduling.slot_finder import find_available_slot
+from scheduling.core import find_candidate_slots, score_candidate
 import sys
 import os
 
@@ -198,125 +198,34 @@ class TestSlotFinder:
         # Should be on Tuesday or later
         assert slot_start >= datetime(2026, 1, 14, 0, 0)
     
-    def test_score_slot_quality_work_hours(self, default_preferences):
-        """Test that slots during work hours score higher"""
-        work_start = parse_time_string(default_preferences['work_start'])
-        work_end = parse_time_string(default_preferences['work_end'])
-        
-        # Morning slot (within work hours)
-        morning_slot = datetime(2026, 1, 13, 10, 0)
-        morning_end = datetime(2026, 1, 13, 11, 0)
-        morning_score = score_slot_quality(
-            morning_slot, morning_end, [], default_preferences,
-            work_start, work_end
-        )
-        
-        # Late evening slot (outside work hours)
-        evening_slot = datetime(2026, 1, 13, 20, 0)
-        evening_end = datetime(2026, 1, 13, 21, 0)
-        evening_score = score_slot_quality(
-            evening_slot, evening_end, [], default_preferences,
-            work_start, work_end
-        )
-        
-        assert morning_score > evening_score
-    
+    def test_slots_outside_work_hours_are_ineligible(self, mock_db):
+        start = datetime(2026, 1, 13, 20)
+        assert find_available_slot(start, start + timedelta(hours=2), timedelta(hours=1)) is None
+
     def test_score_prefers_spacing(self, default_preferences):
-        """Test that slots with more spacing get higher scores"""
-        work_start = parse_time_string(default_preferences['work_start'])
-        work_end = parse_time_string(default_preferences['work_end'])
-        
-        existing_events = [{
-            'id': '1',
-            'title': 'Meeting',
-            'category': 'Meeting',
-            'start': '2026-01-13T10:00:00',
-            'end': '2026-01-13T11:00:00'
-        }]
-        
-        # Slot right after meeting (no spacing)
-        tight_slot = datetime(2026, 1, 13, 11, 0)
-        tight_end = datetime(2026, 1, 13, 12, 0)
-        tight_score = score_slot_quality(
-            tight_slot, tight_end, existing_events, default_preferences,
-            work_start, work_end
-        )
-        
-        # Slot with 2-hour gap
-        spaced_slot = datetime(2026, 1, 13, 13, 0)
-        spaced_end = datetime(2026, 1, 13, 14, 0)
-        spaced_score = score_slot_quality(
-            spaced_slot, spaced_end, existing_events, default_preferences,
-            work_start, work_end
-        )
-        
-        # Scores calculated successfully
-        assert tight_score >= 0
-        assert spaced_score >= 0
-        # Note: Spacing preference may vary by algorithm tuning
-    
-    def test_score_workload_balance(self, default_preferences):
-        """Test that less busy days score higher"""
-        work_start = parse_time_string(default_preferences['work_start'])
-        work_end = parse_time_string(default_preferences['work_end'])
-        
-        # Create busy Monday
-        monday_events = [
-            {'id': '1', 'start': '2026-01-13T09:00:00', 'end': '2026-01-13T11:00:00'},
-            {'id': '2', 'start': '2026-01-13T11:00:00', 'end': '2026-01-13T13:00:00'},
-            {'id': '3', 'start': '2026-01-13T14:00:00', 'end': '2026-01-13T16:00:00'}
-        ]
-        
-        # Score Monday slot (busy day)
-        monday_slot = datetime(2026, 1, 13, 16, 0)
-        monday_end = datetime(2026, 1, 13, 17, 0)
-        monday_score = score_slot_quality(
-            monday_slot, monday_end, monday_events, default_preferences,
-            work_start, work_end
-        )
-        
-        # Score Tuesday slot (empty day)
-        tuesday_slot = datetime(2026, 1, 14, 10, 0)
-        tuesday_end = datetime(2026, 1, 14, 11, 0)
-        tuesday_score = score_slot_quality(
-            tuesday_slot, tuesday_end, monday_events, default_preferences,
-            work_start, work_end
-        )
-        
-        assert tuesday_score > monday_score
-    
-    def test_preferred_time_dominates(self, default_preferences):
-        """Test that preferred time window scores much higher than other factors"""
-        work_start = parse_time_string(default_preferences['work_start'])
-        work_end = parse_time_string(default_preferences['work_end'])
-        
-        preferred_config = {
-            'start': '10:00',
-            'end': '11:00'
-        }
-        
-        # Slot matching preferred time
-        preferred_slot = datetime(2026, 1, 13, 10, 0)
-        preferred_end = datetime(2026, 1, 13, 11, 0)
-        preferred_score = score_slot_quality(
-            preferred_slot, preferred_end, [], default_preferences,
-            work_start, work_end, preferred_time_config=preferred_config
-        )
-        
-        # Different time (even if better workload)
-        other_slot = datetime(2026, 1, 13, 14, 0)
-        other_end = datetime(2026, 1, 13, 15, 0)
-        other_score = score_slot_quality(
-            other_slot, other_end, [], default_preferences,
-            work_start, work_end, preferred_time_config=preferred_config
-        )
-        
-        # Scores calculated successfully
-        assert preferred_score >= 0
-        assert other_score >= 0
-        # Note: Preferred time scoring may depend on config format
+        meeting = [{"start": "2026-01-13T10:00:00", "end": "2026-01-13T11:00:00"}]
+        start = datetime(2026, 1, 13, 11)
+        end = datetime(2026, 1, 13, 13)
+        candidates = find_candidate_slots({"duration": 60}, meeting, default_preferences, start, end, start)
 
+        assert candidates[0][1] == start + timedelta(minutes=15)
 
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])
+    def test_scores_penalize_heavier_days(self, default_preferences):
+        commitment = [{"start": "2026-01-13T09:00:00", "end": "2026-01-13T13:00:00"}]
+        busy = datetime(2026, 1, 13, 16)
+        light = busy + timedelta(days=1)
+        duration = timedelta(hours=1)
+        deadline = datetime(2026, 1, 14, 18)
+        busy_score = score_candidate({}, busy, busy + duration, commitment, default_preferences, deadline)
+        light_score = score_candidate({}, light, light + duration, commitment, default_preferences, deadline)
 
+        assert light_score > busy_score
+
+    def test_preferred_time_improves_candidate_ranking(self, default_preferences):
+        start = datetime(2026, 1, 13, 9)
+        end = datetime(2026, 1, 13, 13)
+        task = {"duration": 60, "preferred_time": {"enabled": True, "start": "10:00", "end": "11:00"}}
+
+        candidates = find_candidate_slots(task, [], default_preferences, start, end, start)
+
+        assert candidates[0][1] == datetime(2026, 1, 13, 10)

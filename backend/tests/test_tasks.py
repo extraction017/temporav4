@@ -8,6 +8,34 @@ from database import DatabaseManager, db
 from utils.datetime_utils import schedule_now
 
 
+def test_preview_preserves_the_existing_block_of_an_infeasible_task():
+    client = app.test_client()
+    day = (schedule_now() + timedelta(days=1)).date().isoformat()
+    start, end = f"{day}T10:00:00", f"{day}T11:00:00"
+    quiet = client.post("/tasks", json={
+        "title": "Already allocated", "priority": "low", "duration": 60,
+        "earliest_start": start, "deadline": end,
+    }).get_json()
+    assert client.post(f"/tasks/{quiet['id']}/schedule", json={"start": start}).status_code == 200
+    urgent = client.post("/tasks", json={
+        "title": "Urgent inbox task", "priority": "high", "duration": 60,
+        "earliest_start": start, "deadline": end,
+    }).get_json()
+    other = client.post("/tasks", json={
+        "title": "Independent task", "duration": 60,
+        "earliest_start": end, "deadline": f"{day}T12:00:00",
+    }).get_json()
+
+    preview = client.post("/planning/preview", json={"horizon_days": 3}).get_json()
+    assert [item["task_id"] for item in preview["new_allocations"]] == [other["id"]]
+    assert len(preview["infeasible"]) == 2
+    assert client.post("/planning/apply", json={
+        key: preview[key] for key in ("plan_id", "moves", "new_allocations")
+    }).status_code == 200
+    assert client.get(f"/tasks/{quiet['id']}").get_json()["allocation"]["start"] == start
+    assert client.get(f"/tasks/{urgent['id']}").get_json()["allocation"] is None
+
+
 def test_task_can_be_created_without_an_allocation():
     client = app.test_client()
     response = client.post("/tasks", json={
@@ -331,7 +359,6 @@ def test_locked_allocation_requires_a_separate_unlock_before_a_valid_move():
     assert client.put(event, json=move).status_code == 409
     assert client.put(event, json={**move, "locked": False}).status_code == 409
     assert client.delete(event).status_code == 409
-    assert client.post("/dev/clear-all-events").status_code == 409
     assert client.put(f"/tasks/{task['id']}", json={"duration": 60}).status_code == 400
     assert _database_state() == baseline
 

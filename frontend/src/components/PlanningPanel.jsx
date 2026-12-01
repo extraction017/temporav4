@@ -1,42 +1,39 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { API_BASE_URL } from '../utils/constants';
+import { API_BASE_URL, SCHEDULE_TIME_ZONE } from '../utils/constants';
 import './PlanningPanel.css';
 
+const berlinDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: SCHEDULE_TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 const defaultDeadline = () => {
-  const date = new Date();
-  date.setDate(date.getDate() + 1);
-  date.setHours(18, 0, 0, 0);
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const hours = String(date.getHours()).padStart(2, '0');
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  return `${year}-${month}-${day}T${hours}:${minutes}`;
+  const today = berlinDate.format(new Date());
+  const tomorrow = new Date(`${today}T12:00:00Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  return `${tomorrow.toISOString().slice(0, 10)}T18:00`;
 };
 
-const formatDateTime = value => new Date(value).toLocaleString([], {
+const formatDateTime = value => new Date(`${value.slice(0, 19)}Z`).toLocaleString([], {
+  timeZone: 'UTC',
   weekday: 'short',
   hour: 'numeric',
   minute: '2-digit',
 });
 
-const formatLocalDateTime = date => {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const hours = String(date.getHours()).padStart(2, '0');
-  const minutes = String(date.getMinutes()).padStart(2, '0');
-  return `${year}-${month}-${day}T${hours}:${minutes}`;
-};
-
-export default function PlanningPanel({ events, open, onClose, onRefresh, onPreviewChange }) {
+export default function PlanningPanel({ events, open, onClose, onRefresh, preview, onPreviewChange }) {
   const [title, setTitle] = useState('');
   const [duration, setDuration] = useState(60);
   const [deadline, setDeadline] = useState(defaultDeadline);
-  const [preview, setPreview] = useState(null);
-  const [loading, setLoading] = useState(false);
+  const [mutating, setMutating] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [previewError, setPreviewError] = useState(null);
+  const [refreshId, setRefreshId] = useState(0);
+  const loading = mutating || refreshing;
   const [editingId, setEditingId] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDuration, setEditDuration] = useState(60);
@@ -49,50 +46,47 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   const scheduledTasks = useMemo(() => openTasks.filter(task => task.scheduled), [openTasks]);
   const completedTasks = useMemo(() => tasks.filter(task => task.status === 'completed'), [tasks]);
 
-  const fetchTasks = useCallback(async () => {
-    const response = await axios.get(`${API_BASE_URL}/tasks`);
-    setTasks(response.data);
-  }, []);
-
-  const previewPlan = useCallback(async () => {
-    setLoading(true);
-    try {
-      const response = await axios.post(`${API_BASE_URL}/planning/preview`, { horizon_days: 14 });
-      setPreview(response.data);
-      onPreviewChange(response.data);
-      return response.data;
-    } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not evaluate the plan');
-      setPreview(null);
-      onPreviewChange(null);
-      return null;
-    } finally {
-      setLoading(false);
-    }
-  }, [onPreviewChange]);
+  const previewPlan = useCallback(() => setRefreshId(id => id + 1), []);
 
   useEffect(() => {
-    if (open) {
-      void fetchTasks();
-      void previewPlan();
-    } else {
-      setPreview(null);
-      onPreviewChange(null);
-    }
-  }, [open, events, onPreviewChange, previewPlan, fetchTasks]);
+    onPreviewChange(null);
+    if (!open) return;
+
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    setRefreshing(true);
+    setPreviewError(null);
+    const tasksRequest = axios.get(`${API_BASE_URL}/tasks`, options).then(response => {
+      if (!controller.signal.aborted) setTasks(response.data);
+    }).catch(() => {
+      if (!controller.signal.aborted) toast.error('Could not load tasks');
+    });
+    const previewRequest = axios.post(`${API_BASE_URL}/planning/preview`, { horizon_days: 14 }, options)
+      .then(response => {
+        if (!controller.signal.aborted) onPreviewChange(response.data);
+      }).catch(error => {
+        if (!controller.signal.aborted) {
+          setPreviewError(error.response?.data?.error || 'Could not evaluate the plan');
+        }
+      });
+    void Promise.all([tasksRequest, previewRequest]).then(() => {
+      if (!controller.signal.aborted) setRefreshing(false);
+    });
+    return () => controller.abort();
+  }, [open, events, refreshId, onPreviewChange]);
 
   const addTask = async event => {
     event.preventDefault();
     if (!title.trim()) return;
 
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.post(`${API_BASE_URL}/tasks`, {
         title: title.trim(),
         priority: 'medium',
         category: 'Work',
         duration,
-        earliest_start: formatLocalDateTime(new Date()),
+        earliest_start: new Date().toISOString(),
         deadline,
         preferred_time: { enabled: false, start: null, end: null },
       });
@@ -102,13 +96,13 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not add task');
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
   const applyPlan = async () => {
     if (!preview || !changeCount) return;
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.post(`${API_BASE_URL}/planning/apply`, {
         plan_id: preview.plan_id,
@@ -116,13 +110,12 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         new_allocations: preview.new_allocations || [],
       });
       await onRefresh();
-      await fetchTasks();
-      await previewPlan();
       toast.success('Flexible tasks rescheduled');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not apply plan');
+      if (error.response?.status === 409) previewPlan();
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
@@ -135,7 +128,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
 
   const saveTask = async event => {
     event.preventDefault();
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.put(`${API_BASE_URL}/tasks/${editingId}`, {
         title: editTitle.trim(),
@@ -144,56 +137,50 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
       });
       setEditingId(null);
       await onRefresh();
-      await fetchTasks();
       toast.success('Task updated');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not update task');
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
   const removeTask = async (task, completed = false) => {
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.post(`${API_BASE_URL}/tasks/${task.id}/${completed ? 'complete' : 'cancel'}`);
       await onRefresh();
-      await fetchTasks();
       toast.success(completed ? 'Task completed' : 'Task removed');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not remove task');
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
   const removeAllocation = async task => {
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.post(`${API_BASE_URL}/tasks/${task.id}/unschedule`);
       await onRefresh();
-      await fetchTasks();
-      await previewPlan();
       toast.success('Time block removed; task kept in inbox');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not remove time block');
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
   const toggleLock = async task => {
-    setLoading(true);
+    setMutating(true);
     try {
       await axios.post(`${API_BASE_URL}/events/${task.allocation.id}/lock`);
       await onRefresh();
-      await fetchTasks();
-      await previewPlan();
       toast.success(task.allocation.locked ? 'Time block unlocked' : 'Time block locked');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not change lock state');
     } finally {
-      setLoading(false);
+      setMutating(false);
     }
   };
 
@@ -423,17 +410,15 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
               <li className="task-item" key={task.id}>
                 <div className="task-item-copy"><strong>{task.title}</strong><span>Completed</span></div>
                 <button type="button" onClick={async () => {
-                  setLoading(true);
+                  setMutating(true);
                   try {
                     await axios.post(`${API_BASE_URL}/tasks/${task.id}/reopen`);
                     await onRefresh();
-                    await fetchTasks();
-                    await previewPlan();
                     toast.success('Task reopened');
                   } catch (error) {
                     toast.error(error.response?.data?.error || 'Could not reopen task');
                   } finally {
-                    setLoading(false);
+                    setMutating(false);
                   }
                 }} disabled={loading}>Reopen</button>
               </li>
@@ -448,6 +433,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
           {changeCount > 0 && <span>{changeCount} suggested</span>}
         </div>
 
+        {previewError && <p role="alert">{previewError}</p>}
         {!preview ? (
           <>
             <p className="preview-empty">Preview to see where work could fit.</p>

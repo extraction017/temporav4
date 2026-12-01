@@ -2,12 +2,12 @@
 Event Validator
 Provides real-time validation for event creation and editing.
 Detects conflicts, violations, and provides helpful warnings.
-Includes real-time score impact prediction.
 """
 
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from typing import List, Dict, Optional
-from score_predictor import predict_score_impact
+from scheduling.core import overlaps_sleep, within_work_hours
+from utils.datetime_utils import allocation_endpoint, parse_datetime, parse_time_string
 
 
 class EventValidator:
@@ -30,10 +30,10 @@ class EventValidator:
         self.preferences = preferences
         
         # Extract preference values with defaults
-        self.sleep_start = self._parse_time(preferences.get('sleep_start', '23:00'))
-        self.sleep_end = self._parse_time(preferences.get('sleep_end', '07:00'))
-        self.work_start = self._parse_time(preferences.get('work_start', '09:00'))
-        self.work_end = self._parse_time(preferences.get('work_end', '18:00'))
+        self.sleep_start = parse_time_string(preferences.get('sleep_start', '23:00'))
+        self.sleep_end = parse_time_string(preferences.get('sleep_end', '07:00'))
+        self.work_start = parse_time_string(preferences.get('work_start', '09:00'))
+        self.work_end = parse_time_string(preferences.get('work_end', '18:00'))
         self.max_work_hours = preferences.get('max_work_hours_per_day', 10)
         self.min_break_interval = preferences.get('min_break_interval_minutes', 120)
     
@@ -59,8 +59,8 @@ class EventValidator:
         
         # Parse event times
         try:
-            start = self._parse_iso(event['start'])
-            end = self._parse_iso(event['end'])
+            _, start = allocation_endpoint(event['start'])
+            _, end = allocation_endpoint(event['end'])
         except (ValueError, KeyError) as e:
             return {
                 'valid': False,
@@ -107,11 +107,11 @@ class EventValidator:
                 })
         
         # Check sleep hour conflicts
-        sleep_conflict = self._check_sleep_conflict(start, end)
+        sleep_conflict = overlaps_sleep(start, end, self.preferences)
         if sleep_conflict:
             warnings.append({
                 'type': 'sleep_conflict',
-                'message': f'Event occurs during sleep hours ({self.sleep_start.strftime("%H:%M")} - {self.sleep_end.strftime("%H:%M")}). This may impact your health score.',
+                'message': f'Event occurs during sleep hours ({self.sleep_start.strftime("%H:%M")} - {self.sleep_end.strftime("%H:%M")}).',
                 'severity': self.WARNING
             })
         
@@ -120,7 +120,7 @@ class EventValidator:
         
         if category in ['Work', 'Meeting']:
             # Check if work event is outside work hours
-            if not self._is_during_work_hours(start, end):
+            if not within_work_hours(start, end, self.preferences):
                 suggestions.append({
                     'type': 'outside_work_hours',
                     'message': f'Work event scheduled outside typical work hours ({self.work_start.strftime("%H:%M")} - {self.work_end.strftime("%H:%M")})',
@@ -171,14 +171,6 @@ class EventValidator:
         deep_work_warnings = self._check_deep_work_disruption(start, end, event_id)
         warnings.extend(deep_work_warnings)
         
-        # Predict score impact
-        score_impact = None
-        try:
-            score_impact = predict_score_impact(event, self.existing_events, self.preferences)
-        except Exception as e:
-            # Don't fail validation if score prediction fails
-            print(f"Score prediction error: {e}")
-        
         # Determine overall validity
         valid = len(errors) == 0
         
@@ -187,7 +179,6 @@ class EventValidator:
             'errors': errors,
             'warnings': warnings,
             'suggestions': suggestions,
-            'score_impact': score_impact  # NEW: Include score predictions
         }
     
     def _check_meeting_load(self, start: datetime, end: datetime, duration_minutes: float, exclude_id: Optional[int] = None) -> List[Dict]:
@@ -201,13 +192,13 @@ class EventValidator:
             if exclude_id and event.get('id') == exclude_id:
                 continue
             if event.get('category') == 'Meeting':
-                event_start = self._parse_iso(event['start'])
+                event_start = parse_datetime(event['start'])
                 if event_start.date() == event_day:
                     same_day_meetings.append(event)
         
         # Calculate total meeting time
         total_meeting_mins = sum(
-            (self._parse_iso(e['end']) - self._parse_iso(e['start'])).total_seconds() / 60
+            (parse_datetime(e['end']) - parse_datetime(e['start'])).total_seconds() / 60
             for e in same_day_meetings
         )
         total_meeting_mins += duration_minutes
@@ -239,17 +230,17 @@ class EventValidator:
             if exclude_id and event.get('id') == exclude_id:
                 continue
             
-            event_start = self._parse_iso(event['start'])
-            event_end = self._parse_iso(event['end'])
+            event_start = parse_datetime(event['start'])
+            event_end = parse_datetime(event['end'])
             
             # Event right before (within 30 min)
             if event_end <= start and (start - event_end).total_seconds() / 60 <= 30:
-                if not adjacent_before or event_end > self._parse_iso(adjacent_before['end']):
+                if not adjacent_before or event_end > parse_datetime(adjacent_before['end']):
                     adjacent_before = event
             
             # Event right after (within 30 min)
             if event_start >= end and (event_start - end).total_seconds() / 60 <= 30:
-                if not adjacent_after or event_start < self._parse_iso(adjacent_after['start']):
+                if not adjacent_after or event_start < parse_datetime(adjacent_after['start']):
                     adjacent_after = event
         
         # Check for context switches
@@ -277,8 +268,8 @@ class EventValidator:
             if exclude_id and event.get('id') == exclude_id:
                 continue
             
-            event_start = self._parse_iso(event['start'])
-            event_end = self._parse_iso(event['end'])
+            event_start = parse_datetime(event['start'])
+            event_end = parse_datetime(event['end'])
             
             # Check gap before new event
             if event_end < start:
@@ -317,9 +308,9 @@ class EventValidator:
             if exclude_id and event.get('id') == exclude_id:
                 continue
             
-            event_start = self._parse_iso(event['start'])
+            event_start = parse_datetime(event['start'])
             if week_start <= event_start < week_end:
-                event_end = self._parse_iso(event['end'])
+                event_end = parse_datetime(event['end'])
                 total_minutes += (event_end - event_start).total_seconds() / 60
         
         total_minutes += duration_minutes
@@ -352,8 +343,8 @@ class EventValidator:
             if event.get('category') != 'Work':
                 continue
             
-            event_start = self._parse_iso(event['start'])
-            event_end = self._parse_iso(event['end'])
+            event_start = parse_datetime(event['start'])
+            event_end = parse_datetime(event['end'])
             duration = (event_end - event_start).total_seconds() / 60
             
             if duration < 90:
@@ -385,8 +376,8 @@ class EventValidator:
             if exclude_id and event.get('id') == exclude_id:
                 continue
             
-            event_start = self._parse_iso(event['start'])
-            event_end = self._parse_iso(event['end'])
+            event_start = parse_datetime(event['start'])
+            event_end = parse_datetime(event['end'])
             
             # Check for overlap
             if start < event_end and end > event_start:
@@ -400,24 +391,6 @@ class EventValidator:
         
         return overlaps
     
-    def _check_sleep_conflict(self, start: datetime, end: datetime) -> bool:
-        """Check if event occurs during sleep hours."""
-        # Handle sleep period that crosses midnight
-        if self.sleep_start > self.sleep_end:
-            # Sleep period crosses midnight (e.g., 23:00 - 07:00)
-            return (start.time() >= self.sleep_start or start.time() < self.sleep_end or
-                    end.time() >= self.sleep_start or end.time() < self.sleep_end)
-        else:
-            # Sleep period within same day
-            return (self.sleep_start <= start.time() < self.sleep_end or
-                    self.sleep_start < end.time() <= self.sleep_end)
-    
-    def _is_during_work_hours(self, start: datetime, end: datetime) -> bool:
-        """Check if event is during typical work hours."""
-        # Event is during work hours if it starts and ends within work hours
-        return (self.work_start <= start.time() < self.work_end and
-                self.work_start < end.time() <= self.work_end)
-    
     def _calculate_day_work_time(self, date, exclude_id: Optional[int] = None) -> float:
         """Calculate total work time (in minutes) for a specific day."""
         total_minutes = 0
@@ -429,20 +402,10 @@ class EventValidator:
             if event.get('category') not in ['Work', 'Meeting']:
                 continue
             
-            event_start = self._parse_iso(event['start'])
+            event_start = parse_datetime(event['start'])
             if event_start.date() == date:
-                event_end = self._parse_iso(event['end'])
+                event_end = parse_datetime(event['end'])
                 duration = (event_end - event_start).total_seconds() / 60
                 total_minutes += duration
         
         return total_minutes
-    
-    @staticmethod
-    def _parse_iso(iso_string: str) -> datetime:
-        """Parse ISO format datetime string."""
-        return datetime.fromisoformat(iso_string.replace('Z', '+00:00'))
-    
-    @staticmethod
-    def _parse_time(time_string: str) -> time:
-        """Parse time string in HH:MM format."""
-        return datetime.strptime(time_string, '%H:%M').time()

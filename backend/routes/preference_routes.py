@@ -6,7 +6,8 @@ HTTP endpoints for user preferences:
 - PUT /preferences - Update user preferences
 """
 
-from flask import request, jsonify
+from routes.request_data import json_object
+from flask import jsonify
 from database import db
 
 
@@ -22,14 +23,12 @@ def register_preference_routes(app):
     @app.route("/preferences", methods=["PUT"])
     def update_preferences():
         """Update user scheduling preferences."""
-        data = request.json
+        data = json_object()
         
-        # Validate round_to_minutes
-        round_to = data.get('round_to_minutes', 5)
-        if round_to not in [5, 10, 15, 30]:
-            return jsonify({"error": "round_to_minutes must be 5, 10, 15, or 30"}), 400
-        
-        updated_prefs = db.update_user_preferences(data)
+        try:
+            updated_prefs = db.update_user_preferences(data)
+        except ValueError as error:
+            return jsonify({"error": str(error)}), 400
         return jsonify({
             "message": "Preferences updated successfully",
             "preferences": updated_prefs

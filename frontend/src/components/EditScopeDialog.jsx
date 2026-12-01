@@ -9,7 +9,7 @@ import './EditScopeDialog.css';
  * @param {function} onSelect - Callback when user selects a scope (receives 'this', 'future', or 'all')
  * @param {function} onCancel - Callback when user cancels
  */
-const EditScopeDialog = ({ isOpen, onSelect, onCancel }) => {
+const EditScopeDialog = ({ isOpen, occurrenceOnly, onSelect, onCancel }) => {
   const firstOptionRef = useRef(null);
 
   useEffect(() => {
@@ -41,7 +41,7 @@ const EditScopeDialog = ({ isOpen, onSelect, onCancel }) => {
       >
         <h3 id="scope-dialog-title">Edit repeating event</h3>
         <p className="scope-dialog-description">
-          Choose which occurrences should receive your changes.
+          {occurrenceOnly ? 'Time changes apply to this occurrence.' : 'Choose which occurrences should receive your changes.'}
         </p>
 
         <div className="scope-options">
@@ -50,6 +50,7 @@ const EditScopeDialog = ({ isOpen, onSelect, onCancel }) => {
             <span className="scope-description">Apply changes to this event only.</span>
           </button>
 
+          {!occurrenceOnly && <>
           <button type="button" className="scope-option" onClick={() => onSelect('future')}>
             <span className="scope-title">This and future</span>
             <span className="scope-description">Apply changes from this occurrence onward.</span>
@@ -59,6 +60,7 @@ const EditScopeDialog = ({ isOpen, onSelect, onCancel }) => {
             <span className="scope-title">Entire series</span>
             <span className="scope-description">Apply changes to every occurrence in this series.</span>
           </button>
+          </>}
         </div>
 
         <button type="button" className="cancel-button" onClick={onCancel}>Cancel</button>

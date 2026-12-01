@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useState, useEffect, useRef, useMemo } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useRef, useMemo } from 'react';
 import FullCalendar from "@fullcalendar/react";
 import "@fullcalendar/react/skeleton.css";
 import dayGridPlugin from "@fullcalendar/react/daygrid";
@@ -33,10 +33,9 @@ import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
 import RecurringEventForm from './components/EventForms/RecurringEventForm';
 import FloatingEventForm from './components/EventForms/FloatingEventForm';
-import RescheduleForm from './components/EventForms/RescheduleForm';
 
 // Utils
-import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_URL } from './utils/constants';
+import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_URL, SCHEDULE_TIME_ZONE } from './utils/constants';
 
 const ChevronIcon = ({ direction = 'right' }) => (
   <svg
@@ -60,8 +59,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     updateEvent,
     deleteEvent,
     toggleLock,
-    getEventById,
-    applyOptimization
+    getEventById
   } = useEvents();
 
   const {
@@ -93,7 +91,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     setPreferredTimeEnabled,
     setPreferredTimeStart,
     setPreferredTimeEnd
-  } = useEventForm(createEvent, updateEvent, getEventById, applyOptimization);
+  } = useEventForm(createEvent, updateEvent, getEventById);
 
   // ===== Keyboard Shortcuts =====
   const handleUndo = () => {
@@ -106,7 +104,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     'f': () => !activeForm && openForm(EVENT_TYPES.FIXED),
     'r': () => !activeForm && openForm(EVENT_TYPES.RECURRING),
     't': () => !activeForm && openForm(EVENT_TYPES.FLOATING),
-    'b': () => !activeForm && openForm('reschedule'),
+    'b': () => !activeForm && setShowPlanning(true),
     's': () => !activeForm && setShowSettings(true),
     'ctrl+k': () => !activeForm && setShowSearch(true),
     'ctrl+z': () => !activeForm && handleUndo(),
@@ -153,13 +151,11 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [currentTitle, setCurrentTitle] = useState('');
 
   const calendarRef = useRef(null);
-  const handlePreviewChange = useCallback(preview => {
-    setPlanPreview(preview);
-  }, []);
+  const pendingTimeChanges = useRef(new Set());
 
   // ===== Effects =====
   useEffect(() => {
-    fetchEvents();
+    void fetchEvents();
   }, [fetchEvents]);
 
   useEffect(() => {
@@ -194,24 +190,17 @@ const Calendar = ({ theme, onThemeChange }) => {
     setCurrentView(viewType);
 
     if (viewType === 'timeGridWeek') {
-      const start = viewInfo.start;
       const end = new Date(viewInfo.end.getTime() - 1);
-      const dayAndMonth = date => new Intl.DateTimeFormat(undefined, {
+      const formatWeek = new Intl.DateTimeFormat(undefined, {
+        timeZone: SCHEDULE_TIME_ZONE,
         month: 'short',
         day: 'numeric',
-      }).format(date);
-      const sameMonth = start.getMonth() === end.getMonth();
-      const sameYear = start.getFullYear() === end.getFullYear();
-      if (sameYear) {
-        const range = sameMonth
-          ? `${new Intl.DateTimeFormat(undefined, { month: 'short' }).format(start)} ${start.getDate()} – ${end.getDate()}`
-          : `${dayAndMonth(start)} – ${dayAndMonth(end)}`;
-        setCurrentTitle(`${range}, ${end.getFullYear()}`);
-      } else {
-        setCurrentTitle(`${dayAndMonth(start)}, ${start.getFullYear()} – ${dayAndMonth(end)}, ${end.getFullYear()}`);
-      }
+        year: 'numeric',
+      });
+      setCurrentTitle(formatWeek.formatRange(viewInfo.start, end));
     } else if (viewType === 'timeGridDay') {
       setCurrentTitle(new Intl.DateTimeFormat(undefined, {
+        timeZone: SCHEDULE_TIME_ZONE,
         weekday: 'short',
         month: 'short',
         day: 'numeric',
@@ -226,63 +215,27 @@ const Calendar = ({ theme, onThemeChange }) => {
     calendarRef.current?.getApi().changeView(view);
   };
 
-  const handleEventDrop = async (dropInfo) => {
-    const { event } = dropInfo;
-    
-    // Check if event is locked
-    if (event.extendedProps.locked) {
-      toast.error('This event is locked and cannot be moved');
-      dropInfo.revert();
+  const handleEventTimeChange = async ({ event, oldEvent, revert }) => {
+    if (!event.start || !event.end || pendingTimeChanges.current.has(event.id)) {
+      revert();
       return;
     }
-
-    // Calculate new start and end times
-    const newStart = event.start;
-    const newEnd = event.end || new Date(newStart.getTime() + 60 * 60 * 1000); // Default 1 hour if no end
-
-    // Check for conflicts with other events (excluding the current event)
-    const hasConflict = events.some(existingEvent => {
-      if (String(existingEvent.id) === String(event.id)) return false; // Skip self
-      
-      const existingStart = new Date(existingEvent.start);
-      const existingEnd = new Date(existingEvent.end || existingStart.getTime() + 60 * 60 * 1000);
-      
-      return (
-        (newStart >= existingStart && newStart < existingEnd) ||
-        (newEnd > existingStart && newEnd <= existingEnd) ||
-        (newStart <= existingStart && newEnd >= existingEnd)
-      );
-    });
-
-    if (hasConflict) {
-      toast.error('Cannot move event: conflicts with existing event');
-      dropInfo.revert();
-      return;
-    }
-
-    // Update event via API
+    pendingTimeChanges.current.add(event.id);
     try {
-      const response = await axios.put(`${API_BASE_URL}/events/${event.id}`, {
-        title: event.title,
-        start: newStart.toISOString(),
-        end: newEnd.toISOString(),
-        category: event.extendedProps.category,
-        priority: event.extendedProps.priority,
-        notes: event.extendedProps.notes || '',
-        locked: event.extendedProps.locked || false
+      const result = await updateEvent(event.id, {
+        start: event.start.toISOString(),
+        end: event.end.toISOString(),
+        expected_start: oldEvent.start.toISOString(),
+        expected_end: oldEvent.end.toISOString(),
       });
-
-      if (response.data.success) {
-        toast.success('Event rescheduled successfully');
-        await fetchEvents(); // Refresh events
+      if (result.success) {
+        toast.success('Event time updated');
       } else {
-        toast.error(response.data.message || 'Failed to reschedule event');
-        dropInfo.revert();
+        revert();
+        toast.error(result.message);
       }
-    } catch (error) {
-      console.error('Error rescheduling event:', error);
-      toast.error('Failed to reschedule event');
-      dropInfo.revert();
+    } finally {
+      pendingTimeChanges.current.delete(event.id);
     }
   };
 
@@ -367,7 +320,7 @@ const Calendar = ({ theme, onThemeChange }) => {
       setWeekOffset(offset);
     } catch (error) {
       console.error("Error fetching statistics:", error);
-      toast.error('Could not load insights');
+      toast.error('Could not load weekly statistics');
     }
   };
 
@@ -382,6 +335,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     if (result.success) {
       toast.success(result.message);
       setShowSettings(false);
+      await fetchEvents();
     } else {
       toast.error(result.message);
     }
@@ -395,43 +349,35 @@ const Calendar = ({ theme, onThemeChange }) => {
 
   // ===== Memoized Values =====
   const modifiedEvents = useMemo(() => events.map(event => {
-    const isMultiDayMonthEvent = currentView === 'dayGridMonth'
-      && event.end
-      && new Date(event.start).toDateString() !== new Date(event.end).toDateString();
     const type = event.type || 'event';
     const className = type === 'floating'
       ? 'event-flexible'
       : type === 'recurring' || type === 'recurring_instance'
         ? 'event-recurring'
         : 'event-fixed';
-    const colorTokens = type === 'floating'
-      ? { background: 'event-flexible', border: 'cobalt' }
-      : type === 'recurring' || type === 'recurring_instance'
-        ? { background: 'event-recurring', border: 'jade' }
-        : { background: 'event-fixed', border: 'coral' };
-
     return {
       ...event,
-      ...(isMultiDayMonthEvent && {
-        end: new Date(new Date(event.start).setHours(23, 59, 59, 999)).toISOString(),
-      }),
-      backgroundColor: `var(--${colorTokens.background})`,
-      borderColor: `var(--${colorTokens.border})`,
-      textColor: 'var(--event-ink)',
-      classNames: [className, event.locked && 'event-locked'].filter(Boolean),
+      editable: !event.locked,
+      durationEditable: !event.locked && type !== 'floating',
+      interactive: true,
+      color: `var(--${className})`,
+      contrastColor: 'var(--event-ink)',
+      className: `tempora-event ${className}${event.locked ? ' event-locked' : ''}`,
     };
-  }), [events, currentView]);
+  }), [events]);
 
-  const proposedEvents = useMemo(() => (planPreview?.moves || []).map(move => ({
-    id: `proposal-${move.id}`,
+  const proposedEvents = useMemo(() => [
+    ...(planPreview?.moves || []),
+    ...(planPreview?.new_allocations || []),
+  ].map(move => ({
+    id: move.id == null ? `proposal-task-${move.task_id}` : `proposal-event-${move.id}`,
     title: move.title,
     start: move.new_start,
     end: move.new_end,
     editable: false,
-    backgroundColor: 'var(--cobalt-soft)',
-    borderColor: 'var(--cobalt)',
-    textColor: 'var(--ink-soft)',
-    classNames: ['event-proposed'],
+    color: 'var(--cobalt-soft)',
+    contrastColor: 'var(--ink-soft)',
+    className: 'tempora-event event-proposed',
     extendedProps: {
       isProposal: true,
       reason: move.reason,
@@ -458,8 +404,6 @@ const Calendar = ({ theme, onThemeChange }) => {
     };
 
     switch (activeForm) {
-      case 'reschedule':
-        return <RescheduleForm {...formProps} />;
       case EVENT_TYPES.FIXED:
         return (
           <FixedEventForm
@@ -695,7 +639,7 @@ const Calendar = ({ theme, onThemeChange }) => {
               <div className="menu-divider" />
               <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
               <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
-              <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Insights</button>
+              <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Weekly statistics</button>
               <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Guide</button>
             </div>
           </details>
@@ -745,39 +689,39 @@ const Calendar = ({ theme, onThemeChange }) => {
               allDaySlot={false}
               headerToolbar={false}
               scrollTime="07:00:00"
-              slotMinTime="07:00:00"
-              slotMaxTime="21:00:00"
               slotDuration="00:30:00"
               nowIndicator={true}
               events={calendarEvents}
               datesSet={handleViewChange}
-              eventDidMount={({ event, el }) => {
-                if (event.extendedProps.isProposal) {
-                  el.setAttribute('title', `${event.title} — proposed placement. ${event.extendedProps.reason}`);
-                  return;
-                }
-                const kind = event.extendedProps.type === 'floating'
-                  ? 'Flexible task'
-                  : event.extendedProps.type === 'recurring' || event.extendedProps.type === 'recurring_instance'
-                    ? 'Repeating commitment'
-                    : 'Fixed commitment';
-                el.setAttribute('title', `${event.title} — ${kind}${event.extendedProps.locked ? ', locked' : ''}`);
+              eventClass={({ isShort }) => isShort ? 'event-short' : ''}
+              eventAfterClass="tempora-event-resize"
+              eventContent={({ event, timeText }) => {
+                const { isProposal, locked, reason } = event.extendedProps;
+                const title = [event.title, isProposal ? reason : null, locked ? 'Locked' : null]
+                  .filter(Boolean).join(' ? ');
+                return (
+                  <div className={`event-copy${isProposal ? ' is-proposal' : ''}`} title={title}>
+                    {isProposal && <span className="event-kind">Suggested placement</span>}
+                    <span className="event-clock">{timeText}</span>
+                    <strong className="event-name">{event.title}</strong>
+                    {locked && <span className="event-lock">Locked</span>}
+                  </div>
+                );
               }}
-              eventContent={({ event, timeText }) => (
-                <div className={`event-copy${event.extendedProps.isProposal ? ' is-proposal' : ''}`}>
-                  {event.extendedProps.isProposal && <span className="event-kind">Suggested placement</span>}
-                  <span className="event-clock">{timeText}</span>
-                  <strong className="event-name">{event.title}</strong>
-                  {event.extendedProps.locked && <span className="event-lock">Locked</span>}
-                </div>
-              )}
               editable={true}
-              selectable={true}
+              selectable={currentView !== 'dayGridMonth'}
+              select={({ startStr, endStr, view }) => {
+                view.calendar.unselect();
+                openForm(EVENT_TYPES.FIXED, { start: startStr.slice(0, 16), end: endStr.slice(0, 16) });
+              }}
               height="100%"
               eventClick={handleEventClick}
-              eventDrop={handleEventDrop}
+              eventDrop={handleEventTimeChange}
+              eventResize={handleEventTimeChange}
+              timeZone={SCHEDULE_TIME_ZONE}
               eventTimeFormat={TIME_FORMAT}
-              eventOverlap={false}
+              eventOverlap={stillEvent => Boolean(stillEvent.extendedProps.isProposal)}
+              eventAllow={(_, event) => !pendingTimeChanges.current.has(event.id)}
               slotEventOverlap={false}
             />
           </div>
@@ -791,7 +735,8 @@ const Calendar = ({ theme, onThemeChange }) => {
           open={showPlanning}
           onClose={() => setShowPlanning(false)}
           onRefresh={fetchEvents}
-          onPreviewChange={handlePreviewChange}
+          preview={planPreview}
+          onPreviewChange={setPlanPreview}
         />
       </div>
 

@@ -21,31 +21,30 @@ class PlanRejected(Exception):
 
 
 def _read_schedule(conn):
-    rows = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
+    rows = conn.execute("""
+        SELECT e.*, t.id AS linked_task_id, t.title AS task_title, t.notes AS task_notes,
+               t.priority AS task_priority, t.category AS task_category, t.duration AS task_duration,
+               t.earliest_start AS task_earliest_start, t.deadline AS task_deadline,
+               t.preferred_time AS task_preferred_time, t.status AS task_status,
+               t.updated_at AS task_version
+        FROM events e LEFT JOIN tasks t ON e.task_id = t.id
+        ORDER BY e.id
+    """)
     events = []
     for row in rows:
         event = db._row_to_dict(row)
-        if row["task_id"] is not None:
-            task = conn.execute(
-                "SELECT title, notes, priority, category, duration, earliest_start, "
-                "deadline, preferred_time, status, updated_at FROM tasks WHERE id = ?",
-                (row["task_id"],),
-            ).fetchone()
-            if task:
-                for field in (
-                    "title", "notes", "priority", "category", "duration",
-                    "earliest_start", "deadline",
-                ):
-                    event[field] = task[field]
-                if task["preferred_time"]:
-                    event["preferred_time"] = json.loads(task["preferred_time"])
-                event["task_status"] = task["status"]
-                event["_task_version"] = task["updated_at"]
+        if row["linked_task_id"] is not None:
+            for field in ("title", "notes", "priority", "category", "duration", "earliest_start", "deadline"):
+                event[field] = row[f"task_{field}"]
+            preferred = row["task_preferred_time"]
+            event["preferred_time"] = json.loads(preferred) if preferred else None
+            event["task_status"] = row["task_status"]
+            event["_task_version"] = row["task_version"]
         event["_version"] = row["updated_at"]
         events.append(event)
     tasks = conn.execute(
         "SELECT * FROM tasks WHERE status = 'open' AND id NOT IN "
-        "(SELECT task_id FROM events WHERE task_id IS NOT NULL)"
+        "(SELECT task_id FROM events WHERE task_id IS NOT NULL) ORDER BY id"
     ).fetchall()
     for row in tasks:
         events.append({
@@ -163,12 +162,14 @@ def _build_plan(events, preferences, horizon_days, now):
     horizon_end = now_wall + timedelta(days=horizon_days)
     anchors = [
         event for event in events
-        if (event["type"] != "floating" or event.get("locked"))
+        if (event["type"] != "floating" or event.get("locked")
+            or event.get("task_status", "open") != "open")
         and (parse_datetime(event.get("end")) or now_wall) >= now_wall
     ]
     tasks = [
         dict(event) for event in events
         if event["type"] == "floating" and not event.get("locked")
+        and event.get("task_status", "open") == "open"
     ]
 
     priority_grace = {"high": 48 * 60, "medium": 24 * 60, "low": 12 * 60}
@@ -184,22 +185,44 @@ def _build_plan(events, preferences, horizon_days, now):
         str(task["id"]),
     ))
 
+    retained = set()
+    while True:
+        moves, allocations, failures = _simulate_plan(
+            tasks, anchors, retained, preferences, horizon_end, now
+        )
+        newly_retained = {
+            task["id"] for task in failures
+            if not task.get("_unscheduled") and _schedule_instant(task["end"]) > _schedule_instant(now)
+        } - retained
+        if not newly_retained:
+            break
+        retained.update(newly_retained)
+
+    return {
+        "moves": moves,
+        "new_allocations": allocations,
+        "infeasible": [{
+            "id": task["id"], "title": task["title"],
+            "reason": "No available work-time slot before its deadline",
+        } for task in failures],
+        "task_count": len(tasks),
+        "horizon_days": horizon_days,
+    }
+
+
+def _simulate_plan(tasks, anchors, retained, preferences, horizon_end, now):
     planned_moves = []
     new_allocations = []
     infeasible = []
-    simulation = [dict(event) for event in anchors]
-
+    simulation = [*anchors, *(task for task in tasks if task["id"] in retained)]
     for task in tasks:
+        if task["id"] in retained:
+            infeasible.append(task)
+            continue
         task["_existing_start"] = task.get("start")
-        candidates = _candidate_slots(
-            task, simulation, preferences, horizon_end, now
-        )
+        candidates = _candidate_slots(task, simulation, preferences, horizon_end, now)
         if not candidates:
-            infeasible.append({
-                "id": task["id"],
-                "title": task["title"],
-                "reason": "No available work-time slot before its deadline",
-            })
+            infeasible.append(task)
             continue
 
         score, start, end = candidates[0]
@@ -239,13 +262,7 @@ def _build_plan(events, preferences, horizon_days, now):
             "end": end.isoformat(),
         })
 
-    return {
-        "moves": planned_moves,
-        "new_allocations": new_allocations,
-        "infeasible": infeasible,
-        "task_count": len(tasks),
-        "horizon_days": horizon_days,
-    }
+    return planned_moves, new_allocations, infeasible
 
 
 def plan_tasks(horizon_days=14, now=None):
@@ -253,8 +270,8 @@ def plan_tasks(horizon_days=14, now=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
-        result = _build_plan(events, preferences, horizon_days, now)
-        snapshot_id = _plan_id(events, preferences)
+    result = _build_plan(events, preferences, horizon_days, now)
+    snapshot_id = _plan_id(events, preferences)
     plan_id = _preview_id(
         snapshot_id, result["moves"], result.get("new_allocations")
     )

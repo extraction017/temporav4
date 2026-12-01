@@ -35,19 +35,24 @@ def resolve_local_datetime(value, timezone_name=None, ambiguous="reject",
         raise ValueError("A datetime is required")
     tz = get_schedule_timezone(timezone_name)
     if parsed.tzinfo is not None:
-        return parsed.astimezone(tz)
+        try:
+            return parsed.astimezone(tz)
+        except OverflowError:
+            raise ValueError("Timestamp is outside the supported range") from None
     local = parsed
     if ambiguous not in ("earlier", "later", "reject"):
         raise ValueError("ambiguous must be 'earlier', 'later', or 'reject'")
     if nonexistent not in ("reject",):
         raise ValueError("unsupported nonexistent resolution mode")
 
-    tz = get_schedule_timezone(timezone_name)
     candidates = []
     for fold in (0, 1):
         aware = local.replace(tzinfo=tz, fold=fold)
-        utc = aware.astimezone(timezone.utc)
-        round_trip = utc.astimezone(tz)
+        try:
+            utc = aware.astimezone(timezone.utc)
+            round_trip = utc.astimezone(tz)
+        except OverflowError:
+            raise ValueError("Timestamp is outside the supported range") from None
         if round_trip.replace(tzinfo=None) == local:
             candidates.append(aware)
 
@@ -89,6 +94,8 @@ def allocation_endpoint(value):
 
 def local_datetime_to_utc(value, timezone_name=None):
     aware = resolve_local_datetime(value, timezone_name)
+    if aware is None:
+        raise ValueError("A timestamp is required")
     return aware.astimezone(timezone.utc)
 
 
@@ -109,15 +116,7 @@ def utc_datetime_to_local(value, timezone_name=None):
 
 
 def elapsed_minutes(start, end):
-    if isinstance(start, str):
-        start = parse_datetime(start)
-    if isinstance(end, str):
-        end = parse_datetime(end)
-    if start is None or end is None:
-        raise ValueError("Both interval endpoints are required")
-    if start.tzinfo is None or end.tzinfo is None:
-        return int((end - start).total_seconds() / 60)
-    return int((end.astimezone(timezone.utc) - start.astimezone(timezone.utc)).total_seconds() / 60)
+    return int((local_datetime_to_utc(end) - local_datetime_to_utc(start)).total_seconds() / 60)
 
 
 def schedule_now(timezone_name=None, preserve_instant=False):
@@ -141,8 +140,10 @@ def parse_datetime(date_string):
     Returns:
         Python datetime object or None if empty/invalid
     """
-    if not date_string:
+    if date_string is None or date_string == "":
         return None
+    if not isinstance(date_string, str):
+        raise ValueError("A timestamp must be text")
 
     try:
         normalized = date_string[:-1] + "+00:00" if date_string.endswith("Z") else date_string
@@ -150,7 +151,7 @@ def parse_datetime(date_string):
     except (TypeError, ValueError):
         raise ValueError(f"Invalid datetime format: {date_string}") from None
     if parsed.tzinfo is not None:
-        return parsed.astimezone(get_schedule_timezone()).replace(tzinfo=None)
+        return resolve_local_datetime(parsed).replace(tzinfo=None)
     return parsed
 
 
@@ -167,7 +168,7 @@ def parse_time_string(time_string):
     """
     try:
         return datetime.strptime(time_string, "%H:%M").time()
-    except ValueError:
+    except (TypeError, ValueError):
         raise ValueError(f"Invalid time format: {time_string}")
 
 

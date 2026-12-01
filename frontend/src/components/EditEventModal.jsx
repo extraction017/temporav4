@@ -3,10 +3,8 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../utils/constants';
 import FormField from './FormField';
-import ScoreImpact from './ScoreImpact';
 import EditScopeDialog from './EditScopeDialog';
 import { VALIDATION } from '../utils/constants';
-import { useScoreImpact } from '../hooks/useScoreImpact';
 
 /**
  * EditEventModal Component
@@ -38,12 +36,6 @@ const EditEventModal = ({
   
   // Check if this is a recurring event
   const isRecurring = editingEvent.type === 'recurring' || editingEvent.type === 'recurring_instance';
-
-  // Real-time score impact prediction
-  const { impact, loading: impactLoading, error: impactError } = useScoreImpact(
-    formData,
-    editingEvent?.id
-  );
 
   if (!editingEvent) return null;
 
@@ -104,8 +96,15 @@ const EditEventModal = ({
 
     try {
       await axios.put(`${API_BASE_URL}/events/${editingEvent.id}`, {
-        ...formData,
-        scope: scope
+        title: formData.title,
+        priority: formData.priority,
+        category: formData.category,
+        notes: formData.notes,
+        ...(scope === 'this' && {
+          ...(formData.start !== editingEvent.start && { start: formData.start }),
+          ...(formData.end !== editingEvent.end && { end: formData.end }),
+        }),
+        scope
       });
       
       toast.success(`Updated ${scope === 'this' ? 'event' : scope === 'future' ? 'this and future events' : 'all events'} successfully`);
@@ -125,6 +124,7 @@ const EditEventModal = ({
     <>
       <EditScopeDialog
         isOpen={showScopeDialog}
+        occurrenceOnly={formData.start !== editingEvent.start || formData.end !== editingEvent.end}
         onSelect={handleScopeSelect}
         onCancel={() => {
           setShowScopeDialog(false);
@@ -194,9 +194,6 @@ const EditEventModal = ({
               className="notes-input"
             />
           </div>
-
-          {/* Real-Time Score Impact */}
-          <ScoreImpact impact={impact} loading={impactLoading} error={impactError} />
 
           {/* Save as Template Section */}
           {showTemplateName ? (

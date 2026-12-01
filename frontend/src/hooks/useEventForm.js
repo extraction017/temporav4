@@ -16,7 +16,7 @@ import { validateFixedEventDates } from '../utils/eventHelpers';
  * Custom hook for managing event form state and validation
  * Handles form data, validation, submission, and editing
  */
-export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimization) => {
+export const useEventForm = (createEvent, updateEvent, getEventById) => {
   const [formData, setFormData] = useState(DEFAULT_FORM_DATA);
   const [activeForm, setActiveForm] = useState(null);
   const [editingEvent, setEditingEvent] = useState(null);
@@ -40,10 +40,11 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
   /**
    * Validate event in real-time (debounced)
    */
-  const validateEvent = useCallback(async () => {
+  const validateEvent = useCallback(async (signal) => {
     // Only validate fixed events with start/end times
     if (activeForm !== EVENT_TYPES.FIXED || !formData.start || !formData.end) {
       setValidationResult(null);
+      setValidating(false);
       return;
     }
 
@@ -59,14 +60,16 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
           end: formData.end
         },
         event_id: editingEvent?.id  // Include ID when editing
-      });
+      }, { signal });
 
-      setValidationResult(response.data);
+      if (!signal.aborted) setValidationResult(response.data);
     } catch (error) {
-      console.error('Validation error:', error);
-      setValidationResult(null);
+      if (!signal.aborted) {
+        const message = error.response?.data?.error || 'Could not validate event';
+        setValidationResult({ valid: false, errors: [{ message }], warnings: [], suggestions: [] });
+      }
     } finally {
-      setValidating(false);
+      if (!signal.aborted) setValidating(false);
     }
   }, [activeForm, formData.start, formData.end, formData.category, formData.title, formData.priority, editingEvent]);
 
@@ -86,11 +89,11 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
 
   /**
    * Open a specific form type
-   * @param {string} formType - The type of form to open ('fixed', 'recurring', 'floating', 'reschedule')
+   * @param {string} formType - The type of form to open ('fixed', 'recurring', 'floating')
    */
-  const openForm = useCallback((formType) => {
+  const openForm = useCallback((formType, initialValues = {}) => {
     setActiveForm(formType);
-    setFormData(DEFAULT_FORM_DATA);
+    setFormData({ ...DEFAULT_FORM_DATA, ...initialValues });
     setEditingEvent(null);
   }, []);
 
@@ -134,75 +137,6 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
     setIsSubmitting(true);
     
     try {
-      // Handle reschedule/optimize form submission
-      if (activeForm === 'reschedule') {
-      const startDate = new Date(formData.start);
-      const endDate = new Date(formData.end);
-      const now = new Date();
-      
-      // Prevent scheduling in the past
-      if (startDate < now) {
-        toast.error('Cannot reschedule past dates. Start date must be today or later.');
-        return;
-      }
-      
-      if (endDate < now) {
-        toast.error('Cannot reschedule past dates. End date must be today or later.');
-        return;
-      }
-      
-      const daysDiff = (endDate - startDate) / TIME.MS_PER_DAY;
-      
-      if (daysDiff > 7) {
-        toast.error('Maximum optimization range is 7 days.');
-        return;
-      }
-      
-      if (daysDiff < 0) {
-        toast.error('End date must be after start date.');
-        return;
-      }
-      
-      const result = await applyOptimization(formData.start, formData.end, false);
-      
-      // Handle partial success requiring confirmation
-      if (result.requiresConfirmation) {
-        const failedList = result.data.failed_events
-          .map(e => `- ${e.title} (${e.type}, ${e.priority})`)
-          .join('\n');
-        
-        const confirmed = window.confirm(
-          `⚠️ Partial Success\n\n` +
-          `${result.data.success_count} events can be optimized.\n` +
-          `${result.data.failed_count} events could not be rescheduled:\n\n${failedList}\n\n` +
-          `Apply changes to the ${result.data.success_count} events anyway?`
-        );
-        
-        if (confirmed) {
-          const confirmedResult = await applyOptimization(formData.start, formData.end, true);
-          if (confirmedResult.success) {
-            toast.success(confirmedResult.message);
-            resetForm();
-          }
-        }
-      } else if (result.success) {
-        let message = result.message;
-        if (result.data.failed > 0) {
-          message += `\n\n⚠️ ${result.data.failed} events could not be rescheduled.`;
-        }
-        toast.success(message);
-        resetForm();
-      } else {
-        const failedEvents = result.failedEvents;
-        if (failedEvents && failedEvents.length > 0) {
-          toast.error(`❌ ${result.message}\n\nAffected events:\n${failedEvents.join('\n')}`);
-        } else {
-          toast.error(`❌ ${result.message}`);
-        }
-      }
-      return;
-    }
-    
     // Handle event editing
     if (editingEvent) {
       const updates = {
@@ -240,22 +174,21 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
     }
     
     // Prepare event data
-    let eventData = { ...formData, type: activeForm };
+    const { title, priority, category, notes } = formData;
+    let eventData = { title, priority, category, notes, type: activeForm };
     
-    // Add preferred_time object if enabled (for recurring/floating only)
-    if (activeForm === EVENT_TYPES.RECURRING || activeForm === EVENT_TYPES.FLOATING) {
-      eventData.preferred_time = {
-        enabled: preferredTimeEnabled,
-        start: preferredTimeEnabled ? preferredTimeStart : null,
-        end: preferredTimeEnabled ? preferredTimeEnd : null
-      };
-    }
-    
-    // Convert hours to minutes if needed for events with duration
-    if ((activeForm === EVENT_TYPES.RECURRING || activeForm === EVENT_TYPES.FLOATING) && durationUnit === "hours") {
+    if (activeForm === EVENT_TYPES.FIXED) {
+      eventData = { ...eventData, start: formData.start, end: formData.end };
+    } else {
       eventData = {
         ...eventData,
-        duration: (parseFloat(formData.duration) * TIME.MINUTES_PER_HOUR).toString()
+        duration: Number(formData.duration) * (durationUnit === "hours" ? TIME.MINUTES_PER_HOUR : 1),
+        preferred_time: preferredTimeEnabled
+          ? { enabled: true, start: preferredTimeStart, end: preferredTimeEnd }
+          : null,
+        ...(activeForm === EVENT_TYPES.RECURRING
+          ? { start_date: formData.start_date, frequency: Number(formData.frequency) }
+          : { earliest_start: formData.earliest_start, deadline: formData.deadline }),
       };
     }
     
@@ -270,15 +203,17 @@ export const useEventForm = (createEvent, updateEvent, getEventById, applyOptimi
     } finally {
       setIsSubmitting(false);
     }
-  }, [activeForm, formData, editingEvent, preferredTimeEnabled, preferredTimeStart, preferredTimeEnd, durationUnit, createEvent, updateEvent, applyOptimization, resetForm]);
+  }, [activeForm, formData, editingEvent, preferredTimeEnabled, preferredTimeStart, preferredTimeEnd, durationUnit, createEvent, updateEvent, resetForm]);
 
   // Trigger validation when form data changes (debounced)
   useEffect(() => {
-    const timer = setTimeout(() => {
-      validateEvent();
-    }, VALIDATION.DEBOUNCE_MS);
-
-    return () => clearTimeout(timer);
+    const controller = new AbortController();
+    setValidationResult(null);
+    const timeout = setTimeout(() => validateEvent(controller.signal), VALIDATION.DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timeout);
+      controller.abort();
+    };
   }, [validateEvent]);
 
   return {

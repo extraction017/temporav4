@@ -1,213 +1,84 @@
-"""
-Statistics Routes
+from collections import Counter
+from datetime import datetime, time, timedelta, timezone
 
-HTTP endpoints for event statistics:
-- GET /statistics - Get event statistics for a week with detailed breakdowns
-"""
+from flask import jsonify, request
 
-from flask import request, jsonify
-from datetime import datetime, timedelta
 from database import db
-from utils.datetime_utils import parse_datetime
+from utils.datetime_utils import resolve_local_datetime, schedule_now
 
 
 def register_statistics_routes(app):
-    """Register all statistics-related routes with the Flask app."""
-    
-    @app.route("/statistics", methods=["GET"])
+    @app.route("/statistics")
     def get_statistics():
-        """
-        Get event statistics for the current or offset week.
-        
-        Returns breakdown by:
-        - Category (Work, Meeting, Personal, etc.)
-        - Priority (high, medium, low)
-        - Type (Fixed, Recurring, Floating)
-        - Daily activity
-        - Summary metrics (total hours, busiest day, work/break ratio)
-        """
-        # Get week offset from query parameter (default 0 = current week)
-        week_offset = request.args.get('week_offset', 0, type=int)
-        
-        today = datetime.now()
-        # Calculate the base date by adding/subtracting weeks
-        base_date = today + timedelta(weeks=week_offset)
-        week_start = base_date - timedelta(days=base_date.weekday())
-        week_end = week_start + timedelta(days=7)
-        all_events = db.get_all_events()
-        
-        # Filter events for the selected week
-        week_events = []
-        for event in all_events:
-            if "start" not in event:
+        raw_offset = request.args.get("week_offset", "0")
+        try:
+            offset = int(raw_offset)
+            today = schedule_now().date()
+            monday = today - timedelta(days=today.weekday()) + timedelta(weeks=offset)
+            next_monday = monday + timedelta(days=7)
+            week_start = datetime.combine(monday, time.min)
+            week_end = datetime.combine(next_monday, time.min)
+            days = [
+                resolve_local_datetime(week_start + timedelta(days=index)).astimezone(timezone.utc)
+                for index in range(8)
+            ]
+        except (ValueError, OverflowError):
+            return jsonify({"error": "Invalid week offset"}), 400
+
+        daily = {}
+        category_time = Counter()
+        priority_time = Counter()
+        type_time = Counter()
+        event_time = Counter()
+        total_events = 0
+
+        for event in db.get_events_in_range(week_start.isoformat(), week_end.isoformat()):
+            start = resolve_local_datetime(event["start"], ambiguous="earlier").astimezone(timezone.utc)
+            end = resolve_local_datetime(event["end"], ambiguous="later").astimezone(timezone.utc)
+            minutes = (min(end, days[-1]) - max(start, days[0])).total_seconds() / 60
+            if minutes <= 0:
                 continue
-            event_start = parse_datetime(event["start"])
-            if event_start and week_start <= event_start <= week_end:
-                week_events.append(event)
-        
-        # Calculate all breakdowns
-        category_durations = {}
-        priority_durations = {}
-        type_durations = {}
-        event_durations = {}
-        daily_breakdown = {}
-        
-        for event in week_events:
-            event_start = parse_datetime(event["start"])
-            event_end = parse_datetime(event["end"])
-            if event_start and event_end:
-                duration = (event_end - event_start).total_seconds() / 60
-                
-                # By event title
-                title = event["title"]
-                if title in event_durations:
-                    event_durations[title] += duration
-                else:
-                    event_durations[title] = duration
-                
-                # By category
-                category = event.get("category", "Personal")
-                if category in category_durations:
-                    category_durations[category] += duration
-                else:
-                    category_durations[category] = duration
-                
-                # By priority
-                priority = event.get("priority", "medium")
-                if priority in priority_durations:
-                    priority_durations[priority] += duration
-                else:
-                    priority_durations[priority] = duration
-                
-                # By type
-                event_type = event.get("type", "event")
-                # Map internal types to user-friendly names
-                type_label = {
-                    "event": "Fixed",
-                    "recurring_instance": "Recurring",
-                    "floating": "Floating",
-                    "break": "Break"
-                }.get(event_type, "Other")
-                
-                if type_label in type_durations:
-                    type_durations[type_label] += duration
-                else:
-                    type_durations[type_label] = duration
-                
-                # By day
-                day_name = event_start.strftime("%A")  # "Monday", "Tuesday", etc.
-                if day_name not in daily_breakdown:
-                    daily_breakdown[day_name] = {
-                        "count": 0,
-                        "duration": 0,
-                        "categories": {}
-                    }
-                daily_breakdown[day_name]["count"] += 1
-                daily_breakdown[day_name]["duration"] += duration
-                
-                # Track category breakdown per day for stacked charts
-                if category not in daily_breakdown[day_name]["categories"]:
-                    daily_breakdown[day_name]["categories"][category] = 0
-                daily_breakdown[day_name]["categories"][category] += duration
-        
-        sorted_events = sorted(
-            event_durations.items(),
-            key=lambda x: x[1],
-            reverse=True
-        )
-        
-        # Calculate summary metrics
-        total_events = len(week_events)
-        total_minutes = sum(event_durations.values())
-        total_hours = round(total_minutes / 60, 2)
-        
-        # Average event duration
-        avg_event_duration = round(total_minutes / total_events, 1) if total_events > 0 else 0
-        
-        # Events per day average
-        days_with_events = len(daily_breakdown)
-        avg_events_per_day = round(total_events / max(days_with_events, 1), 1)
-        
-        # Work vs breaks (assuming Work and Meeting are "productive", Break and Meal are "rest")
-        productive_categories = ["Work", "Meeting"]
-        rest_categories = ["Break", "Meal"]
-        
-        productive_minutes = sum(
-            duration for cat, duration in category_durations.items() 
-            if cat in productive_categories
-        )
-        rest_minutes = sum(
-            duration for cat, duration in category_durations.items() 
-            if cat in rest_categories
-        )
-        
-        productive_hours = round(productive_minutes / 60, 2)
-        rest_hours = round(rest_minutes / 60, 2)
-        
-        # Find busiest and slowest days
-        busiest_day_data = None
-        slowest_day_data = None
-        
-        if daily_breakdown:
-            # Find day with most events
-            busiest_day = max(daily_breakdown.items(), key=lambda x: x[1]["count"])
-            busiest_day_data = {
-                "day": busiest_day[0],
-                "event_count": busiest_day[1]["count"],
-                "total_hours": round(busiest_day[1]["duration"] / 60, 2)
-            }
-            
-            # Find day with least events
-            slowest_day = min(daily_breakdown.items(), key=lambda x: x[1]["count"])
-            slowest_day_data = {
-                "day": slowest_day[0],
-                "event_count": slowest_day[1]["count"],
-                "total_hours": round(slowest_day[1]["duration"] / 60, 2)
-            }
-        
-        # Calculate work/break ratio and balance score
-        work_break_ratio = None
-        if rest_minutes > 0:
-            work_break_ratio = round(productive_minutes / rest_minutes, 2)
-        
-        # Balance score: Ideal is roughly 8:1 ratio (8 hours work, 1 hour breaks)
-        # Score from 0-100, where 100 is perfect balance
-        balance_score = 0
-        if productive_minutes > 0:
-            ideal_ratio = 8.0
-            actual_ratio = work_break_ratio if work_break_ratio else 0
-            
-            # Calculate how far from ideal (lower is better)
-            ratio_diff = abs(actual_ratio - ideal_ratio)
-            
-            # Convert to 0-100 score (closer to ideal = higher score)
-            # Use exponential decay: score decreases as difference increases
-            balance_score = round(100 * (0.9 ** ratio_diff))
-            
-            # Adjust for having no breaks at all (penalty)
-            if rest_minutes == 0 and productive_minutes > 240:  # More than 4 hours work, no breaks
-                balance_score = max(0, balance_score - 30)
-        
-        summary = {
-            "total_events": total_events,
-            "total_hours": total_hours,
-            "avg_event_duration": avg_event_duration,
-            "avg_events_per_day": avg_events_per_day,
-            "productive_hours": productive_hours,
-            "rest_hours": rest_hours,
-            "busiest_day": busiest_day_data,
-            "slowest_day": slowest_day_data,
-            "work_break_ratio": work_break_ratio,
-            "balance_score": balance_score
-        }
-        
+            total_events += 1
+            category = event["category"]
+            label = {
+                "event": "Fixed", "recurring": "Recurring",
+                "recurring_instance": "Recurring", "floating": "Floating",
+            }.get(event["type"], "Other")
+            category_time[category] += minutes
+            priority_time[event["priority"]] += minutes
+            type_time[label] += minutes
+            event_time[event["title"]] += minutes
+            for index, (day_start, day_end) in enumerate(zip(days, days[1:])):
+                overlap = (min(end, day_end) - max(start, day_start)).total_seconds() / 60
+                if overlap > 0:
+                    day = (monday + timedelta(days=index)).strftime("%A")
+                    detail = daily.setdefault(day, {"count": 0, "duration": 0, "categories": Counter()})
+                    detail["count"] += 1
+                    detail["duration"] += overlap
+                    detail["categories"][category] += overlap
+
+        def day_summary(entry):
+            day, values = entry
+            return {"day": day, "event_count": values["count"],
+                    "total_hours": round(values["duration"] / 60, 2)}
+
+        total_minutes = sum(event_time.values())
         return jsonify({
             "week_start": week_start.isoformat(),
             "week_end": week_end.isoformat(),
-            "summary": summary,
-            "event_durations": dict(sorted_events),
-            "category_durations": category_durations,
-            "priority_durations": priority_durations,
-            "type_durations": type_durations,
-            "daily_breakdown": daily_breakdown
+            "summary": {
+                "total_events": total_events,
+                "total_hours": round(total_minutes / 60, 2),
+                "avg_event_duration": round(total_minutes / max(total_events, 1), 1),
+                "avg_events_per_day": round(sum(day["count"] for day in daily.values()) / max(len(daily), 1), 1),
+                "work_and_meeting_hours": round((category_time["Work"] + category_time["Meeting"]) / 60, 2),
+                "meal_hours": round(category_time["Meal"] / 60, 2),
+                "busiest_day": day_summary(max(daily.items(), key=lambda entry: entry[1]["count"])) if daily else None,
+                "slowest_day": day_summary(min(daily.items(), key=lambda entry: entry[1]["count"])) if daily else None,
+            },
+            "event_durations": dict(event_time.most_common()),
+            "category_durations": category_time,
+            "priority_durations": priority_time,
+            "type_durations": type_time,
+            "daily_breakdown": daily,
         })
