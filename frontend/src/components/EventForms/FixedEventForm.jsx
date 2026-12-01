@@ -1,6 +1,5 @@
 import React from 'react';
 import FormField from '../FormField';
-import ScoreImpact from '../ScoreImpact';
 import { PRIORITY_OPTIONS, CATEGORY_OPTIONS, VALIDATION } from '../../utils/constants';
 
 /**
@@ -100,14 +99,6 @@ const FixedEventForm = ({
           className="notes-input"
         />
       </div>
-      
-      {/* Score Impact Prediction */}
-      {validationResult?.score_impact && (
-        <ScoreImpact 
-          impact={validationResult.score_impact}
-          loading={validating}
-        />
-      )}
       
       {/* Real-time Validation Warnings */}
       {validating && !validationResult && (

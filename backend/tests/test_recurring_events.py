@@ -54,6 +54,18 @@ def test_recurring_creation_commits_a_conflict_free_series_atomically():
     )
 
 
+def test_first_occurrence_respects_the_requested_start_time():
+    client = app.test_client()
+    start = _start_date().replace(hour=14)
+    response = client.post("/events", json={
+        "title": "Afternoon series", "type": "recurring", "priority": "medium",
+        "duration": 30, "frequency": 7, "start_date": start.isoformat(),
+    })
+
+    assert response.status_code == 201
+    assert db.get_all_events()[0]["start"] >= start.isoformat()
+
+
 def test_batch_insert_rolls_back_every_event_on_a_conflict():
     start = _start_date()
     event = {

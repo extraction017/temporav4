@@ -1,4 +1,4 @@
-import { HTTP_STATUS, EVENT_COLORS } from './constants';
+import { HTTP_STATUS, EVENT_COLORS, SCHEDULE_TIME_ZONE } from './constants';
 
 /**
  * Generate user-friendly error messages based on HTTP status and operation
@@ -8,7 +8,7 @@ import { HTTP_STATUS, EVENT_COLORS } from './constants';
  */
 export const handleAPIError = (error, operation = 'operation') => {
   if (error.response?.status === HTTP_STATUS.CONFLICT) {
-    return 'The time slot for this event is already occupied.';
+    return error.response.data?.error || 'The calendar changed. Refresh and try again.';
   }
   if (error.response?.status === HTTP_STATUS.NOT_FOUND) {
     return 'The requested resource was not found.';
@@ -24,13 +24,15 @@ export const handleAPIError = (error, operation = 'operation') => {
  * @returns {string} - Formatted date-time string (YYYY-MM-DDTHH:MM)
  */
 export const getCurrentDateTime = () => {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  const hours = String(now.getHours()).padStart(2, '0');
-  const minutes = String(now.getMinutes()).padStart(2, '0');
-  return `${year}-${month}-${day}T${hours}:${minutes}`;
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: SCHEDULE_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date()).replace(' ', 'T');
 };
 
 /**
@@ -40,35 +42,9 @@ export const getCurrentDateTime = () => {
  * @returns {object} - { valid: boolean, message?: string }
  */
 export const validateFixedEventDates = (startStr, endStr) => {
-  const startDateTime = new Date(startStr);
-  const endDateTime = new Date(endStr);
-  
-  // Extract just the dates (without time) for comparison
-  const startDateOnly = new Date(startDateTime).setHours(0, 0, 0, 0);
-  const endDateOnly = new Date(endDateTime).setHours(0, 0, 0, 0);
-  
-  // Case 1: End date is before start date (e.g., Oct 13 → Oct 12)
-  if (endDateOnly < startDateOnly) {
-    return {
-      valid: false,
-      message: "End date is before start date."
-    };
+  if (!startStr || !endStr || endStr <= startStr) {
+    return { valid: false, message: 'End time must be after start time.' };
   }
-  
-  // Case 2: Multi-day event (e.g., Oct 12 22:00 → Oct 13 06:00)
-  // These are always valid since they span multiple days
-  if (endDateOnly > startDateOnly) {
-    return { valid: true };
-  }
-  
-  // Case 3: Same-day event - check if end time is after start time
-  if (endDateTime <= startDateTime) {
-    return {
-      valid: false,
-      message: "End time must be after start time."
-    };
-  }
-  
   return { valid: true };
 };
 

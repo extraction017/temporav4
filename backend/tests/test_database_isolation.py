@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -18,6 +19,40 @@ def test_each_test_uses_a_temporary_database(tmp_path):
 def test_test_execution_rejects_the_application_database():
     with pytest.raises(RuntimeError, match="temporary directory"):
         DatabaseManager(DB_FILE).get_all_events()
+
+
+def test_context_database_is_honored_outside_pytest(tmp_path):
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    environment = os.environ.copy()
+    environment.pop("TEMPORA_TESTING", None)
+    environment["PYTHONPATH"] = backend_dir
+    script = """
+import sys
+from pathlib import Path
+from database import db
+
+path = Path(sys.argv[1]) / "benchmark.sqlite3"
+with db.use_database(path):
+    assert Path(db.db_path) == path
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], env=environment, check=True)
+
+
+def test_schema_rolls_back_when_task_migration_fails(tmp_path, monkeypatch):
+    database = DatabaseManager(tmp_path / "failed-migration.sqlite3")
+
+    def fail_migration(conn):
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'tasks'"
+        ).fetchone()
+        raise sqlite3.OperationalError("Migration interrupted")
+
+    monkeypatch.setattr(database, "_migrate_legacy_floating_tasks", fail_migration)
+    with pytest.raises(sqlite3.OperationalError, match="Migration interrupted"):
+        database.init_db()
+
+    with database.get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0
 
 
 def test_importing_services_never_opens_a_database(tmp_path):

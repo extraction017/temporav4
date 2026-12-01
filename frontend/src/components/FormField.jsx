@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useId } from 'react';
 
 /**
  * Reusable form field component that wraps inputs in consistent styling
@@ -15,11 +15,13 @@ const FormField = ({
   min,
   options = [] // For select inputs: [{ value: 'high', label: 'High' }, ...]
 }) => {
+  const id = useId();
   return (
     <div className="form-group">
-      <label>{label}:</label>
+      <label htmlFor={id}>{label}:</label>
       {type === 'select' ? (
         <select 
+          id={id}
           name={name} 
           value={value} 
           onChange={onChange}
@@ -33,6 +35,7 @@ const FormField = ({
         </select>
       ) : (
         <input
+          id={id}
           type={type}
           name={name}
           value={value}

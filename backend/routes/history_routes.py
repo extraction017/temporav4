@@ -3,6 +3,7 @@ Undo/history routes for reverting operations
 """
 from flask import Blueprint, jsonify
 from database import EventConflictError, LockedEventError, db
+from routes.request_data import json_object
 from task_service import restore_task_operation
 from utils.datetime_utils import local_datetime_to_utc
 from datetime import datetime, timedelta, timezone
@@ -61,6 +62,8 @@ def _restorable_intervals(conn, snapshots, replaced_ids=()):
         if end <= start:
             return False
         current = current_by_id.get(snapshot.get("id"))
+        if snapshot.get("id") in replaced_ids and current is None:
+            return False
         if current and (current["task_id"] is not None or current["id"] not in replaced_ids):
             return False
         if current and current["locked"]:
@@ -106,9 +109,15 @@ def undo_last_operation():
     Returns:
         JSON with success status and restored event data
     """
+    data = json_object(optional=True)
+    expected_id = data.get("operation_id")
+    if "operation_id" in data and (type(expected_id) is not int or expected_id <= 0):
+        return jsonify({"error": "operation_id must be a positive integer"}), 400
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         last_entry, operation_details = _latest_action(conn)
+        if expected_id is not None and (not last_entry or last_entry["id"] != expected_id):
+            return jsonify({"success": False, "message": "Undo history changed. Try again."}), 409
         if not last_entry:
             return jsonify({
                 'success': False,
@@ -144,11 +153,13 @@ def undo_last_operation():
             )
         elif operation == 'create':
             ids = [event["id"] for event in affected_events] or [event_id]
-            if any(
-                conn.execute("SELECT 1 FROM events WHERE id = ? AND task_id IS NOT NULL", (item,)).fetchone()
-                for item in ids
-            ):
-                return jsonify({"success": False, "message": "The event is now a task allocation"}), 409
+            for item in ids:
+                row = conn.execute("SELECT * FROM events WHERE id = ?", (item,)).fetchone()
+                if not row or row["task_id"] is not None or row["locked"]:
+                    return jsonify({
+                        "success": False,
+                        "message": "Cannot undo creation because an event has changed or is locked",
+                    }), 409
             conn.executemany(
                 "DELETE FROM events WHERE id = ?",
                 [(created_id,) for created_id in ids],
@@ -174,7 +185,7 @@ def undo_last_operation():
                     conn.execute(
                         """UPDATE events SET
                            title = ?, priority = ?, type = ?, category = ?,
-                           start_time = ?, end_time = ?, locked = ?,
+                           start_time = ?, end_time = ?,
                            parent_id = ?, series_id = ?, duration = ?, frequency = ?,
                            earliest_start = ?, deadline = ?, preferred_time = ?,
                            notes = ?, updated_at = ?
@@ -186,7 +197,6 @@ def undo_last_operation():
                             event_snapshot.get('category'),
                             event_snapshot.get('start_time', event_snapshot.get('start')),
                             event_snapshot.get('end_time', event_snapshot.get('end')),
-                            event_snapshot.get('locked', 0),
                             event_snapshot.get('parent_id'),
                             event_snapshot.get('series_id'),
                             event_snapshot.get('duration'),
@@ -221,7 +231,7 @@ def undo_last_operation():
                 conn.execute(
                     """UPDATE events SET
                        title = ?, priority = ?, type = ?, category = ?,
-                       start_time = ?, end_time = ?, locked = ?,
+                       start_time = ?, end_time = ?,
                        parent_id = ?, series_id = ?, duration = ?, frequency = ?,
                        earliest_start = ?, deadline = ?, updated_at = ?,
                        preferred_time = ?, notes = ?
@@ -230,7 +240,6 @@ def undo_last_operation():
                         snapshot.get('title'), snapshot.get('priority'),
                         snapshot.get('type'), snapshot.get('category'),
                         start_time, end_time,
-                        snapshot.get('locked', 0),
                         snapshot.get('parent_id'), snapshot.get('series_id'),
                         snapshot.get('duration'), snapshot.get('frequency'),
                         snapshot.get('earliest_start'), snapshot.get('deadline'),
@@ -307,6 +316,7 @@ def undo_status():
     return jsonify({
         "can_undo": True,
         "last_operation": {
+            "id": last_entry["id"],
             "type": details.get("task_operation", last_entry["operation"]),
             "event_title": snapshot.get("title", "Untitled"),
             "seconds_remaining": max(0, int(300 - age.total_seconds())),
@@ -327,7 +337,7 @@ def get_history():
         history = db.execute_query(
             """SELECT id, event_id, operation, timestamp, operation_details
                FROM event_history 
-               ORDER BY timestamp DESC 
+               ORDER BY id DESC
                LIMIT 50"""
         )
         

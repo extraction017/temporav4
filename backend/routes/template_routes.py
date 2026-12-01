@@ -1,52 +1,30 @@
 """Template management routes for event templates."""
 
-from flask import Blueprint, request, jsonify
+from routes.request_data import json_object
+from flask import Blueprint, current_app, request, jsonify
+import sqlite3
 from datetime import datetime
+from database import db
+from utils.scheduling_validation import positive_integer, validate_metadata
 
 template_bp = Blueprint('templates', __name__)
 
-@template_bp.route('/templates', methods=['OPTIONS'])
-def templates_options():
-    """Handle OPTIONS preflight request for /templates"""
-    response = jsonify({'status': 'ok'})
-    response.headers['Access-Control-Allow-Origin'] = request.headers.get('Origin', 'http://localhost:5173')
-    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-    return response, 200
+def _validate_template(data):
+    validate_metadata(data)
+    if "name" in data and (
+        not isinstance(data["name"], str) or not data["name"].strip()
+    ):
+        raise ValueError("name must be non-empty text")
+    if "description" in data and not isinstance(data["description"], str):
+        raise ValueError("description must be text")
+    if "duration" in data:
+        data["duration"] = positive_integer(data["duration"], "duration")
 
-@template_bp.route('/templates/<int:template_id>', methods=['OPTIONS'])
-def template_by_id_options(template_id):
-    """Handle OPTIONS preflight request for /templates/<id>"""
-    response = jsonify({'status': 'ok'})
-    response.headers['Access-Control-Allow-Origin'] = request.headers.get('Origin', 'http://localhost:5173')
-    response.headers['Access-Control-Allow-Methods'] = 'PUT, DELETE, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-    return response, 200
-
-@template_bp.route('/templates/<int:template_id>/use', methods=['OPTIONS'])
-def template_use_options(template_id):
-    """Handle OPTIONS preflight request for /templates/<id>/use"""
-    response = jsonify({'status': 'ok'})
-    response.headers['Access-Control-Allow-Origin'] = request.headers.get('Origin', 'http://localhost:5173')
-    response.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-    return response, 200
-
-@template_bp.route('/templates/suggest', methods=['OPTIONS'])
-def template_suggest_options():
-    """Handle OPTIONS preflight request for /templates/suggest"""
-    response = jsonify({'status': 'ok'})
-    response.headers['Access-Control-Allow-Origin'] = request.headers.get('Origin', 'http://localhost:5173')
-    response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization'
-    return response, 200
 
 @template_bp.route('/templates', methods=['GET'])
 def get_templates():
     """Get all event templates."""
-    from database import DatabaseManager
     
-    db = DatabaseManager()
     
     try:
         with db.get_connection() as conn:
@@ -77,16 +55,16 @@ def get_templates():
             
             return jsonify({'templates': templates})
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500
 
 
 @template_bp.route('/templates', methods=['POST'])
 def create_template():
     """Create a new event template."""
-    from database import DatabaseManager
     
-    data = request.json
+    data = json_object()
     
     # Validate required fields
     required = ['name', 'title', 'priority', 'category', 'duration']
@@ -94,8 +72,12 @@ def create_template():
         if field not in data:
             return jsonify({'error': f'Missing required field: {field}'}), 400
     
-    db = DatabaseManager()
     
+    try:
+        _validate_template(data)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+
     try:
         with db.get_connection() as conn:
             cursor = conn.cursor()
@@ -121,18 +103,22 @@ def create_template():
                 'message': 'Template created successfully'
             })
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500
 
 
 @template_bp.route('/templates/<int:template_id>', methods=['PUT'])
 def update_template(template_id):
     """Update an existing template."""
-    from database import DatabaseManager
     
-    data = request.json
-    db = DatabaseManager()
+    data = json_object()
     
+    try:
+        _validate_template(data)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+
     try:
         with db.get_connection() as conn:
             cursor = conn.cursor()
@@ -173,16 +159,15 @@ def update_template(template_id):
                 'message': 'Template updated successfully'
             })
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500
 
 
 @template_bp.route('/templates/<int:template_id>', methods=['DELETE'])
 def delete_template(template_id):
     """Delete a template."""
-    from database import DatabaseManager
     
-    db = DatabaseManager()
     
     try:
         with db.get_connection() as conn:
@@ -197,16 +182,15 @@ def delete_template(template_id):
                 'message': 'Template deleted successfully'
             })
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500
 
 
 @template_bp.route('/templates/<int:template_id>/use', methods=['POST'])
 def use_template(template_id):
     """Increment usage count when template is used."""
-    from database import DatabaseManager
     
-    db = DatabaseManager()
     
     try:
         with db.get_connection() as conn:
@@ -226,8 +210,9 @@ def use_template(template_id):
                 'message': 'Template usage recorded'
             })
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500
 
 
 @template_bp.route('/templates/suggest', methods=['GET'])
@@ -238,9 +223,7 @@ def suggest_templates():
     if not query or len(query) < 2:
         return jsonify({'suggestions': []})
     
-    from database import DatabaseManager
     
-    db = DatabaseManager()
     
     try:
         with db.get_connection() as conn:
@@ -268,5 +251,6 @@ def suggest_templates():
             
             return jsonify({'suggestions': suggestions})
     
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+    except sqlite3.Error:
+        current_app.logger.exception('Template database operation failed')
+        return jsonify({'error': 'Template database operation failed'}), 500

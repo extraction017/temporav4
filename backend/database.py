@@ -11,7 +11,8 @@ import tempfile
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 from contextvars import ContextVar
-from utils.datetime_utils import parse_datetime
+from utils.datetime_utils import allocation_endpoint, elapsed_minutes, parse_datetime, parse_time_string
+from utils.scheduling_validation import positive_integer
 
 # Get the directory where this file is located (backend/)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -58,14 +59,14 @@ class DatabaseManager:
 
     @property
     def db_path(self):
+        bound_path = self._db_path or _active_test_database.get()
         if _is_test_execution():
-            path = self._db_path or _active_test_database.get()
-            if path is None:
+            if bound_path is None:
                 raise RuntimeError(
                     "No isolated test database is active; refusing persistent database access"
                 )
-            return _validate_test_database_path(path)
-        return self._db_path or os.environ.get("TEMPORA_DB_PATH") or DB_FILE
+            return _validate_test_database_path(bound_path)
+        return bound_path or os.environ.get("TEMPORA_DB_PATH") or DB_FILE
 
     @contextmanager
     def use_database(self, db_path):
@@ -103,6 +104,7 @@ class DatabaseManager:
             schema_sql = f.read()
         
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
             ).fetchone()
@@ -123,7 +125,6 @@ class DatabaseManager:
                 }
                 if "undone_at" not in task_history_columns:
                     conn.execute("ALTER TABLE task_history ADD COLUMN undone_at TEXT")
-            conn.commit()
             before_schema = "DROP TRIGGER IF EXISTS cleanup_old_history;\n"
             after_schema = ""
             if conn.execute("PRAGMA foreign_key_list(task_history)").fetchone():
@@ -138,49 +139,57 @@ class DatabaseManager:
                     FROM old_task_history;
                     DROP TABLE old_task_history;
                 """
-            conn.executescript(
-                "BEGIN IMMEDIATE;\n" + before_schema + schema_sql + after_schema + "\nCOMMIT;"
-            )
-            self._migrate_legacy_floating_tasks()
+            statement = ""
+            for line in (before_schema + schema_sql + after_schema).splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    conn.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise RuntimeError("Incomplete database schema statement")
+            self._migrate_legacy_floating_tasks(conn)
 
-    def _migrate_legacy_floating_tasks(self):
+    def _migrate_legacy_floating_tasks(self, conn):
         """Create durable tasks for legacy floating events without duplicating them."""
-        with self.get_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            floating = conn.execute(
-                "SELECT * FROM events WHERE type = 'floating' AND task_id IS NULL"
-            ).fetchall()
-            for event in floating:
-                cursor = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO tasks (
-                        title, notes, priority, category, duration,
-                        earliest_start, deadline, preferred_time, legacy_event_id,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event["title"], event["notes"] or "", event["priority"],
-                        event["category"], event["duration"] or max(
-                            1,
-                            int((parse_datetime(event["end_time"]) -
-                                 parse_datetime(event["start_time"])).total_seconds() / 60)
-                        ),
-                        event["earliest_start"], event["deadline"],
-                        event["preferred_time"], event["id"],
-                        event["created_at"] or datetime.now().isoformat(),
-                        event["updated_at"] or datetime.now().isoformat(),
-                    ),
+        floating = conn.execute(
+            "SELECT * FROM events WHERE type = 'floating' AND task_id IS NULL"
+        ).fetchall()
+        for event in floating:
+            duration = event["duration"]
+            if not isinstance(duration, int) or duration <= 0:
+                try:
+                    duration = elapsed_minutes(event["start_time"], event["end_time"])
+                except ValueError:
+                    start = parse_datetime(event["start_time"])
+                    end = parse_datetime(event["end_time"])
+                    duration = int((end - start).total_seconds() / 60)
+            conn.execute(
+                """
+                INSERT INTO tasks (
+                    title, notes, priority, category, duration,
+                    earliest_start, deadline, preferred_time, legacy_event_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(legacy_event_id) DO NOTHING
+                """,
+                (
+                    event["title"], event["notes"] or "", event["priority"],
+                    event["category"], max(1, duration),
+                    event["earliest_start"], event["deadline"],
+                    event["preferred_time"], event["id"],
+                    event["created_at"] or datetime.now().isoformat(),
+                    event["updated_at"] or datetime.now().isoformat(),
+                ),
+            )
+            task = conn.execute(
+                "SELECT id FROM tasks WHERE legacy_event_id = ?", (event["id"],)
+            ).fetchone()
+            if task:
+                conn.execute(
+                    "UPDATE events SET task_id = ? WHERE id = ?",
+                    (task["id"], event["id"]),
                 )
-                task = conn.execute(
-                    "SELECT id FROM tasks WHERE legacy_event_id = ?", (event["id"],)
-                ).fetchone()
-                if task:
-                    conn.execute(
-                        "UPDATE events SET task_id = ? WHERE id = ?",
-                        (task["id"], event["id"]),
-                    )
-    
+
     def get_all_events(self):
         """Retrieve all events from database as list of dictionaries."""
         with self.get_connection() as conn:
@@ -241,6 +250,8 @@ class DatabaseManager:
         return event
     
     def _insert_event(self, conn, event_dict, history_operation=None):
+        if event_dict.get("task_id") is not None:
+            raise ValueError("Task allocations must be created through the task service")
         preferred_time = event_dict.get('preferred_time')
         if isinstance(preferred_time, dict):
             preferred_time = json.dumps(preferred_time) if preferred_time else None
@@ -253,9 +264,9 @@ class DatabaseManager:
         """
         start = event_dict.get("start", event_dict.get("start_time"))
         end = event_dict.get("end", event_dict.get("end_time"))
-        start_dt = parse_datetime(start)
-        end_dt = parse_datetime(end)
-        if start_dt is None or end_dt is None or end_dt <= start_dt:
+        _, start_dt = allocation_endpoint(start)
+        _, end_dt = allocation_endpoint(end)
+        if end_dt <= start_dt:
             raise ValueError("Events require a valid interval with end after start")
         start = start_dt.isoformat()
         end = end_dt.isoformat()
@@ -338,13 +349,7 @@ class DatabaseManager:
         if scope not in {"this", "future", "all"}:
             raise ValueError("Invalid recurring event scope")
         if "duration" in updates:
-            try:
-                duration = int(updates["duration"])
-            except (TypeError, ValueError):
-                raise ValueError("Duration must be a positive integer") from None
-            if duration <= 0:
-                raise ValueError("Duration must be a positive integer")
-            updates = {**updates, "duration": duration}
+            updates = {**updates, "duration": positive_integer(updates["duration"], "duration")}
 
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -391,7 +396,8 @@ class DatabaseManager:
                     raise ValueError(f"Event {row['id']} has an invalid stored interval")
                 row_updates = dict(updates)
                 if "duration" in row_updates:
-                    end = start + timedelta(minutes=row_updates["duration"])
+                    _, end = allocation_endpoint(start + timedelta(minutes=row_updates["duration"]))
+                    allocation_endpoint(start)
                     row_updates["end_time"] = end.isoformat()
                 if end <= start:
                     raise ValueError("Events require an interval with end after start")
@@ -471,8 +477,10 @@ class DatabaseManager:
             else:
                 rows = [event]
 
-            if any(row["type"] == "floating" and row["locked"] for row in rows):
-                raise LockedEventError("Locked allocations cannot be removed")
+            if any(row["locked"] for row in rows):
+                raise LockedEventError("Locked events must be unlocked before deletion")
+            if any(row["task_id"] is not None for row in rows):
+                raise ValueError("Task allocations must be updated through the task service")
             if history_operation:
                 snapshots = [dict(row) for row in rows]
                 if len(snapshots) > 1:
@@ -487,7 +495,7 @@ class DatabaseManager:
                 conn.execute("DELETE FROM events WHERE id = ?", (row["id"],))
             return len(rows)
     
-    def update_event(self, event_id, updates, history_operation=None):
+    def update_event(self, event_id, updates, history_operation=None, expected_interval=None):
         """
         Update an existing event with the provided fields.
         
@@ -502,10 +510,9 @@ class DatabaseManager:
             return True  # Nothing to update
 
         allowed_fields = {
-            "title", "priority", "type", "category", "start_time", "end_time",
-            "locked", "parent_id", "duration", "frequency", "earliest_start",
+            "title", "priority", "category", "start_time", "end_time",
+            "locked", "duration", "frequency", "earliest_start",
             "deadline", "preferred_time", "notes",
-            "task_id",
         }
         invalid_fields = set(updates) - allowed_fields
         if invalid_fields:
@@ -524,10 +531,20 @@ class DatabaseManager:
                 raise ValueError("Task allocations must be updated through the task service")
             current_start = parse_datetime(current["start_time"])
             current_end = parse_datetime(current["end_time"])
+            if expected_interval is not None and (current_start, current_end) != expected_interval:
+                raise EventConflictError("Event time has changed. Refresh and try again.")
             if current_start is None or current_end is None or current_end <= current_start:
                 raise ValueError(f"Event {event_id} has an invalid stored interval")
-            start_dt = parse_datetime(updates.get("start_time", current["start_time"]))
-            end_dt = parse_datetime(updates.get("end_time", current["end_time"]))
+            start_dt = current_start
+            end_dt = current_end
+            if "start_time" in updates:
+                _, start_dt = allocation_endpoint(updates["start_time"])
+            if "end_time" in updates:
+                _, end_dt = allocation_endpoint(updates["end_time"])
+            elif "duration" in updates and "start_time" not in updates:
+                _, end_dt = allocation_endpoint(
+                    start_dt + timedelta(minutes=positive_integer(updates["duration"], "duration"))
+                )
             if start_dt is None or end_dt is None or end_dt <= start_dt:
                 raise ValueError("Events require a valid interval with end after start")
             start = start_dt.isoformat()
@@ -549,9 +566,11 @@ class DatabaseManager:
                 )
 
             normalized_updates = dict(updates)
-            if "start_time" in normalized_updates or "end_time" in normalized_updates:
+            if interval_changed or "start_time" in normalized_updates or "end_time" in normalized_updates:
                 normalized_updates["start_time"] = start
                 normalized_updates["end_time"] = end
+            if interval_changed and current["type"] in ("recurring", "recurring_instance"):
+                normalized_updates["duration"] = int((end_dt - start_dt).total_seconds() / 60)
             set_clauses = [f"{key} = ?" for key in normalized_updates]
             values = list(normalized_updates.values())
             set_clauses.append("updated_at = ?")
@@ -585,6 +604,8 @@ class DatabaseManager:
             ).fetchone()
             if event is None:
                 return False
+            if event["locked"]:
+                raise LockedEventError("Locked events must be unlocked before deletion")
             if history_operation:
                 conn.execute(
                     "INSERT INTO event_history (event_id, operation, snapshot) "
@@ -607,20 +628,24 @@ class DatabaseManager:
             if event["series_id"]:
                 rows = conn.execute(
                     "SELECT * FROM events WHERE series_id = ? "
-                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "AND type = 'recurring_instance' "
                     "ORDER BY start_time, id",
-                    (event["series_id"], event["start_time"]),
+                    (event["series_id"],),
                 ).fetchall()
             elif event["parent_id"]:
                 rows = conn.execute(
                     "SELECT * FROM events WHERE parent_id = ? "
-                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "AND type = 'recurring_instance' "
                     "ORDER BY start_time, id",
-                    (event["parent_id"], event["start_time"]),
+                    (event["parent_id"],),
                 ).fetchall()
             else:
                 rows = [event]
 
+            cutoff = parse_datetime(event["start_time"])
+            rows = [row for row in rows if parse_datetime(row["start_time"]) >= cutoff]
+            if any(row["locked"] for row in rows):
+                raise LockedEventError("Locked events must be unlocked before deletion")
             snapshots = [dict(row) for row in rows]
             if history_operation:
                 if len(snapshots) > 1:
@@ -647,14 +672,14 @@ class DatabaseManager:
             if event["series_id"]:
                 rows = conn.execute(
                     "SELECT id FROM events WHERE series_id = ? "
-                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "AND type = 'recurring_instance' "
                     "ORDER BY start_time, id",
                     (event["series_id"], event["start_time"]),
                 ).fetchall()
             elif event["parent_id"]:
                 rows = conn.execute(
                     "SELECT id FROM events WHERE parent_id = ? "
-                    "AND type = 'recurring_instance' AND start_time >= ? "
+                    "AND type = 'recurring_instance' "
                     "ORDER BY start_time, id",
                     (event["parent_id"], event["start_time"]),
                 ).fetchall()
@@ -685,20 +710,22 @@ class DatabaseManager:
         Toggle the locked status of an event.
         Returns the updated event or None if not found.
         """
-        event = self.get_event_by_id(event_id)
-        if not event:
-            return None
-        
-        new_locked_status = 0 if event['locked'] else 1
-        
         with self.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if row is None:
+                return None
+            if row["task_id"] is not None:
+                raise ValueError("Task allocations must be updated through the task service")
             conn.execute(
-                "UPDATE events SET locked = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (new_locked_status, event_id)
+                "UPDATE events SET locked = ?, updated_at = ? WHERE id = ?",
+                (int(not row["locked"]), datetime.now().isoformat(timespec="microseconds"), event_id),
             )
-        
-        return self.get_event_by_id(event_id)
-    
+            return self._row_to_dict(conn.execute(
+                "SELECT * FROM events WHERE id = ?", (event_id,)
+            ).fetchone())
+
+
     def _row_to_dict(self, row):
         """
         Convert SQLite Row object to dictionary matching app.py's event format.
@@ -758,71 +785,42 @@ class DatabaseManager:
             ]
             return sorted(matching, key=lambda event: parse_datetime(event["start"]))
     
+    @staticmethod
+    def _preferences(conn, user_id):
+        defaults = {
+            "sleep_start": "23:00", "sleep_end": "07:00",
+            "work_start": "09:00", "work_end": "18:00",
+            "round_to_minutes": 5,
+        }
+        row = conn.execute(
+            "SELECT * FROM user_preferences WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        return {key: row[key] for key in defaults} if row else defaults
+
     def get_user_preferences(self, user_id=1):
-        """
-        Get user preferences for smart scheduling.
-        
-        Returns:
-            Dictionary with sleep hours, work hours, and scheduling preferences
-        """
         with self.get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM user_preferences WHERE user_id = ?",
-                (user_id,)
-            )
-            row = cursor.fetchone()
-            
-            if not row:
-                # Return defaults if no preferences found
-                return {
-                    'sleep_start': '23:00',
-                    'sleep_end': '07:00',
-                    'work_start': '09:00',
-                    'work_end': '18:00',
-                    'round_to_minutes': 5
-                }
-            
-            return {
-                'sleep_start': row['sleep_start'],
-                'sleep_end': row['sleep_end'],
-                'work_start': row['work_start'],
-                'work_end': row['work_end'],
-                'round_to_minutes': row['round_to_minutes']
-            }
-    
+            return self._preferences(conn, user_id)
+
     def update_user_preferences(self, preferences, user_id=1):
-        """
-        Update user preferences for smart scheduling.
-        
-        Args:
-            preferences: Dictionary with sleep_start, sleep_end, work_start, work_end, round_to_minutes
-            user_id: User ID (default 1)
-        
-        Returns:
-            Updated preferences dictionary
-        """
         with self.get_connection() as conn:
-            conn.execute("""
-                UPDATE user_preferences 
-                SET sleep_start = ?,
-                    sleep_end = ?,
-                    work_start = ?,
-                    work_end = ?,
-                    round_to_minutes = ?,
-                    updated_at = ?
-                WHERE user_id = ?
-            """, (
-                preferences.get('sleep_start', '23:00'),
-                preferences.get('sleep_end', '07:00'),
-                preferences.get('work_start', '09:00'),
-                preferences.get('work_end', '18:00'),
-                preferences.get('round_to_minutes', 5),
-                datetime.now().isoformat(timespec="microseconds"),
-                user_id
-            ))
-        
-        return self.get_user_preferences(user_id)
-    
+            conn.execute("BEGIN IMMEDIATE")
+            updated = self._preferences(conn, user_id)
+            updated.update((key, preferences[key]) for key in updated.keys() & preferences.keys())
+            for key in ("sleep_start", "sleep_end", "work_start", "work_end"):
+                updated[key] = parse_time_string(updated[key]).strftime("%H:%M")
+            if updated["work_start"] >= updated["work_end"]:
+                raise ValueError("Work hours must end after they start")
+            rounding = updated["round_to_minutes"]
+            if type(rounding) is not int or rounding not in (5, 10, 15, 30):
+                raise ValueError("round_to_minutes must be 5, 10, 15, or 30")
+            conn.execute(
+                "UPDATE user_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
+                "work_start = :work_start, work_end = :work_end, "
+                "round_to_minutes = :round_to_minutes, updated_at = :updated_at WHERE user_id = :user_id",
+                {**updated, "user_id": user_id, "updated_at": datetime.now().isoformat(timespec="microseconds")},
+            )
+            return updated
+
     def execute_query(self, query, params=None):
         """
         Execute a custom SQL query and return results as list of dictionaries.

@@ -1,34 +1,34 @@
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from utils.scheduling_validation import positive_integer
+
 from database import db
 from scheduling.slot_finder import find_available_slot
 from utils.datetime_utils import (
     parse_datetime,
     parse_preferred_time,
     parse_time_string,
+    resolve_local_datetime,
     schedule_now,
 )
 
 
 def handle_recurring_event(data, new_event):
-    try:
-        duration_minutes = int(data["duration"])
-        frequency = int(data["frequency"])
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("Duration and frequency must be positive integers") from None
-    if duration_minutes <= 0 or frequency <= 0:
-        raise ValueError("Duration and frequency must be positive integers")
+    duration_minutes = positive_integer(data.get("duration"), "duration")
+    frequency = positive_integer(data.get("frequency"), "frequency")
 
     start_date = parse_datetime(data.get("start_date"))
     if start_date is None:
         raise ValueError("A valid recurring start date is required")
 
+    resolve_local_datetime(start_date)
     now = schedule_now()
     if start_date < now:
         start_date = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     preferences = db.get_user_preferences()
+    occupied = db.get_all_events()
     work_start = parse_time_string(preferences.get("work_start", "09:00"))
     work_end = parse_time_string(preferences.get("work_end", "18:00"))
     preferred_time = data.get("preferred_time") or {}
@@ -90,7 +90,8 @@ def handle_recurring_event(data, new_event):
                 window_start,
                 window_end,
                 duration,
-                additional_events=scheduled_instances,
+                additional_events=scheduled_instances, now=max(now, start_date),
+                preferences=preferences, occupied=occupied,
             )
             if slot:
                 break
@@ -110,13 +111,12 @@ def handle_recurring_event(data, new_event):
             "frequency": frequency,
             "preferred_time": preferred_time,
             "notes": data.get("notes", ""),
+            "locked": data.get("locked", False),
         })
+        if frequency > (end_date - current_date).days:
+            break
         current_date += timedelta(days=frequency)
 
     db.create_event_batch(scheduled_instances, history_operation="create")
     new_event["series_id"] = series_id
     return True
-
-
-def update_recurring_series(event_id, updates, scope="this"):
-    return db.update_recurring_series(event_id, updates, scope)

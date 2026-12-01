@@ -1,6 +1,8 @@
+from routes.request_data import json_object
 from flask import Blueprint, jsonify, request
 
-from database import EventConflictError
+from database import EventConflictError, LockedEventError
+from utils.scheduling_validation import positive_integer, validate_metadata
 from task_service import (
     create_task, delete_task, get_task, list_tasks, schedule_task,
     transition_task, unschedule_task, update_task,
@@ -21,7 +23,7 @@ def get_tasks():
 @tasks_bp.route("/tasks", methods=["POST"])
 def add_task():
     try:
-        return jsonify(create_task(request.get_json(silent=True) or {})), 201
+        return jsonify(create_task(json_object())), 201
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
 
@@ -35,21 +37,24 @@ def read_task(task_id):
 @tasks_bp.route("/tasks/<int:task_id>", methods=["PUT"])
 def edit_task(task_id):
     try:
-        task = update_task(task_id, request.get_json(silent=True) or {})
+        task = update_task(task_id, json_object())
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
+    except (EventConflictError, LockedEventError) as error:
+        return jsonify({"error": str(error)}), 409
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
 
 
 @tasks_bp.route("/tasks/<int:task_id>/schedule", methods=["POST"])
 def allocate_task(task_id):
-    data = request.get_json(silent=True) or {}
+    data = json_object()
     try:
-        task = schedule_task(task_id, data.get("start"), data.get("end"), bool(data.get("locked")))
+        validate_metadata(data)
+        task = schedule_task(task_id, data.get("start"), data.get("end"), data.get("locked", False))
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
     except EventConflictError as error:
         return jsonify({"error": str(error)}), 409
-    except (TypeError, ValueError) as error:
+    except (OverflowError, TypeError, ValueError) as error:
         return jsonify({"error": str(error)}), 400
 
 
@@ -64,13 +69,11 @@ def deallocate_task(task_id):
 
 @tasks_bp.route("/tasks/<int:task_id>/complete", methods=["POST"])
 def complete_task(task_id):
-    data = request.get_json(silent=True) or {}
+    data = json_object(optional=True)
     actual = data.get("actual_duration")
     try:
         if actual is not None:
-            actual = int(actual)
-            if actual <= 0:
-                raise ValueError("actual_duration must be positive")
+            actual = positive_integer(actual, "actual_duration")
         task = transition_task(task_id, "completed", actual)
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
     except ValueError as error:

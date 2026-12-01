@@ -2,46 +2,38 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, LockedEventError, db
-from scheduling.core import find_candidate_slots, overlaps_sleep, within_work_hours
+from scheduling.core import find_candidate_slots, overlaps_events, overlaps_sleep, wall_datetime, within_work_hours
 from utils.datetime_utils import (
     allocation_endpoint, resolve_local_datetime, schedule_now,
 )
 
 
-_PRIORITIES = {"high", "medium", "low"}
-_CATEGORIES = {"Work", "Meeting", "Personal", "Recreational", "Meal"}
+from utils.scheduling_validation import (
+    positive_integer, validate_metadata, validate_optional_timestamp, validate_preferred_time,
+)
+
+
 _STATUSES = {"open", "completed", "cancelled"}
 
 
 def _validate_payload(data, partial=False):
     if not isinstance(data, dict):
         raise ValueError("Request body must be an object")
-    if not partial and not str(data.get("title", "")).strip():
+    if not partial and "title" not in data:
         raise ValueError("title is required")
-    if "title" in data and not str(data["title"]).strip():
-        raise ValueError("title is required")
-    if "priority" in data and data["priority"] not in _PRIORITIES:
-        raise ValueError("Invalid priority value")
-    if "category" in data and data["category"] not in _CATEGORIES:
-        raise ValueError("Invalid category value")
-    if "notes" in data and not isinstance(data["notes"], str):
-        raise ValueError("notes must be text")
-    if "notes" in data and len(data["notes"]) > 200:
-        raise ValueError("Notes must be 200 characters or less")
+    validate_metadata(data)
     if "duration" in data:
-        try:
-            if int(data["duration"]) <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValueError("Duration must be a positive integer") from None
-    bounds = {}
-    for field in ("earliest_start", "deadline"):
-        if field in data and data[field]:
-            bounds[field] = resolve_local_datetime(data[field]).astimezone(timezone.utc)
-    if bounds.get("earliest_start") and bounds.get("deadline"):
-        if bounds["deadline"] <= bounds["earliest_start"]:
+        positive_integer(data["duration"], "duration")
+    if "preferred_time" in data:
+        validate_preferred_time(data["preferred_time"])
+    earliest, deadline = (
+        validate_optional_timestamp(data.get(field))
+        for field in ("earliest_start", "deadline")
+    )
+    if earliest is not None and deadline is not None:
+        if deadline.astimezone(timezone.utc) <= earliest.astimezone(timezone.utc):
             raise ValueError("deadline must be after earliest_start")
-    if "status" in data and data["status"] not in _STATUSES:
+    if "status" in data and data["status"] not in ("open", "completed", "cancelled"):
         raise ValueError("Invalid task status")
 
 
@@ -99,11 +91,8 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
         start_wall, end_wall, preferences
     ):
         raise ValueError("Allocation is outside permitted work hours")
-    for event in events:
-        event_start = resolve_local_datetime(event["start"])
-        event_end = resolve_local_datetime(event["end"])
-        if start_utc < event_end.astimezone(timezone.utc) and end_utc > event_start.astimezone(timezone.utc):
-            raise EventConflictError("Time slot is occupied")
+    if overlaps_events(start_utc, end_utc, events):
+        raise EventConflictError("Time slot is occupied")
     return start_wall, end_wall
 
 
@@ -200,7 +189,10 @@ def restore_task_operation(conn, changes, fact_ids):
             if not task and allocation["task_id"] is not None:
                 raise ValueError("The previous task is missing")
             if task:
-                _validate_payload(task, partial=True)
+                _validate_payload({
+                    **task,
+                    "preferred_time": json.loads(task["preferred_time"]) if task["preferred_time"] else None,
+                }, partial=True)
             _allocation_bounds(
                 task or allocation, allocation["start_time"], allocation["end_time"],
                 preferences, events, check_now=False,
@@ -254,6 +246,8 @@ def get_task(task_id):
 
 def create_task(data, auto_allocate=False):
     _validate_payload(data)
+    if "status" in data:
+        raise ValueError("Use a task lifecycle action to change status")
     now = datetime.now().isoformat(timespec="microseconds")
     preferred = data.get("preferred_time")
     if isinstance(preferred, dict):
@@ -278,10 +272,15 @@ def create_task(data, auto_allocate=False):
         snapshot = _task_row(conn, task_id)
         fact_ids = [record_task_fact(conn, task_id, "create", snapshot)]
         if auto_allocate:
+            schedule_start = schedule_now(preserve_instant=True)
+            earliest = wall_datetime(snapshot["earliest_start"]) or wall_datetime(schedule_start)
+            horizon_start = max(earliest, wall_datetime(schedule_start))
+            horizon = timedelta(days=30)
+            horizon_end = min(horizon_start, datetime.max - horizon) + horizon
             candidates = find_candidate_slots(
                 snapshot, db.get_all_events(), db.get_user_preferences(),
                 snapshot["earliest_start"], snapshot["deadline"],
-                schedule_now(preserve_instant=True),
+                schedule_start, horizon_end,
             )
             if candidates:
                 _, start, end = candidates[0]
@@ -313,7 +312,7 @@ def _normalize_task_changes(data):
 
 
 def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
-                               allocation_id=None, toggle_lock=False):
+                               allocation_id=None, toggle_lock=False, expected_interval=None):
     changes = _normalize_task_changes(data)
     times_requested = start is not None or end is not None
     if locked is not None and not isinstance(locked, bool):
@@ -329,12 +328,20 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
             not allocation or allocation["id"] != allocation_id
         ):
             raise EventConflictError("Task allocation has changed")
+        if expected_interval is not None and (
+            not allocation or tuple(
+                allocation_endpoint(allocation[field])[1] for field in ("start", "end")
+            ) != expected_interval
+        ):
+            raise EventConflictError("Event time has changed. Refresh and try again.")
         if toggle_lock:
             locked = not allocation["locked"]
         if (times_requested or locked is not None) and not allocation:
             raise ValueError("Task has no allocation")
         projected = {**current, **changes}
-        _validate_payload(projected, partial=True)
+        _validate_payload({**projected, "preferred_time": data.get(
+            "preferred_time", current["preferred_time"]
+        )}, partial=True)
         temporal_change = any(
             field in changes for field in ("duration", "earliest_start", "deadline")
         )
@@ -496,6 +503,8 @@ def transition_task(task_id, status, actual_duration=None):
             raise ValueError("Locked allocations must be unlocked before this action")
         if status == "open" and task["status"] != "completed":
             raise ValueError("Only completed tasks can be reopened")
+        if status != "open" and task["status"] != "open":
+            raise ValueError("Only open tasks can be completed or cancelled")
         operation = "reopen" if status == "open" else (
             "complete" if status == "completed" else "cancel"
         )

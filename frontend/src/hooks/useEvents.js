@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { API_BASE_URL } from '../utils/constants';
 import { handleAPIError } from '../utils/eventHelpers';
@@ -11,23 +11,22 @@ export const useEvents = () => {
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  const latestFetch = useRef(0);
 
   /**
    * Fetch all events from the backend
    */
   const fetchEvents = useCallback(async () => {
+    const fetchId = ++latestFetch.current;
     setLoading(true);
     setError(null);
     try {
       const response = await axios.get(`${API_BASE_URL}/events`);
-      setEvents(response.data);
-      return response.data;
+      if (fetchId === latestFetch.current) setEvents(response.data);
     } catch (err) {
-      console.error("Error fetching events:", err);
-      setError(handleAPIError(err, 'fetch events'));
-      throw err;
+      if (fetchId === latestFetch.current) setError(handleAPIError(err, 'fetch events'));
     } finally {
-      setLoading(false);
+      if (fetchId === latestFetch.current) setLoading(false);
     }
   }, []);
 
@@ -132,51 +131,6 @@ export const useEvents = () => {
     return events.find(e => e.id == eventId);  // Use == for type coercion
   }, [events]);
 
-  /**
-   * Apply workload balancing optimization
-   * @param {string} startDate - Start date for optimization range
-   * @param {string} endDate - End date for optimization range
-   * @param {boolean} confirmPartial - Whether to confirm partial optimization
-   */
-  const applyOptimization = useCallback(async (startDate, endDate, confirmPartial = false) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const response = await axios.post(`${API_BASE_URL}/reschedule`, {
-        start_date: startDate,
-        end_date: endDate,
-        confirm_partial: confirmPartial
-      });
-      
-      // Handle partial success requiring confirmation
-      if (response.data.requires_confirmation) {
-        return {
-          success: false,
-          requiresConfirmation: true,
-          data: response.data
-        };
-      }
-      
-      await fetchEvents();
-      return { 
-        success: true, 
-        message: `✓ Successfully optimized ${response.data.success} events!`,
-        data: response.data
-      };
-    } catch (err) {
-      console.error("Error optimizing schedule:", err);
-      const errorMsg = err.response?.data?.error || 'Failed to optimize schedule.';
-      setError(errorMsg);
-      return { 
-        success: false, 
-        message: errorMsg,
-        failedEvents: err.response?.data?.failed_events
-      };
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchEvents]);
-
   return {
     events,
     loading,
@@ -186,7 +140,6 @@ export const useEvents = () => {
     updateEvent,
     deleteEvent,
     toggleLock,
-    getEventById,
-    applyOptimization
+    getEventById
   };
 };

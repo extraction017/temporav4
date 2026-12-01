@@ -1,4 +1,5 @@
-from flask import Blueprint, jsonify, request
+from routes.request_data import json_object
+from flask import Blueprint, jsonify
 
 from planning_engine import PlanRejected, apply_plan as apply_schedule_plan, plan_tasks
 
@@ -8,9 +9,7 @@ planning_bp = Blueprint("planning", __name__)
 
 @planning_bp.route("/planning/preview", methods=["POST"])
 def preview_plan():
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be an object"}), 400
+    data = json_object(optional=True)
     horizon_days = data.get("horizon_days", 14)
     if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
         return jsonify({"error": "horizon_days must be an integer"}), 400
@@ -21,9 +20,7 @@ def preview_plan():
 
 @planning_bp.route("/planning/apply", methods=["POST"])
 def apply_plan():
-    data = request.get_json(silent=True) or {}
-    if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be an object"}), 400
+    data = json_object()
     moves = data.get("moves")
     new_allocations = data.get("new_allocations", [])
     if not isinstance(moves, list) or not isinstance(new_allocations, list):
@@ -46,7 +43,7 @@ def apply_plan():
     for allocation in new_allocations:
         if (
             not isinstance(allocation, dict)
-            or not isinstance(allocation.get("task_id"), int)
+            or type(allocation.get("task_id")) is not int
             or not isinstance(allocation.get("new_start"), str)
             or not isinstance(allocation.get("new_end"), str)
         ):
