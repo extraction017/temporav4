@@ -25,8 +25,8 @@ def apply_plan():
     if not isinstance(data, dict):
         return jsonify({"error": "Request body must be an object"}), 400
     moves = data.get("moves")
-    if not isinstance(moves, list):
-        return jsonify({"error": "moves must be a list"}), 400
+    if not isinstance(moves, list) or not moves:
+        return jsonify({"error": "moves must be a non-empty list"}), 400
     plan_id = data.get("plan_id")
     if not isinstance(plan_id, str) or len(plan_id) != 64:
         return jsonify({"error": "plan_id must be a valid preview identifier"}), 400

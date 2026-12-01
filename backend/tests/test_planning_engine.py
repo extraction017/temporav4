@@ -69,6 +69,8 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
     assert preview["task_count"] == 1
     assert preview["infeasible"] == []
     assert len(preview["moves"]) == 1
+    repeated_preview = _preview(client)
+    assert repeated_preview["plan_id"] == preview["plan_id"]
     move = preview["moves"][0]
     assert move["new_start"] != move["old_start"]
     moved_start = datetime.fromisoformat(move["new_start"])
@@ -159,6 +161,64 @@ def test_stale_preview_is_rejected_after_task_or_anchor_changes():
     changed = db.get_event_by_id(task["id"])
     assert changed["start"] == task["start"]
     assert changed["title"] == "Changed after preview"
+
+
+def test_apply_rejects_valid_but_unpreviewed_schedule_changes():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    altered_moves = [dict(move) for move in preview["moves"]]
+    altered_moves[0]["new_start"] = day.replace(hour=16).isoformat()
+    altered_moves[0]["new_end"] = day.replace(hour=17).isoformat()
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": altered_moves},
+    )
+
+    assert response.status_code == 409
+    assert "modified" in response.get_json()["error"]
+    assert db.get_event_by_id(task["id"])["start"] == task["start"]
+
+
+def test_apply_rolls_back_all_moves_when_a_database_write_fails():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    first = _add_task(day, "First task")
+    second = _add_task(day, "Second task", start_hour=11)
+    client = app.test_client()
+    preview = _preview(client)
+    assert len(preview["moves"]) == 2
+    with db.get_connection() as connection:
+        connection.execute(
+            f"""
+            CREATE TRIGGER reject_second_schedule_move
+            BEFORE UPDATE OF start_time ON events
+            WHEN OLD.id = {second['id']}
+            BEGIN
+                SELECT RAISE(ABORT, 'injected schedule write failure');
+            END
+            """
+        )
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert response.status_code == 500
+    assert db.get_event_by_id(first["id"])["start"] == first["start"]
+    assert db.get_event_by_id(second["id"])["start"] == second["start"]
+    with db.get_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM event_history"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM planning_previews WHERE plan_id = ?",
+            (preview["plan_id"],),
+        ).fetchone()[0] == 1
 
 
 def test_locked_floating_tasks_are_not_planned_or_movable():

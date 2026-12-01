@@ -51,6 +51,20 @@ def _plan_id(events, preferences):
     return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
 
 
+def _move_signature(moves):
+    fields = ("id", "old_start", "old_end", "new_start", "new_end")
+    return [{field: move[field] for field in fields} for move in moves]
+
+
+def _preview_id(snapshot_id, moves):
+    preview = json.dumps(
+        {"snapshot_id": snapshot_id, "moves": _move_signature(moves)},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(preview.encode("utf-8")).hexdigest()
+
+
 def _minutes(start, end):
     return max(0, int((end - start).total_seconds() / 60))
 
@@ -292,8 +306,29 @@ def plan_tasks(horizon_days=14, now=None):
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
         result = _build_plan(events, preferences, horizon_days, now)
-        result["plan_id"] = _plan_id(events, preferences)
-        return result
+        snapshot_id = _plan_id(events, preferences)
+
+    plan_id = _preview_id(snapshot_id, result["moves"])
+    if result["moves"]:
+        with db.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current_events, current_preferences = _read_schedule(conn)
+            if _plan_id(current_events, current_preferences) == snapshot_id:
+                conn.execute(
+                    "DELETE FROM planning_previews WHERE snapshot_id != ?",
+                    (snapshot_id,),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO planning_previews "
+                "(plan_id, snapshot_id, moves_json) VALUES (?, ?, ?)",
+                (
+                    plan_id,
+                    snapshot_id,
+                    json.dumps(_move_signature(result["moves"]), sort_keys=True),
+                ),
+            )
+    result["plan_id"] = plan_id
+    return result
 
 
 def _validate_moves(events, preferences, moves, now):
@@ -401,13 +436,33 @@ def _validate_moves(events, preferences, moves, now):
 
 
 def apply_plan(plan_id, moves, now=None):
-    now = now or datetime.now()
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        now = now or datetime.now()
         events, preferences = _read_schedule(conn)
-        if plan_id != _plan_id(events, preferences):
+        preview = conn.execute(
+            "SELECT snapshot_id, moves_json FROM planning_previews WHERE plan_id = ?",
+            (plan_id,),
+        ).fetchone()
+        snapshot_id = _plan_id(events, preferences)
+        if not preview or preview["snapshot_id"] != snapshot_id:
             raise PlanRejected("The preview is stale; create a new preview", [
-                move["id"] for move in moves
+                move.get("id") for move in moves
+            ])
+
+        expected_moves = json.loads(preview["moves_json"])
+        if plan_id != _preview_id(snapshot_id, expected_moves):
+            raise PlanRejected("The preview is stale; create a new preview", [
+                move.get("id") for move in moves
+            ])
+
+        try:
+            submitted_signature = _move_signature(moves)
+        except (KeyError, TypeError):
+            submitted_signature = None
+        if submitted_signature != expected_moves:
+            raise PlanRejected("The preview changes were modified; create a new preview", [
+                move.get("id") for move in moves
             ])
 
         updates, rejected = _validate_moves(events, preferences, moves, now)
@@ -448,4 +503,8 @@ def apply_plan(plan_id, moves, now=None):
                     details,
                 ),
             )
+        conn.execute(
+            "DELETE FROM planning_previews WHERE plan_id = ?",
+            (plan_id,),
+        )
         return len(updates)
