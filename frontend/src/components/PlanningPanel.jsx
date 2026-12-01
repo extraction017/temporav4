@@ -8,8 +8,12 @@ const defaultDeadline = () => {
   const date = new Date();
   date.setDate(date.getDate() + 1);
   date.setHours(18, 0, 0, 0);
-  const offset = date.getTimezoneOffset() * 60000;
-  return new Date(date.getTime() - offset).toISOString().slice(0, 16);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
 };
 
 const formatDateTime = value => new Date(value).toLocaleString([], {
@@ -17,6 +21,15 @@ const formatDateTime = value => new Date(value).toLocaleString([], {
   hour: 'numeric',
   minute: '2-digit',
 });
+
+const formatLocalDateTime = date => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${year}-${month}-${day}T${hours}:${minutes}`;
+};
 
 export default function PlanningPanel({ events, open, onClose, onRefresh, onPreviewChange }) {
   const [title, setTitle] = useState('');
@@ -72,7 +85,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         priority: 'medium',
         category: 'Work',
         duration: String(duration),
-        earliest_start: new Date().toISOString().slice(0, 16),
+        earliest_start: formatLocalDateTime(new Date()),
         deadline,
         preferred_time: { enabled: false, start: null, end: null },
       });

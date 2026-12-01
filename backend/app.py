@@ -23,7 +23,6 @@ from routes.event_routes import register_event_routes
 from routes.preference_routes import register_preference_routes
 from routes.score_routes import register_score_routes
 from routes.statistics_routes import register_statistics_routes
-from routes.optimization_routes import register_optimization_routes
 from routes.search_routes import search_bp
 from routes.history_routes import history_bp
 from routes.dev_routes import dev_bp
@@ -68,7 +67,6 @@ register_event_routes(app)
 register_preference_routes(app)
 register_score_routes(app)
 register_statistics_routes(app)
-register_optimization_routes(app)
 
 # Register blueprint routes
 app.register_blueprint(search_bp)
@@ -94,7 +92,7 @@ def index():
             "health_score": "/health-score",
             "productivity_score": "/productivity-score",
             "statistics": "/statistics",
-            "optimization": "/apply-optimization"
+            "planning": "/planning/preview"
         }
     }
 
@@ -118,7 +116,6 @@ if __name__ == "__main__":
     print("  - routes/preference_routes.py - User preferences")
     print("  - routes/score_routes.py - Health & productivity scoring")
     print("  - routes/statistics_routes.py - Weekly analytics")
-    print("  - routes/optimization_routes.py - Schedule optimization")
     print("  - utils/datetime_utils.py - Date/time parsing")
     print("  - utils/time_validators.py - Work/sleep hour validation")
     print("  - utils/gap_calculator.py - Break calculation")

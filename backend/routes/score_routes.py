@@ -9,6 +9,7 @@ HTTP endpoints for health and productivity scoring:
 
 from flask import request, jsonify
 from datetime import datetime, timedelta
+from utils.datetime_utils import parse_datetime
 from database import db
 from health_score import HealthScoreCalculator
 from productivity_score import ProductivityScoreCalculator
@@ -141,14 +142,18 @@ def register_score_routes(app):
                     return jsonify({"error": f"Missing required field: {field}"}), 400
             
             # Get week range around the event
-            start_date = datetime.fromisoformat(new_event['start'].replace('Z', ''))
+            start_date = parse_datetime(new_event['start'])
+            if start_date is None:
+                return jsonify({"error": "Invalid event start datetime"}), 400
             week_start = start_date - timedelta(days=start_date.weekday())
             week_end = week_start + timedelta(days=6)
+            week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
+            week_end = week_end.replace(hour=23, minute=59, second=59, microsecond=0)
             
             # Get existing events
             existing_events = db.get_events_in_range(
-                week_start.isoformat() + "T00:00:00",
-                week_end.isoformat() + "T23:59:59"
+                week_start.isoformat(),
+                week_end.isoformat()
             )
             
             # Exclude event being edited

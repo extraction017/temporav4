@@ -8,11 +8,11 @@ AND score impact (health/productivity).
 This prevents cramming all events together - creates healthy, balanced schedules.
 """
 
-from datetime import datetime, timedelta
-from utils.datetime_utils import parse_datetime, round_to_interval, parse_time_string
-from utils.time_validators import is_during_sleep, adjust_to_work_hours
+from datetime import datetime
+from utils.datetime_utils import parse_datetime
 from database import db
 from score_predictor import predict_score_impact
+from scheduling.core import find_candidate_slots
 
 
 def find_available_slot(
@@ -42,87 +42,29 @@ def find_available_slot(
     """
     # Get user preferences and existing events to make smart decisions
     prefs = db.get_user_preferences()
-    round_to = prefs['round_to_minutes']
     all_events = db.get_all_events() + list(additional_events or [])
-    
-    work_start = parse_time_string(prefs['work_start'])
-    work_end = parse_time_string(prefs['work_end'])
-    
-    current_time = start_time
-    
-    # Round to user's preferred interval (cleaner times: 14:15 instead of 14:07)
-    current_time = round_to_interval(current_time, round_to)
-    
-    # Collect up to 50 valid slots for scoring
-    candidate_slots = []
-    max_candidates = 50
-    
-    while current_time + duration <= end_time and len(candidate_slots) < max_candidates:
-        # Skip sleep hours - jump to wake time
-        if is_during_sleep(current_time, prefs):
-            wake_time = parse_time_string(prefs['sleep_end'])
-            current_time = current_time.replace(
-                hour=wake_time.hour,
-                minute=wake_time.minute,
-                second=0,
-                microsecond=0
-            )
-            # If we jumped backward, move forward a day
-            if current_time < start_time:
-                current_time += timedelta(days=1)
-            current_time = round_to_interval(current_time, round_to)
-            continue
-        
-        # Check if event would extend into sleep hours
-        slot_end = current_time + duration
-        if is_during_sleep(slot_end, prefs):
-            # Skip to next work day
-            current_time = adjust_to_work_hours(current_time + timedelta(days=1), prefs)
-            current_time = round_to_interval(current_time, round_to)
-            continue
-        
-        # Check for conflicts with existing events
-        has_conflict = False
-        for event in all_events:
-            event_start = parse_datetime(event.get("start"))
-            event_end = parse_datetime(event.get("end"))
-            if (
-                event_start and event_end
-                and current_time < event_end and slot_end > event_start
-            ):
-                has_conflict = True
-                break
-        if not has_conflict:
-            candidate_slots.append((current_time, slot_end))
-        
-        # Move forward by rounding interval
-        current_time += timedelta(minutes=round_to)
-    
-    # No valid slots found
+
+    interval = interval_minutes or prefs['round_to_minutes']
+    task = {
+        "start": start_time.isoformat(),
+        "end": end_time.isoformat(),
+        "duration": int(duration.total_seconds() / 60),
+        "priority": "medium",
+        "category": "Personal",
+        "preferred_time": {"enabled": False},
+    }
+    candidate_slots = find_candidate_slots(
+        task,
+        all_events,
+        {**prefs, "round_to_minutes": interval},
+        start_time,
+        end_time,
+        start_time,
+    )
+
     if not candidate_slots:
         return None
-    
-    # Only one option - return it
-    if len(candidate_slots) == 1:
-        return candidate_slots[0]
-    
-    # Score all candidates and pick the best (WITH SCORE IMPACT)
-    scored_slots = []
-    for slot_start, slot_end in candidate_slots:
-        # Get base quality score
-        base_score = score_slot_quality(slot_start, slot_end, all_events, prefs, work_start, work_end,
-                                    preferred_time_config=None, earliest_start=start_time)
-        
-        # Add score impact component (NEW for Phase 3)
-        score_boost = calculate_score_boost(slot_start, slot_end, all_events, prefs)
-        
-        total_score = base_score + score_boost
-        scored_slots.append((total_score, slot_start, slot_end))
-    
-    # Sort by score (highest = best) and return winner
-    scored_slots.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_start, best_end = scored_slots[0]
-    
+    _, best_start, best_end = candidate_slots[0]
     return best_start, best_end
 
 

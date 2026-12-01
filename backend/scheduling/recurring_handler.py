@@ -7,6 +7,7 @@ from utils.datetime_utils import (
     parse_datetime,
     parse_preferred_time,
     parse_time_string,
+    schedule_now,
 )
 
 
@@ -23,7 +24,7 @@ def handle_recurring_event(data, new_event):
     if start_date is None:
         raise ValueError("A valid recurring start date is required")
 
-    now = datetime.now()
+    now = schedule_now()
     if start_date < now:
         start_date = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
