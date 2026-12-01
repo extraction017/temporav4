@@ -3,6 +3,7 @@ Event search routes for filtering and querying events
 """
 from flask import Blueprint, request, jsonify
 from database import db
+from task_service import list_tasks
 
 search_bp = Blueprint('search', __name__)
 
@@ -24,26 +25,29 @@ def search_events():
     try:
         
         # Build query dynamically based on parameters
-        query = "SELECT * FROM events WHERE 1=1"
+        query = (
+            "SELECT e.* FROM events e LEFT JOIN tasks t ON e.task_id = t.id "
+            "WHERE 1=1"
+        )
         params = []
         
         # Text search in title and notes
         search_query = request.args.get('q', '').strip()
         if search_query:
-            query += " AND (title LIKE ? OR notes LIKE ?)"
+            query += " AND (COALESCE(t.title, e.title) LIKE ? OR COALESCE(t.notes, e.notes) LIKE ?)"
             search_pattern = f"%{search_query}%"
             params.extend([search_pattern, search_pattern])
         
         # Category filter
         category = request.args.get('category', '').strip()
         if category:
-            query += " AND category = ?"
+            query += " AND COALESCE(t.category, e.category) = ?"
             params.append(category)
         
         # Priority filter
         priority = request.args.get('priority', '').strip()
         if priority:
-            query += " AND priority = ?"
+            query += " AND COALESCE(t.priority, e.priority) = ?"
             params.append(priority)
         
         # Date range filters
@@ -69,10 +73,33 @@ def search_events():
         
         # Execute query
         events = db.execute_query(query, params)
+        task_results = list_tasks()
+        task_by_allocation = {
+            task["allocation"]["id"]: task
+            for task in task_results if task["allocation"]
+        }
+        for event in events:
+            task = task_by_allocation.get(event["id"])
+            if task:
+                for field in ("title", "notes", "priority", "category", "duration",
+                              "earliest_start", "deadline", "preferred_time"):
+                    event[field] = task[field]
+        if search_query:
+            needle = search_query.lower()
+            task_results = [
+                task for task in task_results
+                if needle in task["title"].lower()
+                or needle in (task["notes"] or "").lower()
+            ]
+        if category:
+            task_results = [task for task in task_results if task["category"] == category]
+        if priority:
+            task_results = [task for task in task_results if task["priority"] == priority]
         
         return jsonify({
             'success': True,
             'events': events,
+            'tasks': task_results,
             'count': len(events),
             'filters_applied': {
                 'search': search_query or None,

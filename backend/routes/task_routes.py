@@ -55,8 +55,11 @@ def allocate_task(task_id):
 
 @tasks_bp.route("/tasks/<int:task_id>/unschedule", methods=["POST"])
 def deallocate_task(task_id):
-    task = unschedule_task(task_id)
-    return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
+    try:
+        task = unschedule_task(task_id)
+        return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 409
 
 
 @tasks_bp.route("/tasks/<int:task_id>/complete", methods=["POST"])
@@ -94,6 +97,9 @@ def cancel_task(task_id):
 
 @tasks_bp.route("/tasks/<int:task_id>", methods=["DELETE"])
 def remove_task(task_id):
-    if not delete_task(task_id):
-        return jsonify({"error": "Task not found"}), 404
-    return jsonify({"message": "Task deleted"}), 200
+    try:
+        if not delete_task(task_id):
+            return jsonify({"error": "Task not found"}), 404
+        return jsonify({"message": "Task deleted"}), 200
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 409

@@ -44,6 +44,8 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   const [tasks, setTasks] = useState([]);
 
   const openTasks = useMemo(() => tasks.filter(task => task.status === 'open'), [tasks]);
+  const inboxTasks = useMemo(() => openTasks.filter(task => !task.scheduled), [openTasks]);
+  const scheduledTasks = useMemo(() => openTasks.filter(task => task.scheduled), [openTasks]);
   const completedTasks = useMemo(() => tasks.filter(task => task.status === 'completed'), [tasks]);
 
   const fetchTasks = useCallback(async () => {
@@ -95,6 +97,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
       });
       setTitle('');
       await fetchTasks();
+      await previewPlan();
       toast.success('Task added to the plan');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not add task');
@@ -104,7 +107,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
   };
 
   const applyPlan = async () => {
-    if (!preview?.moves?.length) return;
+    if (!preview || (!(preview.moves || []).length && !(preview.new_allocations || []).length)) return;
     setLoading(true);
     try {
       await axios.post(`${API_BASE_URL}/planning/apply`, {
@@ -140,6 +143,7 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
         deadline: editDeadline,
       });
       setEditingId(null);
+      await onRefresh();
       await fetchTasks();
       toast.success('Task updated');
     } catch (error) {
@@ -153,10 +157,26 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
     setLoading(true);
     try {
       await axios.post(`${API_BASE_URL}/tasks/${task.id}/${completed ? 'complete' : 'cancel'}`);
+      await onRefresh();
       await fetchTasks();
       toast.success(completed ? 'Task completed' : 'Task removed');
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not remove task');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const removeAllocation = async task => {
+    setLoading(true);
+    try {
+      await axios.post(`${API_BASE_URL}/tasks/${task.id}/unschedule`);
+      await onRefresh();
+      await fetchTasks();
+      await previewPlan();
+      toast.success('Time block removed; task kept in inbox');
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not remove time block');
     } finally {
       setLoading(false);
     }
@@ -220,11 +240,11 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
           </button>
         </div>
 
-        {openTasks.length === 0 ? (
+        {inboxTasks.length === 0 ? (
           <p className="queue-empty">Your commitments stay fixed. Add a task and Tempora will look for a clear window.</p>
         ) : (
           <ul className="task-list">
-            {openTasks.map(task => (
+            {inboxTasks.map(task => (
               <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
                 {editingId === task.id ? (
                   <form className="task-edit" onSubmit={saveTask}>
@@ -293,6 +313,25 @@ export default function PlanningPanel({ events, open, onClose, onRefresh, onPrev
                     </details>
                   </>
                 )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="task-queue" aria-label="Scheduled tasks">
+        <div className="lane-section-heading"><h3>Scheduled</h3><span>{scheduledTasks.length}</span></div>
+        {scheduledTasks.length === 0 ? (
+          <p className="queue-empty">Tasks with a time block will appear here.</p>
+        ) : (
+          <ul className="task-list">
+            {scheduledTasks.map(task => (
+              <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
+                <div className="task-item-copy">
+                  <strong>{task.title}</strong>
+                  <span>{task.duration} min · {new Date(task.allocation.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}</span>
+                </div>
+                <button type="button" onClick={() => removeAllocation(task)} disabled={loading}>Remove block</button>
               </li>
             ))}
           </ul>

@@ -245,6 +245,26 @@ def undo_last_operation():
         elif operation == 'optimize':
             operation_details = json.loads(last_entry['operation_details'] or '{}')
             affected_events = operation_details.get('affected_events', [])
+            created_events = operation_details.get('created_events', [])
+            for created in created_events:
+                current = conn.execute(
+                    "SELECT locked FROM events WHERE id = ?", (created["id"],)
+                ).fetchone()
+                if current and current["locked"]:
+                    return jsonify({
+                        'success': False,
+                        'message': 'Cannot undo because a proposed allocation is locked',
+                    }), 409
+            conn.executemany(
+                "DELETE FROM events WHERE id = ?",
+                [(created["id"],) for created in created_events],
+            )
+            for created in created_events:
+                conn.execute(
+                    "DELETE FROM task_history WHERE operation = 'schedule' "
+                    "AND json_extract(snapshot, '$.event_id') = ?",
+                    (created["id"],),
+                )
             affected_ids = {event['id'] for event in affected_events}
             restored = []
             if not _restorable_intervals(

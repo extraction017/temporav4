@@ -1,4 +1,7 @@
+import sqlite3
+
 from app import app
+from database import DatabaseManager
 
 
 def test_task_can_be_created_without_an_allocation():
@@ -80,3 +83,92 @@ def test_preview_includes_an_inbox_task_and_apply_allocates_it():
     })
     assert applied.status_code == 200
     assert client.get(f"/tasks/{task['id']}").get_json()["scheduled"] is True
+
+
+def test_allocated_task_metadata_is_authoritative_and_calendar_projects_it():
+    client = app.test_client()
+    task = client.post("/tasks", json={
+        "title": "Original", "duration": 30, "deadline": "2099-01-02T18:00:00",
+    }).get_json()
+    allocated = client.post(
+        f"/tasks/{task['id']}/schedule", json={"start": "2099-01-01T10:00:00"}
+    ).get_json()
+    updated = client.put(
+        f"/tasks/{task['id']}", json={"title": "Updated", "priority": "high"}
+    ).get_json()
+    event = next(item for item in client.get("/events").get_json() if item["id"] == allocated["allocation"]["id"])
+    assert updated["title"] == event["title"] == "Updated"
+    assert event["priority"] == "high"
+
+
+def test_task_and_unrelated_event_id_collision_does_not_change_allocation_identity():
+    client = app.test_client()
+    fixed = client.post("/events", json={
+        "title": "Fixed", "priority": "medium", "type": "event",
+        "category": "Work", "start": "2099-01-01T10:00:00",
+        "end": "2099-01-01T11:00:00",
+    }).get_json()
+    task = client.post("/tasks", json={"title": "Inbox", "duration": 30}).get_json()
+    assert task["id"] == fixed["id"]
+    preview = client.post("/planning/preview", json={"horizon_days": 2}).get_json()
+    assert all(item["task_id"] == task["id"] for item in preview["new_allocations"])
+
+
+def test_invalid_manual_allocation_is_rejected():
+    client = app.test_client()
+    task = client.post("/tasks", json={"title": "Bounded", "duration": 30,
+                                       "earliest_start": "2099-01-01T10:00:00",
+                                       "deadline": "2099-01-01T12:00:00"}).get_json()
+    response = client.post(
+        f"/tasks/{task['id']}/schedule",
+        json={"start": "2099-01-01T09:00:00", "end": "2099-01-01T09:30:00"},
+    )
+    assert response.status_code == 400
+
+
+def test_actual_legacy_schema_migrates_without_duplicate_task(tmp_path):
+    path = tmp_path / "legacy-alpha2.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            priority TEXT NOT NULL, type TEXT NOT NULL, category TEXT NOT NULL,
+            start_time TEXT NOT NULL, end_time TEXT NOT NULL, locked INTEGER DEFAULT 0,
+            parent_id INTEGER, series_id TEXT, duration INTEGER, frequency INTEGER,
+            earliest_start TEXT, deadline TEXT, preferred_time TEXT, notes TEXT,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE event_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL,
+            operation TEXT NOT NULL, snapshot TEXT NOT NULL,
+            timestamp TEXT DEFAULT CURRENT_TIMESTAMP, operation_details TEXT
+        );
+        INSERT INTO events (
+            title, priority, type, category, start_time, end_time, locked,
+            duration, earliest_start, deadline, preferred_time, notes
+        ) VALUES (
+            'Legacy task', 'high', 'floating', 'Work',
+            '2099-01-01T10:00:00', '2099-01-01T10:30:00', 1,
+            30, '2099-01-01T09:00:00', '2099-01-01T18:00:00',
+            '{"enabled":true,"start":"10:00","end":"12:00"}', 'legacy notes'
+        );
+        INSERT INTO event_history (event_id, operation, snapshot)
+        VALUES (1, 'create', '{"id":1,"title":"Legacy task"}');
+        """
+    )
+    conn.commit()
+    conn.close()
+    migrated = DatabaseManager(path)
+    migrated.init_db()
+    migrated.init_db()
+    with migrated.get_connection() as check:
+        task = check.execute("SELECT * FROM tasks").fetchone()
+        event = check.execute("SELECT * FROM events WHERE id = 1").fetchone()
+        history = check.execute("SELECT COUNT(*) AS count FROM event_history").fetchone()
+    assert task["title"] == "Legacy task"
+    assert task["notes"] == "legacy notes"
+    assert event["task_id"] == task["id"]
+    assert event["locked"] == 1
+    assert history["count"] == 1

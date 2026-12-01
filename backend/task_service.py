@@ -1,8 +1,11 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, db
-from utils.datetime_utils import parse_datetime, resolve_local_datetime
+from scheduling.core import overlaps_sleep, within_work_hours
+from utils.datetime_utils import (
+    elapsed_minutes, parse_datetime, resolve_local_datetime, schedule_now,
+)
 
 
 _PRIORITIES = {"high", "medium", "low"}
@@ -21,6 +24,8 @@ def _validate_payload(data, partial=False):
         raise ValueError("Invalid priority value")
     if "category" in data and data["category"] not in _CATEGORIES:
         raise ValueError("Invalid category value")
+    if "notes" in data and not isinstance(data["notes"], str):
+        raise ValueError("notes must be text")
     if "notes" in data and len(data["notes"]) > 200:
         raise ValueError("Notes must be 200 characters or less")
     if "duration" in data:
@@ -29,12 +34,17 @@ def _validate_payload(data, partial=False):
                 raise ValueError
         except (TypeError, ValueError):
             raise ValueError("Duration must be a positive integer") from None
+    bounds = {}
     for field in ("earliest_start", "deadline"):
         if field in data and data[field]:
             value = parse_datetime(data[field])
             if value is None:
                 raise ValueError(f"Invalid {field}")
             resolve_local_datetime(value, ambiguous="reject")
+            bounds[field] = value
+    if bounds.get("earliest_start") and bounds.get("deadline"):
+        if bounds["deadline"] <= bounds["earliest_start"]:
+            raise ValueError("deadline must be after earliest_start")
     if "status" in data and data["status"] not in _STATUSES:
         raise ValueError("Invalid task status")
 
@@ -66,6 +76,40 @@ def _task_row(conn, task_id):
     task["allocation"] = allocation
     task["scheduled"] = allocation is not None
     return task
+
+
+def _allocation_bounds(task, start, end, preferences, events, now=None):
+    start_aware = resolve_local_datetime(start, ambiguous="reject")
+    end_aware = resolve_local_datetime(end, ambiguous="reject")
+    if start_aware is None or end_aware is None:
+        raise ValueError("Allocation timestamps are required")
+    start_utc = start_aware.astimezone(timezone.utc)
+    end_utc = end_aware.astimezone(timezone.utc)
+    if end_utc <= start_utc:
+        raise ValueError("Allocation end must be after start")
+    if elapsed_minutes(start_aware, end_aware) != int(task["duration"]):
+        raise ValueError("Allocation duration must match task duration")
+    now_aware = resolve_local_datetime(now or schedule_now(preserve_instant=True))
+    if start_utc < now_aware.astimezone(timezone.utc):
+        raise ValueError("Allocation cannot start in the past")
+    earliest = task.get("earliest_start")
+    if earliest and start_utc < resolve_local_datetime(earliest).astimezone(timezone.utc):
+        raise ValueError("Allocation starts before the earliest permissible time")
+    deadline = task.get("deadline")
+    if deadline and end_utc > resolve_local_datetime(deadline).astimezone(timezone.utc):
+        raise ValueError("Allocation ends after the deadline")
+    start_wall = start_aware.astimezone(resolve_local_datetime(start_aware).tzinfo).replace(tzinfo=None)
+    end_wall = end_aware.astimezone(resolve_local_datetime(end_aware).tzinfo).replace(tzinfo=None)
+    if not within_work_hours(start_wall, end_wall, preferences) or overlaps_sleep(
+        start_wall, end_wall, preferences
+    ):
+        raise ValueError("Allocation is outside permitted work hours")
+    for event in events:
+        event_start = resolve_local_datetime(event["start"])
+        event_end = resolve_local_datetime(event["end"])
+        if start_utc < event_end.astimezone(timezone.utc) and end_utc > event_start.astimezone(timezone.utc):
+            raise EventConflictError("Time slot is occupied")
+    return start_aware, end_aware
 
 
 def list_tasks(status=None):
@@ -139,6 +183,25 @@ def update_task(task_id, data):
             changes["duration"] = int(changes["duration"])
         if isinstance(changes.get("preferred_time"), dict):
             changes["preferred_time"] = json.dumps(changes["preferred_time"])
+        allocation = current["allocation"]
+        if allocation:
+            projected = dict(current)
+            projected.update(changes)
+            try:
+                _allocation_bounds(
+                    projected, allocation["start"], allocation["end"],
+                    db.get_user_preferences(),
+                    [
+                        event for event in db.get_all_events()
+                        if event["id"] != allocation["id"]
+                    ],
+                )
+            except (ValueError, EventConflictError):
+                if allocation["locked"]:
+                    raise ValueError(
+                        "This edit would invalidate a locked allocation"
+                    ) from None
+                _delete_allocation(conn, task_id, None)
         snapshot = json.dumps(current)
         set_clause = ", ".join(f"{key} = ?" for key in changes)
         if set_clause:
@@ -153,6 +216,30 @@ def update_task(task_id, data):
                 "INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'update', ?)",
                 (task_id, snapshot),
             )
+            if allocation and conn.execute(
+                "SELECT 1 FROM events WHERE task_id = ?", (task_id,)
+            ).fetchone():
+                event_values = {
+                    "title": projected.get("title", current["title"]),
+                    "priority": projected.get("priority", current["priority"]),
+                    "category": projected.get("category", current["category"]),
+                    "duration": projected.get("duration", current["duration"]),
+                    "earliest_start": projected.get("earliest_start", current["earliest_start"]),
+                    "deadline": projected.get("deadline", current["deadline"]),
+                    "preferred_time": projected.get("preferred_time", current["preferred_time"]),
+                    "notes": projected.get("notes", current["notes"]),
+                }
+                if isinstance(event_values["preferred_time"], dict):
+                    event_values["preferred_time"] = json.dumps(event_values["preferred_time"])
+                conn.execute(
+                    """
+                    UPDATE events SET title = ?, priority = ?, category = ?,
+                    duration = ?, earliest_start = ?, deadline = ?,
+                    preferred_time = ?, notes = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (*event_values.values(), datetime.now().isoformat(timespec="microseconds"), task_id),
+                )
         return _task_row(conn, task_id)
 
 
@@ -174,6 +261,10 @@ def unschedule_task(task_id):
         task = _task_row(conn, task_id)
         if not task:
             return None
+        if not task["allocation"]:
+            return task
+        if task["allocation"]["locked"]:
+            raise ValueError("Locked allocations cannot be removed")
         _delete_allocation(conn, task_id, "unschedule")
         conn.execute(
             "UPDATE tasks SET updated_at = ? WHERE id = ?",
@@ -183,15 +274,6 @@ def unschedule_task(task_id):
 
 
 def schedule_task(task_id, start, end=None, locked=False):
-    start_dt = parse_datetime(start)
-    if start_dt is None:
-        raise ValueError("Invalid allocation start")
-    if end:
-        end_dt = parse_datetime(end)
-    else:
-        end_dt = start_dt + __import__("datetime").timedelta(minutes=1)
-    if end_dt is None or end_dt <= start_dt:
-        raise ValueError("Allocation end must be after start")
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         task = _task_row(conn, task_id)
@@ -201,11 +283,25 @@ def schedule_task(task_id, start, end=None, locked=False):
             raise ValueError("Only open tasks can be scheduled")
         if task["allocation"]:
             raise ValueError("Task already has an allocation")
-        if end is None:
-            end_dt = start_dt + __import__("datetime").timedelta(minutes=task["duration"])
-        start_value, end_value = start_dt.isoformat(), end_dt.isoformat()
-        if db._has_conflict(conn, start_value, end_value):
-            raise EventConflictError("Time slot is occupied")
+        if not isinstance(start, str):
+            raise ValueError("Allocation start is required")
+        start_dt = resolve_local_datetime(start, ambiguous="reject")
+        end_dt = (
+            resolve_local_datetime(end, ambiguous="reject")
+            if end is not None else
+            (start_dt.astimezone(timezone.utc) + timedelta(minutes=task["duration"])).astimezone(
+                resolve_local_datetime(start_dt).tzinfo
+            )
+        )
+        events = db.get_all_events()
+        start_dt, end_dt = _allocation_bounds(
+            task, start_dt, end_dt, db.get_user_preferences(),
+            events,
+        )
+        start_value, end_value = (
+            start_dt.astimezone(resolve_local_datetime(start_dt).tzinfo).replace(tzinfo=None).isoformat(),
+            end_dt.astimezone(resolve_local_datetime(end_dt).tzinfo).replace(tzinfo=None).isoformat(),
+        )
         cursor = conn.execute(
             """
             INSERT INTO events (
@@ -236,6 +332,10 @@ def transition_task(task_id, status, actual_duration=None):
         task = _task_row(conn, task_id)
         if not task:
             return None
+        if task["status"] == status:
+            return task
+        if status in {"completed", "cancelled"} and task["allocation"] and task["allocation"]["locked"]:
+            raise ValueError("Locked allocations must be unlocked before this action")
         if status == "open" and task["status"] != "completed":
             raise ValueError("Only completed tasks can be reopened")
         operation = "reopen" if status == "open" else (
@@ -261,6 +361,8 @@ def delete_task(task_id):
         task = _task_row(conn, task_id)
         if not task:
             return False
+        if task["allocation"] and task["allocation"]["locked"]:
+            raise ValueError("Locked allocations must be unlocked before deletion")
         _delete_allocation(conn, task_id, "delete")
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return True

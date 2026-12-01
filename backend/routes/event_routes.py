@@ -16,7 +16,9 @@ from database import EventConflictError, LockedEventError, db
 from event_validator import EventValidator
 from utils.datetime_utils import parse_datetime, resolve_local_datetime
 from scheduling.recurring_handler import handle_recurring_event
-from scheduling.floating_handler import handle_floating_event
+from task_service import create_task, schedule_task, unschedule_task, update_task
+from scheduling.core import find_candidate_slots
+from utils.datetime_utils import schedule_now
 from score_predictor import predict_score_impact
 
 
@@ -110,6 +112,17 @@ def register_event_routes(app):
         if not event:
             print(f"ERROR: Event {event_id} not found in database")
             return jsonify({"error": "Event not found"}), 404
+
+        if event.get("task_id"):
+            try:
+                task = unschedule_task(event["task_id"])
+            except ValueError as error:
+                return jsonify({"error": str(error)}), 409
+            return jsonify({
+                "message": "Task time block removed; task kept",
+                "deleted_events": 1,
+                "task": task,
+            }), 200
         
         print(f"Event found: {event.get('title')} (type: {event.get('type')}, parent_id: {event.get('parent_id')})")
         
@@ -157,6 +170,28 @@ def register_event_routes(app):
         event = db.get_event_by_id(event_id)
         if not event:
             return jsonify({"error": "Event not found"}), 404
+
+        task_id = event.get("task_id")
+        if task_id:
+            task_updates = {
+                key: data[key] for key in (
+                    "title", "priority", "category", "notes", "duration",
+                    "earliest_start", "deadline", "preferred_time",
+                ) if key in data
+            }
+            if task_updates:
+                try:
+                    task = update_task(task_id, task_updates)
+                except ValueError as error:
+                    return jsonify({"error": str(error)}), 409
+                event = db.get_event_by_id(event_id)
+                if event is None:
+                    return jsonify({
+                        "message": "Task updated and its invalid time block was removed",
+                        "task": task if 'task' in locals() else None,
+                    }), 200
+            if not any(key in data for key in ("start", "end", "locked")):
+                return jsonify({"message": "Task updated", "event": event}), 200
         
         # Check if this is a recurring event
         is_recurring = event.get('type') in ['recurring', 'recurring_instance']
@@ -395,14 +430,32 @@ def register_event_routes(app):
             
         elif event_type == "floating":
             try:
-                success = handle_floating_event(data, new_event)
+                task = create_task({
+                    "title": data["title"],
+                    "priority": data["priority"],
+                    "category": data.get("category", "Personal"),
+                    "notes": data.get("notes", ""),
+                    "duration": data["duration"],
+                    "earliest_start": data["earliest_start"],
+                    "deadline": data["deadline"],
+                    "preferred_time": data.get("preferred_time"),
+                })
+                candidates = find_candidate_slots(
+                    task,
+                    db.get_all_events(),
+                    db.get_user_preferences(),
+                    task["earliest_start"],
+                    task["deadline"],
+                    schedule_now(preserve_instant=True),
+                )
+                if candidates:
+                    _, start, end = candidates[0]
+                    task = schedule_task(task["id"], start.isoformat(), end.isoformat())
+                return jsonify(task), 201
             except EventConflictError:
                 return jsonify({"error": "Time slot is occupied"}), 409
             except ValueError as error:
                 return jsonify({"error": str(error)}), 400
-            if not success:
-                return jsonify({"error": "Could not schedule floating event"}), 409
-            return jsonify(new_event), 201
             
         return jsonify(new_event), 201
 

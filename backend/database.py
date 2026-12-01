@@ -159,7 +159,7 @@ class DatabaseManager:
     def get_all_events(self):
         """Retrieve all events from database as list of dictionaries."""
         with self.get_connection() as conn:
-            events = [self._row_to_dict(row) for row in conn.execute(
+            events = [self._project_task_metadata(conn, self._row_to_dict(row)) for row in conn.execute(
                 "SELECT * FROM events"
             )]
             return sorted(events, key=lambda event: parse_datetime(event["start"]))
@@ -193,7 +193,27 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,))
             row = cursor.fetchone()
-            return self._row_to_dict(row) if row else None
+            return self._project_task_metadata(conn, self._row_to_dict(row)) if row else None
+
+    @staticmethod
+    def _project_task_metadata(conn, event):
+        if not event or not event.get("task_id"):
+            return event
+        task = conn.execute(
+            "SELECT title, notes, priority, category, duration, earliest_start, "
+            "deadline, preferred_time, status FROM tasks WHERE id = ?",
+            (event["task_id"],),
+        ).fetchone()
+        if not task:
+            return event
+        if task["status"] != "open":
+            event["task_status"] = task["status"]
+        for field in ("title", "notes", "priority", "category", "duration",
+                      "earliest_start", "deadline"):
+            event[field] = task[field]
+        if task["preferred_time"] is not None:
+            event["preferred_time"] = json.loads(task["preferred_time"])
+        return event
     
     def _insert_event(self, conn, event_dict, history_operation=None):
         preferred_time = event_dict.get('preferred_time')
