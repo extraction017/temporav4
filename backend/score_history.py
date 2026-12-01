@@ -4,16 +4,18 @@ Records and manages historical score data for trend analysis
 """
 
 from datetime import datetime, timedelta
-import sqlite3
 import json
 from typing import Dict, List, Any, Optional
 from health_score import HealthScoreCalculator
 from productivity_score import ProductivityScoreCalculator
 from database import DatabaseManager
 
-db = DatabaseManager()
 
-def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+def _database_manager(db_path: Optional[str]) -> DatabaseManager:
+    return DatabaseManager(db_path)
+
+
+def record_daily_scores(date: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Record health and productivity scores for a specific date.
     If no date provided, records for today.
@@ -28,16 +30,34 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
     if date is None:
         date = datetime.now().strftime('%Y-%m-%d')
     
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    try:
+    database = _database_manager(db_path)
+    with database.get_connection() as conn:
         # Get events for the specific date
         start_datetime = date + "T00:00:00"
         end_datetime = date + "T23:59:59"
-        
-        events = db.get_events_in_range(start_datetime, end_datetime)
-        preferences = db.get_user_preferences()
+        rows = conn.execute(
+            "SELECT * FROM events WHERE start_time >= ? AND start_time <= ? ORDER BY start_time",
+            (start_datetime, end_datetime),
+        ).fetchall()
+        events = [database._row_to_dict(row) for row in rows]
+        preference = conn.execute(
+            "SELECT sleep_start, sleep_end, work_start, work_end, round_to_minutes "
+            "FROM user_preferences WHERE user_id = ?",
+            (1,),
+        ).fetchone()
+        preferences = {
+            "sleep_start": preference["sleep_start"],
+            "sleep_end": preference["sleep_end"],
+            "work_start": preference["work_start"],
+            "work_end": preference["work_end"],
+            "round_to_minutes": preference["round_to_minutes"],
+        } if preference else {
+            "sleep_start": "23:00",
+            "sleep_end": "07:00",
+            "work_start": "09:00",
+            "work_end": "18:00",
+            "round_to_minutes": 5,
+        }
         
         # Calculate scores using the calculators
         health_calculator = HealthScoreCalculator(events, preferences)
@@ -46,24 +66,15 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
         health_data = health_calculator.calculate_score()
         productivity_data = productivity_calculator.calculate_score()
         
-        health_score = health_data['total_score']
-        productivity_score = productivity_data['total_score']
+        health_score = health_data['score']
+        productivity_score = productivity_data['score']
         
         # Store breakdown as JSON
-        health_breakdown = json.dumps({
-            'sleep_respect': health_data.get('sleep_respect_score', 0),
-            'break_quality': health_data.get('break_quality_score', 0),
-            'overwork': health_data.get('overwork_penalty', 0)
-        })
-        
-        productivity_breakdown = json.dumps({
-            'completion': productivity_data.get('completion_score', 0),
-            'priority': productivity_data.get('priority_balance_score', 0),
-            'deep_work': productivity_data.get('deep_work_score', 0)
-        })
+        health_breakdown = json.dumps(health_data.get('breakdown', {}))
+        productivity_breakdown = json.dumps(productivity_data.get('breakdown', {}))
         
         # Insert or update score history
-        cursor.execute("""
+        conn.execute("""
             INSERT INTO score_history (date, health_score, productivity_score, health_breakdown, productivity_breakdown)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(date) DO UPDATE SET
@@ -73,24 +84,14 @@ def record_daily_scores(date: Optional[str] = None, db_path: str = 'scheduling.d
                 productivity_breakdown = excluded.productivity_breakdown,
                 recorded_at = CURRENT_TIMESTAMP
         """, (date, health_score, productivity_score, health_breakdown, productivity_breakdown))
-        
-        conn.commit()
-        
         return {
             'date': date,
             'health_score': health_score,
             'productivity_score': productivity_score,
             'recorded': True
         }
-        
-    except Exception as e:
-        conn.rollback()
-        print(f"Error recording scores for {date}: {e}")
-        raise
-    finally:
-        conn.close()
 
-def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> List[Dict[str, Any]]:
+def get_score_history(days_back: int = 30, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieve historical scores for the specified number of days.
     
@@ -101,21 +102,16 @@ def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Li
     Returns:
         List of score entries with date and scores
     """
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    try:
+    with _database_manager(db_path).get_connection() as conn:
         cutoff_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
         
-        cursor.execute("""
+        rows = conn.execute("""
             SELECT date, health_score, productivity_score, 
                    health_breakdown, productivity_breakdown, recorded_at
             FROM score_history
             WHERE date >= ?
             ORDER BY date ASC
         """, (cutoff_date,))
-        
-        rows = cursor.fetchall()
         
         history = []
         for row in rows:
@@ -127,13 +123,9 @@ def get_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Li
                 'productivity_breakdown': json.loads(row[4]) if row[4] else {},
                 'recorded_at': row[5]
             })
-        
         return history
-        
-    finally:
-        conn.close()
 
-def backfill_score_history(days_back: int = 30, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+def backfill_score_history(days_back: int = 30, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Backfill score history for the past N days.
     Useful for populating historical data after implementing this feature.
@@ -164,7 +156,7 @@ def backfill_score_history(days_back: int = 30, db_path: str = 'scheduling.db') 
     return results
 
 def create_goal(goal_type: str, target_value: int, title: str, 
-                target_date: str, description: str = "", db_path: str = 'scheduling.db') -> Dict[str, Any]:
+                target_date: str, description: str = "", db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Create a new goal for health or productivity tracking.
     
@@ -179,32 +171,27 @@ def create_goal(goal_type: str, target_value: int, title: str,
     Returns:
         Dictionary with created goal info
     """
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    try:
+    with _database_manager(db_path).get_connection() as conn:
         start_date = datetime.now().strftime('%Y-%m-%d')
         
         # Get current value based on goal type
         current_value = 0
         if goal_type in ['health', 'productivity']:
             # Get latest score from history
-            cursor.execute(f"""
+            result = conn.execute(f"""
                 SELECT {goal_type}_score 
                 FROM score_history 
                 ORDER BY date DESC 
                 LIMIT 1
-            """)
-            result = cursor.fetchone()
+            """).fetchone()
             if result:
                 current_value = result[0]
         
-        cursor.execute("""
+        cursor = conn.execute("""
             INSERT INTO goals (type, target_value, current_value, start_date, target_date, title, description)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         """, (goal_type, target_value, current_value, start_date, target_date, title, description))
         
-        conn.commit()
         goal_id = cursor.lastrowid
         
         return {
@@ -218,14 +205,7 @@ def create_goal(goal_type: str, target_value: int, title: str,
             'progress_percent': int((current_value / target_value * 100)) if target_value > 0 else 0
         }
         
-    except Exception as e:
-        conn.rollback()
-        print(f"Error creating goal: {e}")
-        raise
-    finally:
-        conn.close()
-
-def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[Dict[str, Any]]:
+def get_goals(active_only: bool = True, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Retrieve user goals.
     
@@ -236,10 +216,7 @@ def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[
     Returns:
         List of goals with progress information
     """
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    try:
+    with _database_manager(db_path).get_connection() as conn:
         query = """
             SELECT id, type, target_value, current_value, start_date, target_date,
                    title, description, achieved, achieved_at, created_at
@@ -252,8 +229,7 @@ def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[
         
         query += " ORDER BY target_date ASC"
         
-        cursor.execute(query)
-        rows = cursor.fetchall()
+        rows = conn.execute(query).fetchall()
         
         goals = []
         for row in rows:
@@ -280,13 +256,16 @@ def get_goals(active_only: bool = True, db_path: str = 'scheduling.db') -> List[
             goal['is_overdue'] = days_remaining < 0
             
             goals.append(goal)
-        
         return goals
-        
-    finally:
-        conn.close()
 
-def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[str, Any]:
+
+def delete_goal(goal_id: int, db_path: Optional[str] = None) -> bool:
+    with _database_manager(db_path).get_connection() as conn:
+        cursor = conn.execute("DELETE FROM goals WHERE id = ?", (goal_id,))
+        return cursor.rowcount > 0
+
+
+def update_goal_progress(goal_id: int, db_path: Optional[str] = None) -> Dict[str, Any]:
     """
     Update goal progress based on current scores.
     
@@ -297,13 +276,11 @@ def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[s
     Returns:
         Updated goal information
     """
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    try:
+    with _database_manager(db_path).get_connection() as conn:
         # Get goal details
-        cursor.execute("SELECT type, target_value FROM goals WHERE id = ?", (goal_id,))
-        goal = cursor.fetchone()
+        goal = conn.execute(
+            "SELECT type, target_value FROM goals WHERE id = ?", (goal_id,)
+        ).fetchone()
         
         if not goal:
             raise ValueError(f"Goal {goal_id} not found")
@@ -312,32 +289,29 @@ def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[s
         
         # Get current score
         if goal_type in ['health', 'productivity']:
-            cursor.execute(f"""
+            result = conn.execute(f"""
                 SELECT {goal_type}_score 
                 FROM score_history 
                 ORDER BY date DESC 
                 LIMIT 1
-            """)
-            result = cursor.fetchone()
+            """).fetchone()
             current_value = result[0] if result else 0
             
             # Check if goal achieved
             achieved = current_value >= target_value
             
             if achieved:
-                cursor.execute("""
+                conn.execute("""
                     UPDATE goals 
                     SET current_value = ?, achieved = 1, achieved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """, (current_value, goal_id))
             else:
-                cursor.execute("""
+                conn.execute("""
                     UPDATE goals 
                     SET current_value = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """, (current_value, goal_id))
-            
-            conn.commit()
             
             return {
                 'goal_id': goal_id,
@@ -348,10 +322,3 @@ def update_goal_progress(goal_id: int, db_path: str = 'scheduling.db') -> Dict[s
             }
         
         return {'goal_id': goal_id, 'message': 'Goal type does not support auto-update'}
-        
-    except Exception as e:
-        conn.rollback()
-        print(f"Error updating goal progress: {e}")
-        raise
-    finally:
-        conn.close()

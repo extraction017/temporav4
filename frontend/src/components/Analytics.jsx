@@ -3,21 +3,16 @@ import { Pie, Bar, Doughnut, Line, Radar } from 'react-chartjs-2';
 import { Chart as ChartJS, ArcElement, BarElement, CategoryScale, LinearScale, LineElement, PointElement, RadialLinearScale, Tooltip, Legend, Filler } from 'chart.js';
 import axios from 'axios';
 import toast from 'react-hot-toast';
+import ConfirmDialog from './ConfirmDialog';
+import { API_BASE_URL } from '../utils/constants';
 import './Analytics.css';
 
 // Register Chart.js components
 ChartJS.register(ArcElement, BarElement, CategoryScale, LinearScale, LineElement, PointElement, RadialLinearScale, Tooltip, Legend, Filler);
 
-// Configure Chart.js defaults for dark theme
-ChartJS.defaults.color = '#999';
-ChartJS.defaults.borderColor = 'rgba(91, 163, 183, 0.2)';
-ChartJS.defaults.backgroundColor = 'rgba(91, 163, 183, 0.2)';
 ChartJS.defaults.font.family = 'system-ui, -apple-system, sans-serif';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
-
 // Chart color palette
-const CHART_COLORS = ['#8e44ad', '#3498db', '#f1c40f', '#1abc9c', '#34495e', '#95a5a6'];
 const CATEGORY_COLORS = {
   'Work': '#5d7a8c',
   'Meeting': '#8e7a9a',
@@ -25,15 +20,28 @@ const CATEGORY_COLORS = {
   'Recreational': '#d4a574',
   'Meal': '#c77c7c'
 };
+const CATEGORY_COLOR_TOKENS = {
+  Work: '--cobalt',
+  Meeting: '--violet',
+  Personal: '--jade',
+  Recreational: '--citrus',
+  Meal: '--coral',
+};
 
-const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
+const Analytics = ({ statistics, onClose, onWeekChange, weekOffset, theme }) => {
   const [activeTab, setActiveTab] = useState('weekly');
   const [scoreHistory, setScoreHistory] = useState([]);
   const [goals, setGoals] = useState([]);
   const [insights, setInsights] = useState(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingGoals, setLoadingGoals] = useState(false);
   const [loadingInsights, setLoadingInsights] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const [goalsError, setGoalsError] = useState(false);
+  const [insightsError, setInsightsError] = useState(false);
   const [showGoalForm, setShowGoalForm] = useState(false);
+  const [goalToDelete, setGoalToDelete] = useState(null);
+  const [deletingGoal, setDeletingGoal] = useState(false);
   const [newGoal, setNewGoal] = useState({
     type: 'health',
     target_value: 80,
@@ -43,21 +51,31 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
   });
 
   useEffect(() => {
+    ChartJS.defaults.color = theme === 'light' ? '#686570' : '#c7c8d7';
+    ChartJS.defaults.borderColor = theme === 'light' ? '#e5e3df' : '#353a56';
+  }, [theme]);
+
+  useEffect(() => {
     if (activeTab === 'trends') {
       fetchScoreHistory();
       fetchGoals();
-    } else if (activeTab === 'insights') {
+    } else if (activeTab === 'insights' || activeTab === 'recommendations') {
       fetchInsights();
     }
   }, [activeTab]);
 
   const fetchScoreHistory = async () => {
     setLoadingHistory(true);
+    setHistoryError(false);
     try {
       const response = await axios.get(`${API_BASE_URL}/scores/history?days_back=30`);
-      setScoreHistory(response.data.history || []);
+      if (!Array.isArray(response.data.history)) {
+        throw new Error('The score history response was invalid.');
+      }
+      setScoreHistory(response.data.history);
     } catch (error) {
       console.error('Error fetching score history:', error);
+      setHistoryError(true);
       toast.error('Failed to load score history');
     } finally {
       setLoadingHistory(false);
@@ -65,29 +83,44 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
   };
 
   const fetchGoals = async () => {
+    setLoadingGoals(true);
+    setGoalsError(false);
     try {
       const response = await axios.get(`${API_BASE_URL}/goals?active_only=true`);
-      setGoals(response.data.goals || []);
+      if (!Array.isArray(response.data.goals)) {
+        throw new Error('The goals response was invalid.');
+      }
+      setGoals(response.data.goals);
     } catch (error) {
       console.error('Error fetching goals:', error);
+      setGoalsError(true);
+      toast.error('Failed to load goals');
+    } finally {
+      setLoadingGoals(false);
     }
   };
 
   const fetchInsights = async () => {
     setLoadingInsights(true);
+    setInsightsError(false);
     try {
       const response = await axios.get(`${API_BASE_URL}/insights?days_back=30`);
+      if (!response.data || typeof response.data !== 'object') {
+        throw new Error('The insights response was invalid.');
+      }
       setInsights(response.data);
     } catch (error) {
       console.error('Error fetching insights:', error);
+      setInsightsError(true);
       toast.error('Failed to load insights');
     } finally {
       setLoadingInsights(false);
     }
   };
 
-  const handleCreateGoal = async () => {
-    if (!newGoal.title || !newGoal.target_date) {
+  const handleCreateGoal = async (event) => {
+    event.preventDefault();
+    if (!newGoal.title.trim() || !newGoal.target_date) {
       toast.error('Please fill in title and target date');
       return;
     }
@@ -97,21 +130,26 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
       toast.success('Goal created successfully');
       setShowGoalForm(false);
       setNewGoal({ type: 'health', target_value: 80, title: '', target_date: '', description: '' });
-      fetchGoals();
+      await fetchGoals();
     } catch (error) {
       console.error('Error creating goal:', error);
       toast.error('Failed to create goal');
     }
   };
 
-  const handleDeleteGoal = async (goalId) => {
+  const handleDeleteGoal = async () => {
+    if (!goalToDelete || deletingGoal) return;
+    setDeletingGoal(true);
     try {
-      await axios.delete(`${API_BASE_URL}/goals/${goalId}`);
+      await axios.delete(`${API_BASE_URL}/goals/${goalToDelete.id}`);
       toast.success('Goal deleted');
-      fetchGoals();
+      setGoalToDelete(null);
+      await fetchGoals();
     } catch (error) {
       console.error('Error deleting goal:', error);
       toast.error('Failed to delete goal');
+    } finally {
+      setDeletingGoal(false);
     }
   };
 
@@ -119,11 +157,11 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
   const getPieChartConfig = (categoryDurations) => {
     if (!categoryDurations || Object.keys(categoryDurations).length === 0) {
       return {
-        labels: ['No data'],
+        labels: [],
         datasets: [{
-          data: [1],
-          backgroundColor: ['#e0e0e0'],
-          hoverBackgroundColor: ['#e0e0e0']
+          data: [],
+          backgroundColor: [],
+          hoverBackgroundColor: []
         }]
       };
     }
@@ -163,9 +201,9 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
   const getLineChartConfig = (history, scoreType) => {
     if (!history || history.length === 0) {
       return {
-        labels: ['No data'],
+        labels: [],
         datasets: [{
-          data: [0],
+          data: [],
           borderColor: '#5ba3b7',
           backgroundColor: 'rgba(91, 163, 183, 0.1)'
         }]
@@ -213,11 +251,11 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
   const getDonutChartConfig = (priorityDurations) => {
     if (!priorityDurations || Object.keys(priorityDurations).length === 0) {
       return {
-        labels: ['No data'],
+        labels: [],
         datasets: [{
-          data: [1],
-          backgroundColor: ['#e0e0e0'],
-          hoverBackgroundColor: ['#e0e0e0']
+          data: [],
+          backgroundColor: [],
+          hoverBackgroundColor: []
         }]
       };
     }
@@ -259,20 +297,21 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
       "Lunch (12-2pm)",
       "Afternoon (2-5pm)",
       "Evening (5-8pm)",
-      "Night (8-11pm)"
+      "Night (8-11pm)",
+      "Late Night/Early Morning",
     ];
 
     const labels = [];
     const productivity = [];
-    const eventCounts = [];
 
     slotOrder.forEach(slot => {
       if (slots[slot]) {
         labels.push(slot.split('(')[0].trim());
         productivity.push(slots[slot].avg_productivity);
-        eventCounts.push(slots[slot].event_count);
       }
     });
+
+    if (labels.length === 0) return null;
 
     return {
       labels: labels,
@@ -300,42 +339,65 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
     }
   };
 
+  const hasWeeklyEvents = statistics.summary?.total_events > 0;
+  const hasPatternData = Boolean(
+    getTimeRadarConfig()
+    || Object.keys(insights?.day_patterns?.daily_patterns || {}).length > 0
+    || Object.keys(insights?.category_balance?.categories || {}).length > 0
+    || insights?.meeting_patterns?.meeting_count > 0,
+  );
+  const recommendations = Array.isArray(insights?.recommendations)
+    ? insights.recommendations
+    : [];
+
   return (
     <div className="analytics-overlay" onClick={handleOverlayClick}>
-      <div className="analytics-modal">
+      <section className="analytics-modal" role="dialog" aria-modal="true" aria-labelledby="analytics-title">
         <div className="analytics-header">
-          <h3>📊 Analytics Dashboard</h3>
-          <button className="close-button" onClick={onClose}>✕</button>
+          <h3 id="analytics-title">Analytics &amp; insights</h3>
+          <button type="button" className="close-button" onClick={onClose} aria-label="Close analytics">×</button>
         </div>
 
-        {/* Tabs */}
-        <div className="analytics-tabs">
+        <div className="analytics-tabs" role="tablist" aria-label="Analytics sections">
           <button 
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'weekly'}
             className={`analytics-tab ${activeTab === 'weekly' ? 'active' : ''}`}
             onClick={() => setActiveTab('weekly')}
           >
-            📅 Weekly Stats
+            Week
           </button>
           <button 
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'trends'}
             className={`analytics-tab ${activeTab === 'trends' ? 'active' : ''}`}
             onClick={() => setActiveTab('trends')}
           >
-            📈 Trends & Goals
+            Trends &amp; goals
           </button>
           <button 
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'insights'}
             className={`analytics-tab ${activeTab === 'insights' ? 'active' : ''}`}
             onClick={() => setActiveTab('insights')}
           >
-            🔍 Insights
+            Patterns
           </button>
           <button 
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'recommendations'}
             className={`analytics-tab ${activeTab === 'recommendations' ? 'active' : ''}`}
             onClick={() => setActiveTab('recommendations')}
           >
-            💡 Recommendations
+            Recommendations
           </button>
         </div>
 
+        <div className="analytics-content">
         {/* Weekly Stats Tab */}
         {activeTab === 'weekly' && (
           <>
@@ -361,7 +423,9 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                 Next Week →
               </button>
             </div>
-      
+
+            {hasWeeklyEvents ? (
+              <>
             {statistics.summary && (
               <div className="summary-cards">
                 <div className="summary-card">
@@ -384,7 +448,7 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                   <div className="card-icon">📊</div>
                   <div className="card-content">
                     <div className="card-value">{statistics.summary.avg_events_per_day}</div>
-                    <div className="card-label">Avg Events/Day</div>
+                    <div className="card-label">Events per active day</div>
                   </div>
                 </div>
                 
@@ -399,16 +463,16 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                 <div className="summary-card">
                   <div className="card-icon">💼</div>
                   <div className="card-content">
-                    <div className="card-value">{statistics.summary.productive_hours || 0}h</div>
-                    <div className="card-label">Productive Time</div>
+                    <div className="card-value">{statistics.summary.productive_hours}h</div>
+                    <div className="card-label">Work and meeting time</div>
                   </div>
                 </div>
                 
                 <div className="summary-card">
                   <div className="card-icon">☕</div>
                   <div className="card-content">
-                    <div className="card-value">{statistics.summary.rest_hours || 0}h</div>
-                    <div className="card-label">Rest Time</div>
+                    <div className="card-value">{statistics.summary.rest_hours}h</div>
+                    <div className="card-label">Break and meal time</div>
                   </div>
                 </div>
                 
@@ -432,7 +496,7 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
               
               <div className="charts-container">
                 <div className="bar-chart-container">
-                  <h4>📊 Daily Distribution</h4>
+                  <h4>Daily activity</h4>
                   <div className="chart-wrapper">
                     <Bar
                       data={getBarChartConfig(statistics.daily_breakdown)}
@@ -453,38 +517,45 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                 </div>
 
                 <div className="pie-chart-container">
-                  <h4>🎯 Category Breakdown</h4>
+                  <h4>Time by category</h4>
                   <div className="chart-wrapper">
-                    <Pie 
-                      data={getPieChartConfig(statistics.category_durations)}
-                      options={{
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                          legend: { position: 'bottom' }
-                        }
-                      }}
-                    />
+                    {Object.keys(statistics.category_durations || {}).length > 0 ? (
+                      <Pie
+                        data={getPieChartConfig(statistics.category_durations)}
+                        options={{
+                          responsive: true,
+                          maintainAspectRatio: false,
+                          plugins: { legend: { position: 'bottom' } }
+                        }}
+                      />
+                    ) : <p className="chart-empty">No category totals for this week.</p>}
                   </div>
                 </div>
 
                 <div className="donut-chart-container">
-                  <h4>🎨 Priority Distribution</h4>
+                  <h4>Time by priority</h4>
                   <div className="chart-wrapper">
-                    <Doughnut 
-                      data={getDonutChartConfig(statistics.priority_durations)}
-                      options={{
-                        responsive: true,
-                        maintainAspectRatio: false,
-                        plugins: {
-                          legend: { position: 'bottom' }
-                        }
-                      }}
-                    />
+                    {Object.keys(statistics.priority_durations || {}).length > 0 ? (
+                      <Doughnut
+                        data={getDonutChartConfig(statistics.priority_durations)}
+                        options={{
+                          responsive: true,
+                          maintainAspectRatio: false,
+                          plugins: { legend: { position: 'bottom' } }
+                        }}
+                      />
+                    ) : <p className="chart-empty">No priority totals for this week.</p>}
                   </div>
                 </div>
               </div>
             </div>
+              </>
+            ) : (
+              <div className="analytics-empty" role="status">
+                <h4>No scheduled events this week</h4>
+                <p>Weekly totals and patterns appear when your calendar has activity.</p>
+              </div>
+            )}
           </>
         )}
 
@@ -492,83 +563,113 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
         {activeTab === 'trends' && (
           <div className="trends-content">
             <div className="trends-header">
-              <h3>📈 Score History (30 Days)</h3>
-              <button className="refresh-button" onClick={fetchScoreHistory}>
-                🔄 Refresh
+              <h3>Score history · 30 days</h3>
+              <button type="button" className="refresh-button" onClick={fetchScoreHistory}>
+                Refresh
               </button>
             </div>
 
             {loadingHistory ? (
-              <div className="loading-state">Loading trends...</div>
-            ) : (
-              <div className="line-chart-container">
-                <Line
-                  data={getLineChartConfig(scoreHistory, 'both')}
-                  options={{
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    plugins: {
-                      legend: { position: 'top' },
-                      tooltip: { mode: 'index', intersect: false }
-                    },
-                    scales: {
-                      y: { beginAtZero: true, max: 100 }
-                    }
-                  }}
-                />
+              <div className="loading-state" role="status">Loading trends…</div>
+            ) : historyError ? (
+              <div className="analytics-error" role="alert">
+                <p>Score history could not be loaded.</p>
+                <button type="button" className="refresh-button" onClick={fetchScoreHistory}>Try again</button>
               </div>
-            )}
+            ) : scoreHistory.length > 0 ? (
+                <div className="line-chart-container">
+                  <Line
+                    data={getLineChartConfig(scoreHistory, 'both')}
+                    options={{
+                      responsive: true,
+                      maintainAspectRatio: false,
+                      plugins: {
+                        legend: { position: 'top' },
+                        tooltip: { mode: 'index', intersect: false }
+                      },
+                      scales: {
+                        y: { beginAtZero: true, max: 100 }
+                      }
+                    }}
+                  />
+                </div>
+            ) : (
+                <div className="analytics-empty" role="status">
+                  <h4>No score history available</h4>
+                  <p>There are no recorded scores for this period.</p>
+                </div>
+              )}
 
             <div className="goals-section">
               <div className="goals-header">
-                <h3>🎯 Active Goals</h3>
-                <button className="add-goal-button" onClick={() => setShowGoalForm(!showGoalForm)}>
+                <h3>Active goals</h3>
+                <button type="button" className="add-goal-button" onClick={() => setShowGoalForm(!showGoalForm)}>
                   {showGoalForm ? '✕ Cancel' : '+ New Goal'}
                 </button>
               </div>
 
               {showGoalForm && (
-                <div className="goal-form">
+                <form className="goal-form" onSubmit={handleCreateGoal}>
+                  <label htmlFor="goal-title">Goal title</label>
                   <input
+                    id="goal-title"
                     type="text"
-                    placeholder="Goal title"
                     value={newGoal.title}
                     onChange={(e) => setNewGoal({...newGoal, title: e.target.value})}
+                    required
                   />
+                  <label htmlFor="goal-type">Measure</label>
                   <select
+                    id="goal-type"
                     value={newGoal.type}
                     onChange={(e) => setNewGoal({...newGoal, type: e.target.value})}
                   >
                     <option value="health">Health Score</option>
                     <option value="productivity">Productivity Score</option>
                   </select>
+                  <label htmlFor="goal-target">Target value</label>
                   <input
+                    id="goal-target"
                     type="number"
                     min="0"
                     max="100"
-                    placeholder="Target value"
                     value={newGoal.target_value}
-                    onChange={(e) => setNewGoal({...newGoal, target_value: parseInt(e.target.value)})}
+                    onChange={(e) => setNewGoal({
+                      ...newGoal,
+                      target_value: e.target.value === '' ? '' : Number(e.target.value),
+                    })}
+                    required
                   />
+                  <label htmlFor="goal-date">Target date</label>
                   <input
+                    id="goal-date"
                     type="date"
                     value={newGoal.target_date}
                     onChange={(e) => setNewGoal({...newGoal, target_date: e.target.value})}
+                    required
                   />
+                  <label htmlFor="goal-description">Description <span>(optional)</span></label>
                   <textarea
-                    placeholder="Description (optional)"
+                    id="goal-description"
                     value={newGoal.description}
                     onChange={(e) => setNewGoal({...newGoal, description: e.target.value})}
                   />
-                  <button className="create-goal-button" onClick={handleCreateGoal}>
+                  <button type="submit" className="create-goal-button">
                     Create Goal
                   </button>
-                </div>
+                </form>
               )}
 
               <div className="goals-list">
-                {goals.length === 0 ? (
-                  <p className="no-goals">No active goals. Create one to track your progress!</p>
+                {loadingGoals ? (
+                  <p className="no-goals" role="status">Loading goals…</p>
+                ) : goalsError ? (
+                  <div className="analytics-error" role="alert">
+                    <p>Goals could not be loaded.</p>
+                    <button type="button" className="refresh-button" onClick={fetchGoals}>Try again</button>
+                  </div>
+                ) : goals.length === 0 ? (
+                  <p className="no-goals">No active goals.</p>
                 ) : (
                   goals.map(goal => (
                     <div key={goal.id} className="goal-card">
@@ -578,8 +679,13 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                         <p className="goal-date">Due: {new Date(goal.target_date).toLocaleDateString()}</p>
                         {goal.description && <p className="goal-description">{goal.description}</p>}
                       </div>
-                      <button className="delete-goal-button" onClick={() => handleDeleteGoal(goal.id)}>
-                        🗑️
+                      <button
+                        type="button"
+                        className="delete-goal-button"
+                        onClick={() => setGoalToDelete(goal)}
+                        aria-label={`Delete ${goal.title}`}
+                      >
+                        Delete
                       </button>
                     </div>
                   ))
@@ -593,25 +699,34 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
         {activeTab === 'insights' && (
           <div className="insights-content">
             {loadingInsights ? (
-              <div className="loading-state">Analyzing your patterns...</div>
-            ) : insights ? (
+              <div className="loading-state" role="status">Loading patterns…</div>
+            ) : insightsError ? (
+              <div className="analytics-error" role="alert">
+                <p>Patterns could not be loaded.</p>
+                <button type="button" className="refresh-button" onClick={fetchInsights}>Try again</button>
+              </div>
+            ) : hasPatternData ? (
               <>
                 {/* Time Patterns */}
-                {insights.time_patterns && (
+                {insights.time_patterns && (insights.time_patterns.best_time || getTimeRadarConfig()) && (
                   <div className="insight-section">
-                    <h3>⏰ Time Patterns</h3>
-                    {insights.time_patterns.best_time && insights.time_patterns.best_time.score && (
+                    <h3>Priority by time of day</h3>
+                    {insights.time_patterns.best_time?.score != null && (
                       <div className="insight-card highlight">
-                        <div className="insight-icon">🌟</div>
                         <div className="insight-content">
-                          <h4>Peak Productivity Time</h4>
+                          <h4>Highest average priority</h4>
                           <p className="insight-value">{insights.time_patterns.best_time.slot}</p>
-                          <p className="insight-detail">Score: {insights.time_patterns.best_time.score.toFixed(2)} ({insights.time_patterns.best_time.confidence}% confidence)</p>
+                          <p className="insight-detail">
+                            Average priority {insights.time_patterns.best_time.score.toFixed(2)}
+                            {insights.time_patterns.time_slots?.[insights.time_patterns.best_time.slot]?.event_count != null
+                              && ` across ${insights.time_patterns.time_slots[insights.time_patterns.best_time.slot].event_count} events`}
+                          </p>
                         </div>
                       </div>
                     )}
                     {getTimeRadarConfig() && (
                       <div className="radar-chart-container">
+                        <h4>Average priority by time window</h4>
                         <Radar
                           data={getTimeRadarConfig()}
                           options={{
@@ -631,40 +746,18 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                 )}
 
                 {/* Day Patterns */}
-                {insights.day_patterns && insights.day_patterns.best_day && (
+                {insights.day_patterns?.best_days?.length > 0 && (
                   <div className="insight-section">
-                    <h3>📅 Day Patterns</h3>
-                    {insights.day_patterns.best_day && insights.day_patterns.best_day.score && (
-                      <div className="insight-card">
-                        <div className="insight-icon">✨</div>
-                        <div className="insight-content">
-                          <h4>Most Productive Day</h4>
-                          <p className="insight-value">{insights.day_patterns.best_day.day}</p>
-                          <p className="insight-detail">Score: {insights.day_patterns.best_day.score.toFixed(2)}</p>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Category Balance */}
-                {insights.category_balance && insights.category_balance.distribution && (
-                  <div className="insight-section">
-                    <h3>🎯 Category Balance</h3>
-                    <div className="balance-grid">
-                      {Object.entries(insights.category_balance.distribution).map(([category, data]) => (
-                        <div key={category} className="balance-card">
-                          <h4>{category}</h4>
-                          <p className="balance-hours">{data?.total_hours?.toFixed(1) || 0}h</p>
-                          <p className="balance-percentage">{data?.percentage?.toFixed(1) || 0}% of time</p>
-                          <div className="balance-bar">
-                            <div 
-                              className="balance-fill" 
-                              style={{ 
-                                width: `${data?.percentage || 0}%`,
-                                backgroundColor: CATEGORY_COLORS[category] || '#95a5a6'
-                              }}
-                            />
+                    <h3>Highest average priority by day</h3>
+                    <div className="day-pattern-list">
+                      {insights.day_patterns.best_days.map(day => (
+                        <div key={day.day} className="insight-card">
+                          <div className="insight-content">
+                            <h4>{day.day}</h4>
+                            <p className="insight-detail">
+                              Average priority {day.avg_productivity.toFixed(2)}
+                              {day.event_count != null && ` across ${day.event_count} events`}
+                            </p>
                           </div>
                         </div>
                       ))}
@@ -672,33 +765,71 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
                   </div>
                 )}
 
-                {/* Meeting Patterns */}
-                {insights.meeting_patterns && (
+                {/* Category Balance */}
+                {insights.category_balance && Object.keys(insights.category_balance.categories || {}).length > 0 && (
                   <div className="insight-section">
-                    <h3>👥 Meeting Patterns</h3>
+                    <h3>Scheduled time by category</h3>
+                    {insights.category_balance.total_hours != null && (
+                      <p className="category-total">{insights.category_balance.total_hours.toFixed(1)} hours analyzed</p>
+                    )}
+                    <div className="balance-grid">
+                      {Object.entries(insights.category_balance.categories).map(([category, data]) => (
+                        <div key={category} className="balance-card">
+                          <h4>{category}</h4>
+                          {data.hours != null && <p className="balance-hours">{data.hours.toFixed(1)}h</p>}
+                          {data.hours_percentage != null && (
+                            <>
+                              <p className="balance-percentage">{data.hours_percentage.toFixed(1)}% of scheduled time</p>
+                              <div
+                                className="balance-bar"
+                                role="progressbar"
+                                aria-label={`${category} share of scheduled time`}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={Math.min(100, Math.max(0, data.hours_percentage))}
+                              >
+                                <div
+                                  className="balance-fill"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(0, data.hours_percentage))}%`,
+                                    backgroundColor: `var(${CATEGORY_COLOR_TOKENS[category] || '--muted'})`,
+                                  }}
+                                />
+                              </div>
+                            </>
+                          )}
+                          {data.count != null && <p className="balance-percentage">{data.count} events</p>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Meeting Patterns */}
+                {insights.meeting_patterns?.meeting_count > 0 && (
+                  <div className="insight-section">
+                    <h3>Meeting activity</h3>
                     <div className="meeting-stats">
                       <div className="meeting-stat">
                         <span className="stat-label">Total Meetings</span>
-                        <span className="stat-value">{insights.meeting_patterns.total_meetings || 0}</span>
+                        <span className="stat-value">{insights.meeting_patterns.meeting_count}</span>
                       </div>
-                      <div className="meeting-stat">
+                      {insights.meeting_patterns.avg_duration_hours != null && <div className="meeting-stat">
                         <span className="stat-label">Avg Duration</span>
-                        <span className="stat-value">{insights.meeting_patterns.avg_duration || 0} min</span>
-                      </div>
-                      <div className="meeting-stat">
-                        <span className="stat-label">Weekly Average</span>
-                        <span className="stat-value">{insights.meeting_patterns.meetings_per_week?.toFixed(1) || 0}</span>
-                      </div>
+                        <span className="stat-value">{insights.meeting_patterns.avg_duration_hours.toFixed(1)}h</span>
+                      </div>}
+                      {insights.meeting_patterns.avg_per_day != null && <div className="meeting-stat">
+                        <span className="stat-label">Average per day</span>
+                        <span className="stat-value">{insights.meeting_patterns.avg_per_day.toFixed(1)}</span>
+                      </div>}
                     </div>
                   </div>
                 )}
               </>
             ) : (
-              <div className="empty-state">
-                <p>Click "Analyze" to generate personalized insights</p>
-                <button className="refresh-button" onClick={fetchInsights}>
-                  🔍 Analyze Patterns
-                </button>
+              <div className="analytics-empty" role="status">
+                <h4>No patterns available</h4>
+                <p>There is not enough recorded activity to show patterns yet.</p>
               </div>
             )}
           </div>
@@ -707,38 +838,49 @@ const Analytics = ({ statistics, onClose, onWeekChange, weekOffset }) => {
         {/* Recommendations Tab */}
         {activeTab === 'recommendations' && (
           <div className="recommendations-content">
-            {insights?.recommendations ? (
+            {loadingInsights ? (
+              <div className="loading-state" role="status">Loading recommendations…</div>
+            ) : insightsError ? (
+              <div className="analytics-error" role="alert">
+                <p>Recommendations could not be loaded.</p>
+                <button type="button" className="refresh-button" onClick={fetchInsights}>Try again</button>
+              </div>
+            ) : recommendations.length > 0 ? (
               <div className="recommendations-list">
-                {insights.recommendations.map((rec, index) => (
+                {recommendations.map((rec, index) => (
                   <div key={index} className={`recommendation-card ${rec.priority}`}>
-                    <div className="rec-icon">
-                      {rec.priority === 'high' ? '🔴' : rec.priority === 'medium' ? '🟡' : '🟢'}
-                    </div>
                     <div className="rec-content">
                       <h4>{rec.title}</h4>
-                      <p>{rec.message}</p>
-                      {rec.action_items && (
-                        <ul className="action-items">
-                          {rec.action_items.map((item, i) => (
-                            <li key={i}>{item}</li>
-                          ))}
-                        </ul>
-                      )}
+                      {rec.reason && <p>{rec.reason}</p>}
+                      {rec.action && <span className="recommendation-action">Suggested area: {rec.action.replace(/_/g, ' ')}</span>}
                     </div>
                   </div>
                 ))}
               </div>
             ) : (
-              <div className="empty-state">
-                <p>Generate insights first to see personalized recommendations</p>
-                <button className="refresh-button" onClick={() => setActiveTab('insights')}>
-                  Go to Insights
+              <div className="analytics-empty" role="status">
+                <h4>No recommendations available</h4>
+                <p>No recommendations were returned for the recorded activity.</p>
+                <button type="button" className="refresh-button" onClick={() => setActiveTab('insights')}>
+                  View patterns
                 </button>
               </div>
             )}
           </div>
         )}
-      </div>
+        </div>
+      </section>
+      {goalToDelete && (
+        <ConfirmDialog
+          title="Delete goal?"
+          message={`Delete "${goalToDelete.title}"? This cannot be undone.`}
+          onConfirm={handleDeleteGoal}
+          onCancel={() => {
+            if (!deletingGoal) setGoalToDelete(null);
+          }}
+          busy={deletingGoal}
+        />
+      )}
     </div>
   );
 };

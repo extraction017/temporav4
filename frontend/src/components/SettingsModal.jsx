@@ -14,6 +14,8 @@ import FormField from './FormField';
 const SettingsModal = ({
   isOpen,
   preferences,
+  theme,
+  onThemeChange,
   onPreferenceChange,
   onSave,
   onClose
@@ -22,11 +24,46 @@ const SettingsModal = ({
 
   return (
     <div className="settings-overlay" onClick={onClose}>
-      <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>⚙️ Scheduling Preferences</h2>
+      <section
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header className="settings-header">
+          <div>
+            <p className="settings-eyebrow">Tempora</p>
+            <h2 id="settings-title">Preferences</h2>
+          </div>
+          <button type="button" className="settings-close" onClick={onClose} aria-label="Close preferences">×</button>
+        </header>
+
+        <section className="settings-section theme-section" aria-labelledby="theme-heading">
+          <div>
+            <h3 id="theme-heading">Appearance</h3>
+            <p className="settings-description">Choose the look that works best for you.</p>
+          </div>
+          <div className="theme-choice" role="group" aria-label="Color theme">
+            <button
+              type="button"
+              aria-pressed={theme === 'light'}
+              onClick={() => onThemeChange('light')}
+            >
+              Light
+            </button>
+            <button
+              type="button"
+              aria-pressed={theme === 'dark'}
+              onClick={() => onThemeChange('dark')}
+            >
+              Dark
+            </button>
+          </div>
+        </section>
         
         <div className="settings-section">
-          <h3>😴 Sleep Hours</h3>
+          <h3>Sleep hours</h3>
           <p className="settings-description">Events will not be scheduled during these hours</p>
           <div className="settings-row">
             <FormField
@@ -45,7 +82,7 @@ const SettingsModal = ({
         </div>
 
         <div className="settings-section">
-          <h3>💼 Work Hours</h3>
+          <h3>Work hours</h3>
           <p className="settings-description">Preferred hours for scheduling events</p>
           <div className="settings-row">
             <FormField
@@ -64,7 +101,7 @@ const SettingsModal = ({
         </div>
 
         <div className="settings-section">
-          <h3>🕐 Time Rounding</h3>
+          <h3>Time rounding</h3>
           <p className="settings-description">Round event times to nearest interval</p>
           <div className="settings-row">
             <label className="form-label">
@@ -84,10 +121,10 @@ const SettingsModal = ({
         </div>
 
         <div className="settings-buttons">
-          <button className="btn-primary" onClick={onSave}>💾 Save Preferences</button>
-          <button className="btn-secondary" onClick={onClose}>❌ Cancel</button>
+          <button type="button" className="btn-primary" onClick={onSave}>Save preferences</button>
+          <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
         </div>
-      </div>
+      </section>
     </div>
   );
 };

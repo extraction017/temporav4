@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS events (
     
     -- Recurring event fields (NULL for non-recurring)
     parent_id INTEGER,          -- Links recurring_instance to parent recurring event
+    series_id TEXT,             -- Groups independently deletable recurring occurrences
     duration INTEGER,           -- Duration in minutes (for recurring/floating)
     frequency INTEGER,          -- Frequency in days (for recurring)
     
@@ -41,6 +42,8 @@ CREATE INDEX IF NOT EXISTS idx_time_range ON events(start_time, end_time);
 
 -- Type index for filtering recurring/floating events
 CREATE INDEX IF NOT EXISTS idx_type ON events(type);
+CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
+    WHERE series_id IS NOT NULL;
 
 -- Search indexes for event search functionality
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);
@@ -182,3 +185,10 @@ CREATE TABLE IF NOT EXISTS event_templates (
 
 CREATE INDEX IF NOT EXISTS idx_templates_user ON event_templates(user_id);
 CREATE INDEX IF NOT EXISTS idx_templates_name ON event_templates(name);
+
+-- A preview is an explicit, one-time approval boundary for scheduled moves.
+CREATE TABLE IF NOT EXISTS planning_previews (
+    plan_id TEXT PRIMARY KEY,
+    snapshot_id TEXT NOT NULL,
+    moves_json TEXT NOT NULL
+);

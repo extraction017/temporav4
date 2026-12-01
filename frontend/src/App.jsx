@@ -1,20 +1,24 @@
-import React from "react";
-import "./App.css";
-import Calendar from "./Calendar.jsx";
-import Weather from "./Weather.jsx";
-import Clock from "./Clock.jsx";
-import logo from "/tempora_logo.jpg";
+import React, { useLayoutEffect, useState } from 'react';
+import './App.css';
+import Calendar from './Calendar.jsx';
 
 function App() {
+  const [theme, setTheme] = useState(() => (
+    localStorage.getItem('tempora-theme') === 'light' ? 'light' : 'dark'
+  ));
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('tempora-theme', theme);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute(
+      'content',
+      theme === 'light' ? '#f7f6f2' : '#0f1327',
+    );
+  }, [theme]);
+
   return (
-    <div className="App">
-      <header className="App-header">
-        <img src={logo} alt="Tempora Logo" className="app-logo" />
-        <h1>Tempora</h1>
-        <Clock />
-        <Weather />
-      </header>
-      <Calendar />
+    <div className="App" data-theme={theme}>
+      <Calendar theme={theme} onThemeChange={setTheme} />
     </div>
   );
 }

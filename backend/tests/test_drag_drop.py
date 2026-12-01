@@ -8,19 +8,7 @@ from database import db
 
 class TestDragAndDrop:
     """Test event drag-and-drop validation"""
-    
-    @classmethod
-    def setup_class(cls):
-        """Initialize database once before all tests"""
-        db.init_db()
-    
-    def setup_method(self):
-        """Clear database before each test"""
-        with db.get_connection() as conn:
-            conn.execute("DELETE FROM events")
-            conn.execute("DELETE FROM event_history")
-            conn.commit()
-    
+
     def test_drag_unlocked_event_no_conflict(self):
         """Test dragging an unlocked event to a free slot"""
         # Create an event

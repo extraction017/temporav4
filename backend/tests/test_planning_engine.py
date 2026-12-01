@@ -1,0 +1,330 @@
+from contextvars import copy_context
+from datetime import datetime, timedelta
+from threading import Event, Thread
+
+from app import app
+from database import db
+
+
+def _next_workday():
+    return datetime.now().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ) + timedelta(days=1)
+
+
+def _add_anchor(
+    day, start_hour=12, start_minute=0, duration_minutes=60, locked=False
+):
+    start = day.replace(hour=start_hour, minute=start_minute)
+    return db.create_event({
+        "title": "Fixed meeting",
+        "type": "event",
+        "category": "Meeting",
+        "priority": "high",
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=duration_minutes)).isoformat(),
+        "locked": locked,
+    })
+
+
+def _add_task(
+    day, title="Proposal", locked=False, deadline_hour=17, duration=60,
+    start_hour=10,
+):
+    start = day.replace(hour=start_hour)
+    return db.create_event({
+        "title": title,
+        "type": "floating",
+        "category": "Work",
+        "priority": "high",
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=duration)).isoformat(),
+        "locked": locked,
+        "duration": duration,
+        "earliest_start": day.replace(hour=9).isoformat(),
+        "deadline": day.replace(hour=deadline_hour).isoformat(),
+        "preferred_time": {"enabled": False},
+    })
+
+
+def _move_work_hours_to_noon():
+    preferences = db.get_user_preferences()
+    preferences["work_start"] = "12:00"
+    db.update_user_preferences(preferences)
+
+
+def _preview(client):
+    response = client.post("/planning/preview", json={"horizon_days": 3})
+    assert response.status_code == 200
+    return response.get_json()
+
+
+def test_preview_apply_and_repeated_apply_are_stale_safe():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    anchor = _add_anchor(day, locked=True)
+    task = _add_task(day)
+    client = app.test_client()
+
+    preview = _preview(client)
+
+    assert preview["task_count"] == 1
+    assert preview["infeasible"] == []
+    assert len(preview["moves"]) == 1
+    repeated_preview = _preview(client)
+    assert repeated_preview["plan_id"] == preview["plan_id"]
+    move = preview["moves"][0]
+    assert move["new_start"] != move["old_start"]
+    moved_start = datetime.fromisoformat(move["new_start"])
+    moved_end = datetime.fromisoformat(move["new_end"])
+    assert moved_end - moved_start == timedelta(minutes=task["duration"])
+    assert moved_start.date() == day.date()
+    assert not (
+        moved_start < datetime.fromisoformat(anchor["end"])
+        and moved_end > datetime.fromisoformat(anchor["start"])
+    )
+
+    result = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+    assert result.status_code == 200
+    assert result.get_json()["applied"] == 1
+    updated = db.get_event_by_id(task["id"])
+    assert updated["start"] == move["new_start"]
+    assert updated["end"] == move["new_end"]
+
+    repeated = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+    assert repeated.status_code == 409
+    assert repeated.get_json()["applied"] == 0
+
+    undone = client.post("/undo")
+    assert undone.status_code == 200
+    assert undone.get_json()["operation"] == "optimize"
+    restored = db.get_event_by_id(task["id"])
+    assert restored["start"] == task["start"]
+    assert restored["end"] == task["end"]
+
+
+def test_conflicting_and_infeasible_moves_roll_back_as_one_transaction():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    anchor = _add_anchor(day)
+    first = _add_task(day, "First task")
+    second = _add_task(day, "Second task", start_hour=11)
+    client = app.test_client()
+    preview = _preview(client)
+    assert len(preview["moves"]) == 2
+
+    overlapping = [dict(move) for move in preview["moves"]]
+    overlapping[1]["new_start"] = overlapping[0]["new_start"]
+    overlapping[1]["new_end"] = overlapping[0]["new_end"]
+    conflict = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": overlapping},
+    )
+    assert conflict.status_code == 409
+    assert set(conflict.get_json()["rejected"]) == {first["id"], second["id"]}
+
+    overdue = [dict(move) for move in preview["moves"]]
+    overdue[1]["new_start"] = day.replace(hour=16, minute=30).isoformat()
+    overdue[1]["new_end"] = day.replace(hour=17, minute=30).isoformat()
+    deadline_conflict = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": overdue},
+    )
+    assert deadline_conflict.status_code == 409
+    assert second["id"] in deadline_conflict.get_json()["rejected"]
+
+    assert db.get_event_by_id(first["id"])["start"] == first["start"]
+    assert db.get_event_by_id(second["id"])["start"] == second["start"]
+    assert db.get_event_by_id(anchor["id"])["start"] == anchor["start"]
+
+
+def test_stale_preview_is_rejected_after_task_or_anchor_changes():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    _add_anchor(day)
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    db.update_event(task["id"], {"title": "Changed after preview"})
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert response.status_code == 409
+    assert "stale" in response.get_json()["error"]
+    changed = db.get_event_by_id(task["id"])
+    assert changed["start"] == task["start"]
+    assert changed["title"] == "Changed after preview"
+
+
+def test_apply_rejects_preview_after_a_concurrent_database_change():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    started = Event()
+    result = {}
+
+    def apply_preview():
+        started.set()
+        with app.test_client() as concurrent_client:
+            result["response"] = concurrent_client.post(
+                "/planning/apply",
+                json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+            )
+
+    worker = Thread(target=copy_context().run, args=(apply_preview,))
+    with db.get_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            "UPDATE events SET title = ?, updated_at = ? WHERE id = ?",
+            (
+                "Concurrent change",
+                datetime.now().isoformat(timespec="microseconds"),
+                task["id"],
+            ),
+        )
+        worker.start()
+        assert started.wait(timeout=5)
+
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    response = result["response"]
+
+    assert response.status_code == 409
+    assert "stale" in response.get_json()["error"]
+    changed = db.get_event_by_id(task["id"])
+    assert changed["title"] == "Concurrent change"
+    assert changed["start"] == task["start"]
+
+
+def test_apply_rejects_valid_but_unpreviewed_schedule_changes():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day)
+    client = app.test_client()
+    preview = _preview(client)
+    altered_moves = [dict(move) for move in preview["moves"]]
+    altered_moves[0]["new_start"] = day.replace(hour=16).isoformat()
+    altered_moves[0]["new_end"] = day.replace(hour=17).isoformat()
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": altered_moves},
+    )
+
+    assert response.status_code == 409
+    assert "modified" in response.get_json()["error"]
+    assert db.get_event_by_id(task["id"])["start"] == task["start"]
+
+
+def test_apply_rolls_back_all_moves_when_a_database_write_fails():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    first = _add_task(day, "First task")
+    second = _add_task(day, "Second task", start_hour=11)
+    client = app.test_client()
+    preview = _preview(client)
+    assert len(preview["moves"]) == 2
+    with db.get_connection() as connection:
+        connection.execute(
+            f"""
+            CREATE TRIGGER reject_second_schedule_move
+            BEFORE UPDATE OF start_time ON events
+            WHEN OLD.id = {second['id']}
+            BEGIN
+                SELECT RAISE(ABORT, 'injected schedule write failure');
+            END
+            """
+        )
+
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": preview["moves"]},
+    )
+
+    assert response.status_code == 500
+    assert db.get_event_by_id(first["id"])["start"] == first["start"]
+    assert db.get_event_by_id(second["id"])["start"] == second["start"]
+    with db.get_connection() as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM event_history"
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM planning_previews WHERE plan_id = ?",
+            (preview["plan_id"],),
+        ).fetchone()[0] == 1
+
+
+def test_locked_floating_tasks_are_not_planned_or_movable():
+    day = _next_workday()
+    _move_work_hours_to_noon()
+    task = _add_task(day, locked=True)
+    client = app.test_client()
+    preview = _preview(client)
+
+    assert preview["task_count"] == 0
+    assert preview["moves"] == []
+    move = {
+        "id": task["id"],
+        "old_start": task["start"],
+        "old_end": task["end"],
+        "new_start": day.replace(hour=12).isoformat(),
+        "new_end": day.replace(hour=13).isoformat(),
+    }
+    response = client.post(
+        "/planning/apply",
+        json={"plan_id": preview["plan_id"], "moves": [move]},
+    )
+    assert response.status_code == 409
+    assert task["id"] in response.get_json()["rejected"]
+    assert db.get_event_by_id(task["id"])["start"] == task["start"]
+
+
+def test_infeasible_task_is_reported_when_its_deadline_window_is_full():
+    day = _next_workday()
+    start = day.replace(hour=9)
+    while start < day.replace(hour=18):
+        _add_anchor(
+            day, start.hour, start.minute, duration_minutes=30
+        )
+        start += timedelta(minutes=30)
+    task = _add_task(day, deadline_hour=18, duration=120, start_hour=7)
+    client = app.test_client()
+
+    preview = client.post("/planning/preview", json={"horizon_days": 2})
+
+    assert preview.status_code == 200
+    result = preview.get_json()
+    assert result["moves"] == []
+    assert result["infeasible"] == [{
+        "id": task["id"],
+        "title": task["title"],
+        "reason": "No available work-time slot before its deadline",
+    }]
+
+
+def test_planning_routes_reject_invalid_request_shapes():
+    client = app.test_client()
+
+    assert client.post("/planning/preview", json={"horizon_days": "2"}).status_code == 400
+    assert client.post("/planning/apply", json=[]).status_code == 400
+    assert client.post("/planning/apply", json={"moves": []}).status_code == 400
+
+
+def test_datetime_parser_preserves_instants_as_local_wall_time():
+    from utils.datetime_utils import parse_datetime
+
+    timestamp = "2026-03-29T01:30:00+02:00"
+    expected = datetime.fromisoformat(timestamp).astimezone().replace(tzinfo=None)
+
+    assert parse_datetime(timestamp) == expected
