@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app import app
 from database import DB_FILE, db
+from personalization import utc_stamp
 from planning_engine import plan_tasks
 
 
@@ -132,6 +133,22 @@ def seed_split_work():
         )
 
 
+def seed_personalized():
+    seed_split_work()
+    with db.get_connection() as conn:
+        conn.execute("UPDATE personalization SET enabled = 1 WHERE id = 1")
+        for index in range(1800):
+            at = utc_stamp(NOW - timedelta(days=1 + (index % 360)))
+            task = conn.execute(
+                """INSERT INTO tasks (title, duration, original_duration, category, actual_duration, status, completed_at)
+                   VALUES (?, 60, 60, 'Personal', ?, 'completed', ?)""",
+                (f"Earlier task {index}", 60 + index % 20, at),
+            ).lastrowid
+            choice = {"at": at, "category": "Personal", "chosen": "afternoon", "other": "morning"}
+            conn.execute("INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'update', ?)",
+                         (task, json.dumps({"time_choice": choice})))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
@@ -154,7 +171,9 @@ def main():
         ("Broad 30 days, primary only", seed_broad, 30, False),
         ("Broad 30 days, with alternative", seed_broad, 30, True),
         ("Fragmented week with split tasks", seed_split_work, 7, True),
+        ("Fragmented week with 3600 observations", seed_personalized, 7, True),
     ]
+    split_metrics = None
     for label, seed_case, horizon, alternatives in cases:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "preview.sqlite3"
@@ -168,6 +187,16 @@ def main():
                 seed_case()
                 samples = []
                 fingerprints = set()
+                if seed_case is seed_personalized:
+                    with patch("routes.personalization_routes.schedule_now", return_value=NOW):
+                        for _ in range(args.repeats):
+                            begin = perf_counter()
+                            profile = client.get("/personalization").get_json()
+                            samples.append(perf_counter() - begin)
+                            if profile["duration_reports"] != 1800 or profile["time_choices"] != 1800:
+                                raise RuntimeError("The personalization benchmark has the wrong evidence")
+                    print(f"Profile with 3600 observations: {median(samples) * 1000:8.1f} ms median", flush=True)
+                    samples.clear()
                 with (
                     patch("planning_engine.schedule_now", return_value=NOW),
                     patch("routes.planning_routes.plan_tasks", partial(plan_tasks, include_alternatives=alternatives)),
@@ -204,6 +233,10 @@ def main():
                     raise RuntimeError("The same schedule produced different previews")
                 fingerprint = fingerprints.pop()
                 metrics = result["metrics"]
+                if seed_case is seed_split_work:
+                    split_metrics = metrics
+                if seed_case is seed_personalized and metrics != split_metrics:
+                    raise RuntimeError("Personalization changed the fragmented schedule's fit or stability")
                 print(f"{label}: "
                       f"{median(samples) * 1000:8.1f} ms median, "
                       f"{metrics['scheduled_tasks']} scheduled ({metrics['scheduled_minutes']} min), "

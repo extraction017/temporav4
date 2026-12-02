@@ -97,8 +97,8 @@ def prepare_options(tasks, horizon_end):
         rank = deadline_points.get(item.deadline, 0)
         due_days = ((high << width) + 1) << day_shifts[item.deadline.astimezone(zone).date()] if rank else 0
         base = Score(due_days, 1, high, int(priority == "medium"), deadline_rank=rank, minutes=item.duration)
-        preferred = base._replace(preferred=1)
         window = _preferred_window(item.task.get("preferred_time"))
+        preferred = base._replace(preferred=1)
         item.chronological = item.old is None and window is None and not item.groups
         key = (id(item.placements), id(item.groups), base, window)
         if item.old is None and key in shared:
@@ -121,8 +121,8 @@ def prepare_options(tasks, horizon_end):
             for block in blocks:
                 offset, length = _coordinates(block, points)
                 mask |= ((1 << length) - 1) << offset
-            matches = int(bool(window) and all(matches_preferred_time(block.start, window) for block in blocks))
-            score = base._replace(fragments=1 - len(blocks), preferred=matches)
+            score = preferred if window and all(matches_preferred_time(block.start, window) for block in blocks) else base
+            score = score._replace(fragments=1 - len(blocks))
             options.append(Option(blocks[0], score, 0, 0, blocks, mask))
         if item.old or window or item.groups:
             options.sort(key=lambda option: option.score, reverse=True)
@@ -140,7 +140,9 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     """Find a feasible incumbent, then improve it within a deterministic evaluation budget."""
     scarce_first = sorted(tasks, key=lambda item: (len(item.options), PRIORITY[item.task["priority"]]))
     priority_first = sorted(scarce_first, key=lambda item: PRIORITY[item.task["priority"]])
-    due_first = sorted(scarce_first, key=lambda item: -item.options[0].score.due_days if item.options else 0)
+    due_first = sorted(scarce_first, key=lambda item: (
+        -item.options[0].score.due_days, -item.options[0].score.preferred,
+    ) if item.options else (0, 0))
     existing_first = sorted(scarce_first, key=lambda item: item.old is None)
     held = [item for item in existing_first if item.retained_mask]
     reserved = {}
@@ -213,10 +215,12 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     ordered = scarce_first
     bounds = [ZERO] * (len(ordered) + 1)
     for index in range(len(ordered) - 1, -1, -1):
-        options = ordered[index].options
+        item = ordered[index]
+        options = item.options
         upper = options[0].score._replace(
             day_changes=0, moves=0, movement_seconds=0, fragments=0,
-            preferred=max(option.score.preferred for option in options),
+            preferred=int(bool(_preferred_window(item.task.get("preferred_time")))
+                          and any(option.score.preferred for option in options)),
         ) if options else ZERO
         bounds[index] = _add(bounds[index + 1], upper)
     selected = {}

@@ -38,6 +38,7 @@ function TaskWork({ task, mutate, busy, onLocate }) {
   const [report, setReport] = useState(null);
   const [start, setStart] = useState('');
   const [minutes, setMinutes] = useState('');
+  const [totalActual, setTotalActual] = useState(task.actual_duration ?? '');
   const [error, setError] = useState('');
   const submit = async (path, method, data, reset) => {
     setError('');
@@ -45,7 +46,7 @@ function TaskWork({ task, mutate, busy, onLocate }) {
       await mutate(path, method, data);
       reset?.();
     } catch (failure) {
-      setError(failure.response?.data?.error || 'Could not save this work block.');
+      setError(failure.response?.data?.error || 'Could not save the work details.');
     }
   };
   const now = getCurrentDateTime();
@@ -113,6 +114,22 @@ function TaskWork({ task, mutate, busy, onLocate }) {
         <button type="submit" className="primary-button" disabled={busy}>Schedule block</button>
       </form>
     </details>}
+    {task.status !== 'cancelled' && <details className="details-fields">
+      <summary>{task.status === 'open' ? 'Complete with effort report' : 'Edit total effort'}</summary>
+      <form onSubmit={event => {
+        event.preventDefault();
+        const path = `/tasks/${task.id}`;
+        const data = { actual_duration: totalActual === '' ? null : Number(totalActual) };
+        if (task.status === 'open') void submit(`${path}/complete`, 'post', data);
+        else void submit(`${path}/actual-effort`, 'put', data);
+      }}>
+        <FormField label="Total actual minutes" type="number" min={1} value={totalActual}
+          onChange={event => setTotalActual(event.target.value)} />
+        <button type="submit" className="primary-button" disabled={busy}>
+          {task.status === 'open' ? 'Complete task' : 'Save total effort'}
+        </button>
+      </form>
+    </details>}
     {error && <p className="work-error" role="alert">{error}</p>}
   </section>;
 }
@@ -128,6 +145,18 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate }) {
     preferred_time: task.preferred_time || { enabled: false, start: '09:00', end: '12:00' },
   });
   const [error, setError] = useState('');
+  const [recommended, setRecommended] = useState(null);
+  const taskId = task.id;
+  const taskStatus = task.status;
+  useEffect(() => {
+    if (!taskId || taskStatus !== 'open') return;
+    const request = new AbortController();
+    api(`/tasks/${taskId}`, 'get', undefined, request.signal).then(result => setRecommended(result.recommended_duration))
+      .catch(failure => {
+        if (!axios.isCancel(failure)) toast.error('Could not check the suggested duration.');
+      });
+    return () => request.abort();
+  }, [taskId, taskStatus]);
   const field = event => setDraft({ ...draft, [event.target.name]: event.target.value });
   const preference = (key, value) => setDraft({
     ...draft, preferred_time: { ...draft.preferred_time, [key]: value },
@@ -171,6 +200,10 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate }) {
           <FormField label="Category" type="select" name="category" value={draft.category} onChange={field} options={CATEGORY_OPTIONS} />
           <FormField label="Priority" type="select" name="priority" value={draft.priority} onChange={field} options={PRIORITY_OPTIONS} />
         </div>
+        {recommended && task.status === 'open' && draft.category === task.category && Number(draft.duration) !== recommended &&
+          <button type="button" className="quiet-button" onClick={() => setDraft({ ...draft, duration: recommended })}>
+            Use suggested estimate of {minutesLabel(recommended)}
+          </button>}
         <details className="details-fields">
           <summary>Scheduling options</summary>
           <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={draft.earliest_start} onChange={field} />

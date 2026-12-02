@@ -149,6 +149,7 @@ class DatabaseManager:
                 before_schema += """
                     ALTER TABLE task_history RENAME TO old_task_history;
                     DROP INDEX IF EXISTS idx_task_history_task;
+                    DROP INDEX IF EXISTS idx_task_history_time_choice;
                 """
                 after_schema = """
                     INSERT INTO task_history

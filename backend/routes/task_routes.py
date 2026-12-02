@@ -4,7 +4,7 @@ from flask import Blueprint, jsonify, request
 from database import EventConflictError, LockedEventError
 from utils.scheduling_validation import positive_integer, validate_metadata
 from task_service import (
-    create_task, delete_task, get_task, list_tasks, report_work, schedule_task,
+    correct_actual_effort, create_task, delete_task, get_task, list_tasks, report_work, schedule_task,
     transition_task, unschedule_task, update_task,
 )
 
@@ -85,6 +85,21 @@ def complete_task(task_id):
         if actual is not None:
             actual = positive_integer(actual, "actual_duration")
         task = transition_task(task_id, "completed", actual)
+        return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+
+
+@tasks_bp.route("/tasks/<int:task_id>/actual-effort", methods=["PUT"])
+def correct_task_effort(task_id):
+    data = json_object()
+    if data.keys() != {"actual_duration"}:
+        return jsonify({"error": "Supply the actual duration or null"}), 400
+    try:
+        actual = data["actual_duration"]
+        if actual is not None:
+            actual = positive_integer(actual, "actual_duration")
+        task = correct_actual_effort(task_id, actual)
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
     except ValueError as error:
         return jsonify({"error": str(error)}), 400

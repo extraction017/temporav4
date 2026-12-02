@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, db
+from personalization import derive_profile, read_observations
 from utils.datetime_utils import (
     allocation_endpoint,
     get_schedule_timezone,
@@ -13,7 +14,9 @@ from utils.datetime_utils import (
 )
 from scheduling.availability import WeeklyAvailability, interval_minutes
 from scheduling.capacity import PlanningCapacity, deadline_capacity
-from scheduling.core import Placement, ScheduleIntervals, _preferred_window, candidate_placements, task_time_bounds
+from scheduling.core import (
+    Placement, ScheduleIntervals, _preferred_window, candidate_placements, matches_preferred_time, task_time_bounds,
+)
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
 from scheduling.splitting import split_groups
 from task_service import (
@@ -75,9 +78,10 @@ def _read_schedule(conn):
     return events, db._preferences(conn, versioned=True)
 
 
-def _plan_id(events, preferences):
+def _plan_id(events, preferences, learning_revision, preferred_periods):
     snapshot = json.dumps(
-        {"events": events, "preferences": preferences},
+        {"events": events, "preferences": preferences, "learning_revision": learning_revision,
+         "preferred_periods": preferred_periods},
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -268,7 +272,7 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
 
 
 def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
-                  *, pinned=False, comparison_only=False):
+                  *, pinned=False, comparison_only=False, personalized=None):
     now_utc = _schedule_instant(now)
     short_tasks = {
         task_id for risk in risks if risk["additional_minutes_lower_bound"] > 0
@@ -315,6 +319,12 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
                 code, reason = "unique_start", "Only one start fits this task's time window."
             if has_preference and not selected.score.preferred:
                 code, reason = "outside_preferred_time", "Fits the hard time limits, outside the preferred start window."
+            if personalized and (learned := personalized.get(task["id"])):
+                explanation = f"Matches {learned['count']} previous choices for {learned['period']} work."
+                if reason:
+                    reason = f"{reason} {explanation}"
+                else:
+                    code, reason = "learned_time", explanation
             allocations.extend({
                 **details, "new_start": block.start.isoformat(), "new_end": block.end.isoformat(),
                 "code": code, "reason": reason,
@@ -367,14 +377,44 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     }
 
 
-def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True):
+def _prefer_learned_times(tasks, chosen, periods):
+    occupied = 0
+    tasks_with_preferred_periods = []
+    for item in tasks:
+        task = item.task
+        option = chosen.get(task["id"])
+        occupied |= option.mask if option else item.retained_mask
+        if option and task.get("_unscheduled") and not _preferred_window(task.get("preferred_time")):
+            if learned := periods.get(task.get("category")):
+                tasks_with_preferred_periods.append((item, option, learned))
+
+    personalized = {}
+    for item, original, learned in tasks_with_preferred_periods:
+        window = _preferred_window(learned["window"])
+        if all(matches_preferred_time(block.start, window) for block in original.blocks):
+            continue
+        reserved = occupied ^ original.mask
+        for option in item.options:
+            if (option.score == original.score and not option.mask & reserved
+                    and all(matches_preferred_time(block.start, window) for block in option.blocks)):
+                task_id = item.task["id"]
+                chosen[task_id] = option
+                occupied = reserved | option.mask
+                personalized[task_id] = learned
+                break
+    return personalized
+
+
+def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True,
+                *, preferred_periods=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
     tasks, capacity = _planning_inputs(events, preferences, now, horizon_end)
     prepare_options(tasks, horizon_end)
     risks = deadline_capacity(tasks, capacity, horizon_end)
     chosen, exhausted = optimize(tasks, limit=search_limit)
-    result = _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end)
+    personalized = _prefer_learned_times(tasks, chosen, preferred_periods) if preferred_periods else None
+    result = _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end, personalized=personalized)
     alternatives = []
     if include_alternatives and result["moves"]:
         has_valid_move = any(item.can_keep and (option := chosen.get(item.task["id"]))
@@ -388,7 +428,9 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
             if other.keys() != chosen.keys() and any(
                 item.task["id"] in other and other[item.task["id"]].placement != item.old for item in tasks
             ):
-                alternative = _plan_details(tasks, capacity, risks, other, limited, now, horizon_end, pinned=True)
+                personalized = _prefer_learned_times(tasks, other, preferred_periods) if preferred_periods else None
+                alternative = _plan_details(tasks, capacity, risks, other, limited, now, horizon_end, pinned=True,
+                                            personalized=personalized)
                 if alternative["metrics"]["changed_allocations"] < result["metrics"]["changed_allocations"]:
                     alternatives.append({**alternative, "label": "Fewer moves"})
         if not alternatives:
@@ -415,8 +457,12 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True):
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
-    result = _build_plan(events, preferences, horizon_days, now, include_alternatives=include_alternatives)
-    snapshot_id = _plan_id(events, preferences)
+        observations = read_observations(conn)
+    profile = derive_profile(observations, now)
+    preferred_periods = profile["preferred_periods"]
+    result = _build_plan(events, preferences, horizon_days, now, include_alternatives=include_alternatives,
+                         preferred_periods=preferred_periods)
+    snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods)
     horizon_end = result["horizon_end"]
     pending = []
     for plan in [result, *result["alternatives"]]:
@@ -432,7 +478,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True):
         with db.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current_events, current_preferences = _read_schedule(conn)
-            if _plan_id(current_events, current_preferences) == snapshot_id:
+            if _plan_id(current_events, current_preferences, read_observations(conn)[-1], preferred_periods) == snapshot_id:
                 conn.execute("DELETE FROM planning_previews WHERE snapshot_id != ?", (snapshot_id,))
                 conn.executemany(
                     "INSERT OR REPLACE INTO planning_previews (plan_id, snapshot_id, moves_json) VALUES (?, ?, ?)",
@@ -543,7 +589,9 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             "SELECT snapshot_id, moves_json FROM planning_previews WHERE plan_id = ?",
             (plan_id,),
         ).fetchone()
-        snapshot_id = _plan_id(events, preferences)
+        observations = read_observations(conn)
+        preferred_periods = derive_profile(observations, now)["preferred_periods"]
+        snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods)
         if not preview or preview["snapshot_id"] != snapshot_id:
             raise PlanRejected("The preview is stale; create a new preview", [
                 move.get("id") for move in moves

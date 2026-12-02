@@ -2,6 +2,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 root = Path(__file__).resolve().parents[2]
@@ -58,6 +59,34 @@ create_task(
     deadline=date.replace(hour=11, minute=15).isoformat(),
 )
 
+def learn_from_history():
+    response = client.put("/personalization", json={"enabled": True})
+    if response.status_code != 200:
+        raise RuntimeError(response.get_json())
+    day = schedule_now().replace(hour=8, minute=0, second=0, microsecond=0)
+    for index in range(3):
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        with patch("task_service.schedule_now", return_value=day):
+            work = create_task(title=f"Earlier design session {index + 1}")
+            result = client.post(f"/tasks/{work}/schedule", json={"start": day.replace(hour=10).isoformat()})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            event = result.get_json()["allocations"][0]["id"]
+            result = client.put(f"/events/{event}", json={"start": day.replace(hour=14).isoformat(),
+                                                         "end": day.replace(hour=15).isoformat()})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            result = client.post(f"/tasks/{work}/complete", json={"actual_duration": 95})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+    response = client.put("/personalization", json={"enabled": False})
+    if response.status_code != 200:
+        raise RuntimeError(response.get_json())
+
+
+learn_from_history()
 server = make_server("127.0.0.1", 0, app, threaded=True)
 print(f"READY {server.server_port}", flush=True)
 server.serve_forever()

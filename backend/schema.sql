@@ -94,6 +94,10 @@ CREATE TABLE IF NOT EXISTS task_history (
     timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_task_history_time_choice ON task_history(json_extract(snapshot, '$.time_choice.at'))
+    WHERE undone_at IS NULL AND json_extract(snapshot, '$.time_choice.at') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_effort ON tasks(completed_at)
+    WHERE status = 'completed' AND actual_duration IS NOT NULL AND original_duration IS NOT NULL;
 
 -- Event history table for undo functionality
 CREATE TABLE IF NOT EXISTS event_history (
@@ -137,6 +141,14 @@ CREATE TABLE IF NOT EXISTS scheduling_preferences (
 );
 
 INSERT OR IGNORE INTO scheduling_preferences (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS personalization (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+    reset_at TEXT
+);
+
+INSERT OR IGNORE INTO personalization (id) VALUES (1);
 
 -- Score history table for tracking trends over time
 CREATE TABLE IF NOT EXISTS score_history (

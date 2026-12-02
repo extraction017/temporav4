@@ -267,5 +267,54 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   const prepared = await task('Fragmented preparation');
   assert.equal(prepared.allocations.length, 2);
   assert.equal(prepared.unallocated_minutes, 0);
+
+  await button('Preferences').click();
+  const personalization = settings.getByRole('checkbox', { name: 'Use past effort reports and time choices' });
+  await personalization.check();
+  await settings.getByText('3 effort reports · 3 time choices').waitFor();
+  await settings.getByText('Work · afternoon · 3 choices').waitFor();
+  await button('Cancel', settings).click();
+
+  blockDay.setUTCDate(blockDay.getUTCDate() + 1);
+  while ([0, 6].includes(blockDay.getUTCDay())) blockDay.setUTCDate(blockDay.getUTCDate() + 1);
+  const personalizedDay = blockDay.toISOString().slice(0, 10);
+  const createdReport = await page.request.post(`${origin}/api/tasks`, { data: {
+    title: 'Follow-up design', category: 'Work', duration: 60,
+    earliest_start: `${personalizedDay}T09:00`, deadline: `${personalizedDay}T17:00`,
+  } });
+  assert.equal(createdReport.status(), 201);
+  const followupId = (await createdReport.json()).id;
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Follow-up design', lane).click();
+  const recommended = taskDialog.getByRole('button', { name: /^Use suggested estimate/ });
+  await recommended.click();
+  assert.ok(Number(await taskDialog.getByLabel('Duration (minutes)').inputValue()) > 60);
+  await button('Save task', taskDialog).click();
+  await taskDialog.waitFor({ state: 'hidden' });
+  await button('Plan').click();
+  const [personalized] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const placement = (await personalized.json()).new_allocations.find(block => block.task_id === followupId);
+  assert.ok(placement.new_start.slice(11, 16) >= '12:00' && placement.new_start.slice(11, 16) < '17:00');
+  await review.getByText('Matches 3 previous choices for afternoon work.').waitFor();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-plan-dark.png') });
+  await button('Apply plan', review).click();
+  await lane.waitFor();
+  await button('Follow-up design', lane).click();
+  await taskDialog.getByText('Complete with effort report').click();
+  await taskDialog.getByLabel('Total actual minutes').fill('94');
+  const [effortReport] = await Promise.all([post(`/tasks/${followupId}/complete`), button('Complete task', taskDialog).click()]);
+  assert.equal(effortReport.status(), 200);
+  await button('Save total effort', taskDialog).waitFor();
+  assert.equal((await task('Follow-up design')).actual_duration, 94);
+  await button('Cancel', taskDialog).click();
+  await button('Preferences').click();
+  await button('Light', settings).click();
+  await settings.getByText('4 effort reports · 3 time choices').waitFor();
+  await button('Reset learning', settings).click();
+  await button('Reset personalization', settings).click();
+  await settings.getByText('0 effort reports · 0 time choices').waitFor();
+  await personalization.uncheck();
+  await button('Cancel', settings).click();
+  assert.equal((await task('Follow-up design')).actual_duration, 94);
   assert.deepEqual(errors, []);
 });

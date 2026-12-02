@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, LockedEventError, db
+from personalization import derive_profile, duration_recommendation, period_of, read_observations, utc_stamp
 from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
 )
@@ -263,7 +264,14 @@ def list_tasks(status=None):
 
 def get_task(task_id):
     with db.get_connection() as conn:
-        return _task_row(conn, task_id)
+        conn.execute("BEGIN")
+        now = schedule_now(preserve_instant=True)
+        task = _task_row(conn, task_id, now)
+        if task and task["status"] == "open":
+            profile = derive_profile(read_observations(conn), now)
+            if recommendation := duration_recommendation(profile, task):
+                task["recommended_duration"] = recommendation
+        return task
 
 
 def create_task(data, auto_allocate=False):
@@ -402,13 +410,28 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
         now = schedule_now(preserve_instant=True)
         preferences = db._preferences(conn)
         fact_ids = []
+        evidence = None
         if times_requested:
             length = (_allocation_minutes(allocation) if projected["max_blocks"] > 1
                       else effort_remaining(projected))
+            occupied = _calendar_intervals(conn, allocation_id)
             start_wall, end_wall = _allocation_bounds(
                 {**projected, "duration": length}, proposed_start, proposed_end,
-                preferences, _calendar_intervals(conn, allocation_id), now,
+                preferences, occupied, now,
             )
+            if (current["max_blocks"] == 1 and not allocation["locked"]
+                    and all(current[key] == value for key, value in changes.items())
+                    and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
+                old_start = datetime.fromisoformat(allocation["start_time"])
+                if old_start.date() == start_wall.date() and period_of(old_start) != period_of(start_wall):
+                    try:
+                        _allocation_bounds({**current, "duration": length}, allocation["start_time"],
+                                           allocation["end_time"], preferences, occupied, now)
+                    except (ValueError, EventConflictError):
+                        pass  # The previous time must still have been a real option.
+                    else:
+                        evidence = {"at": utc_stamp(now), "category": current["category"],
+                                    "chosen": period_of(start_wall), "other": period_of(old_start)}
             conn.execute("UPDATE events SET start_time = ?, end_time = ?, duration = ? WHERE id = ?",
                          (start_wall.isoformat(), end_wall.isoformat(), length, allocation_id))
         if locked is not None:
@@ -429,7 +452,8 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                          (datetime.now().isoformat(timespec="microseconds"), allocation_id))
         removed = bool(fact_ids)
         if changes or times_requested or locked is not None:
-            fact_ids.append(record_task_fact(conn, task_id, "update", before))
+            fact = {**before, "time_choice": evidence} if evidence else before
+            fact_ids.append(record_task_fact(conn, task_id, "update", fact))
             operation = "update" if locked is None or changes or times_requested else ("lock" if locked else "unlock")
             _record_change(conn, task_id, operation, before, fact_ids)
         result = _task_row(conn, task_id, now)
@@ -616,12 +640,29 @@ def transition_task(task_id, status, actual_duration=None):
         fact_id = record_task_fact(conn, task_id, operation, task)
         if status in {"completed", "cancelled"}:
             conn.executemany("DELETE FROM events WHERE id = ?", [(block["id"],) for block in future])
-        completed_at = datetime.now().isoformat(timespec="microseconds") if status == "completed" else None
+        completed_at = utc_stamp(now) if status == "completed" else None
         conn.execute(
             "UPDATE tasks SET status = ?, completed_at = ?, actual_duration = ?, updated_at = ? WHERE id = ?",
             (status, completed_at, actual_duration, datetime.now().isoformat(timespec="microseconds"), task_id),
         )
         _record_change(conn, task_id, operation, before, [fact_id])
+        return _task_row(conn, task_id)
+
+
+def correct_actual_effort(task_id, actual_duration):
+    with db.get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        before = task_state(conn, task_id)
+        task = before["task"]
+        if not task:
+            return None
+        if task["status"] != "completed":
+            raise ValueError("Complete this task before correcting its total effort")
+        if task["actual_duration"] != actual_duration:
+            conn.execute("UPDATE tasks SET actual_duration = ?, updated_at = ? WHERE id = ?",
+                         (actual_duration, datetime.now().isoformat(timespec="microseconds"), task_id))
+            fact = record_task_fact(conn, task_id, "update", task)
+            _record_change(conn, task_id, "update", before, [fact])
         return _task_row(conn, task_id)
 
 
