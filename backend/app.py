@@ -16,6 +16,7 @@ from routes.planning_routes import planning_bp
 from routes.personalization_routes import personalization_bp
 from routes.project_routes import projects_bp
 from routes.task_routes import tasks_bp
+from routes.task_recurrence_routes import task_recurrences_bp
 
 # Create Flask app
 app = Flask(__name__)
@@ -57,6 +58,7 @@ app.register_blueprint(planning_bp)
 app.register_blueprint(personalization_bp)
 app.register_blueprint(projects_bp)
 app.register_blueprint(tasks_bp)
+app.register_blueprint(task_recurrences_bp)
 
 
 # Health check endpoint

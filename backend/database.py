@@ -137,6 +137,10 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT")
                 conn.execute("ALTER TABLE tasks ADD COLUMN is_milestone INTEGER NOT NULL DEFAULT 0 "
                              "CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL))")
+            if task_columns and "recurrence_id" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN recurrence_id INTEGER REFERENCES task_recurrences(id) ON DELETE RESTRICT")
+                for column in ("occurrence_key", "occurrence_start", "occurrence_end"):
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
             conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"

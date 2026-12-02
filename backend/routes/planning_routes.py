@@ -49,11 +49,12 @@ def apply_plan():
     for allocation in new_allocations:
         if (
             not isinstance(allocation, dict)
-            or type(allocation.get("task_id")) is not int
+            or not (type(allocation.get("task_id")) is int and "occurrence_key" not in allocation
+                    or allocation.get("task_id") is None and isinstance(allocation.get("occurrence_key"), str))
             or not isinstance(allocation.get("new_start"), str)
             or not isinstance(allocation.get("new_end"), str)
         ):
-            return jsonify({"error": "Each new allocation must contain a task_id and preview times"}), 400
+            return jsonify({"error": "Each allocation needs a task or occurrence and its preview times"}), 400
 
     try:
         applied = apply_schedule_plan(plan_id, moves, new_allocations)

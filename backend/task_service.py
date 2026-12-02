@@ -8,6 +8,7 @@ from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
 )
 from task_dependencies import DependencyState, read_dependencies, replace_dependencies
+from task_recurrences import later_start
 from utils.datetime_utils import (
     allocation_endpoint, elapsed_minutes, resolve_local_datetime, schedule_now,
 )
@@ -101,7 +102,11 @@ def _task_row(conn, task_id, now=None, dependency_problems=None, *, state=None, 
     task["scheduled"] = bool(active_ids)
     project_id = task["project_id"]
     project = (get_project(conn, project_id) if projects is None else projects.get(project_id)) if project_id else None
-    task["effective_deadline"] = earlier_deadline(task["deadline"], project["deadline"] if project else None)
+    task["effective_deadline"] = earlier_deadline(
+        earlier_deadline(task["deadline"], task["occurrence_end"]), project["deadline"] if project else None,
+    )
+    if task["occurrence_key"]:
+        task["expired"] = task["status"] == "open" and resolve_local_datetime(task["occurrence_end"]) <= resolve_local_datetime(now)
     task["is_milestone"] = bool(task["is_milestone"])
     if prerequisites := state.get("prerequisite_ids"):
         task["prerequisite_ids"] = prerequisites
@@ -127,7 +132,10 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
         now_aware = resolve_local_datetime(now or schedule_now(preserve_instant=True))
         if start_utc < now_aware.astimezone(timezone.utc):
             raise ValueError("Allocation cannot start in the past")
-    earliest, deadline = task_time_bounds(task.get("earliest_start"), task.get("deadline"))
+    earliest, deadline = task_time_bounds(
+        later_start(task.get("earliest_start"), task.get("occurrence_start")),
+        earlier_deadline(task.get("deadline"), task.get("occurrence_end")),
+    )
     if earliest and start_utc < earliest:
         raise ValueError("Allocation starts before the earliest permissible time")
     if deadline and end_utc > deadline:
@@ -209,6 +217,8 @@ def restore_task_operation(conn, changes, fact_ids):
             if state["task"]:
                 state["task"].setdefault("project_id", None)
                 state["task"].setdefault("is_milestone", 0)
+                for field in ("recurrence_id", "occurrence_key", "occurrence_start", "occurrence_end"):
+                    state["task"].setdefault(field, None)
         task = after["task"] or before["task"]
         if task:
             current = task_state(conn, task["id"])
@@ -338,35 +348,36 @@ def get_task(task_id):
         return task
 
 
-def create_task(data, auto_allocate=False):
-    _validate_payload(data)
-    if "status" in data:
-        raise ValueError("Use a task lifecycle action to change status")
+def insert_task(conn, data, *, occurrence=None):
     now = datetime.now().isoformat(timespec="microseconds")
     preferred = data.get("preferred_time")
     if isinstance(preferred, dict):
         preferred = json.dumps(preferred)
+    occurrence = occurrence or {}
+    return conn.execute("""
+        INSERT INTO tasks (
+            title, notes, priority, category, duration, earliest_start,
+            deadline, preferred_time, created_at, updated_at, original_duration,
+            remaining_minutes, min_block_minutes, max_blocks, project_id, is_milestone,
+            recurrence_id, occurrence_key, occurrence_start, occurrence_end
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        str(data["title"]).strip(), data.get("notes", ""), data.get("priority", "medium"), data.get("category", "Personal"),
+        int(data.get("duration", 60)), data.get("earliest_start"), data.get("deadline"), preferred,
+        now, now, int(data.get("duration", 60)), data.get("remaining_minutes"), data.get("min_block_minutes"),
+        data.get("max_blocks", 1), data.get("project_id"), int(data.get("is_milestone", False)),
+        occurrence.get("recurrence_id"), occurrence.get("occurrence_key"), occurrence.get("earliest_start"), occurrence.get("deadline"),
+    )).lastrowid
+
+
+def create_task(data, auto_allocate=False):
+    _validate_payload(data)
+    if "status" in data:
+        raise ValueError("Use a task lifecycle action to change status")
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _validate_project_membership(conn, data)
-        cursor = conn.execute(
-            """
-            INSERT INTO tasks (
-                title, notes, priority, category, duration, earliest_start,
-                deadline, preferred_time, created_at, updated_at, original_duration,
-                remaining_minutes, min_block_minutes, max_blocks, project_id, is_milestone
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(data["title"]).strip(), data.get("notes", ""),
-                data.get("priority", "medium"), data.get("category", "Personal"),
-                int(data.get("duration", 60)), data.get("earliest_start"),
-                data.get("deadline"), preferred, now, now, int(data.get("duration", 60)),
-                data.get("remaining_minutes"), data.get("min_block_minutes"), data.get("max_blocks", 1),
-                data.get("project_id"), int(data.get("is_milestone", False)),
-            ),
-        )
-        task_id = cursor.lastrowid
+        task_id = insert_task(conn, data)
         if "prerequisite_ids" in data:
             replace_dependencies(conn, task_id, data["prerequisite_ids"])
         snapshot = _task_row(conn, task_id)
@@ -767,6 +778,8 @@ def delete_task(task_id):
         task = _task_row(conn, task_id)
         if not task:
             return False
+        if task["occurrence_key"]:
+            raise ValueError("Cancel the occurrence to retain its history")
         if conn.execute("SELECT 1 FROM task_dependencies WHERE prerequisite_id = ?", (task_id,)).fetchone():
             raise ValueError("Remove this task from its successors’ prerequisites before deleting it")
         if any(block["locked"] for block in task["allocations"]):

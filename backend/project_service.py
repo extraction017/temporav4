@@ -88,7 +88,7 @@ def summarize_projects(projects, tasks, now):
     instant = local_datetime_to_utc(now)
     for project in projects.values():
         tasks = members[project["id"]]
-        open_tasks = [task for task in tasks if task["status"] == "open"]
+        open_tasks = [task for task in tasks if task["status"] == "open" and not task.get("expired")]
         risks = []
         for task in open_tasks:
             if not task["effective_deadline"]:

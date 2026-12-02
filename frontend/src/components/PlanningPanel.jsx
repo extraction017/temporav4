@@ -6,6 +6,7 @@ import { getCurrentDateTime } from '../utils/eventHelpers';
 import Dialog from './Dialog';
 import FormField from './FormField';
 import ConfirmDialog from './ConfirmDialog';
+import TaskRecurrences from './TaskRecurrences';
 import './PlanningPanel.css';
 
 const wallDisplay = new Intl.DateTimeFormat(undefined, {
@@ -480,6 +481,8 @@ export default function PlanningPanel({
   const [projects, setProjects] = useState([]);
   const [projectError, setProjectError] = useState('');
   const [editingProject, setEditingProject] = useState(null);
+  const [recurrences, setRecurrences] = useState([]);
+  const [recurrenceError, setRecurrenceError] = useState('');
   const [taskError, setTaskError] = useState('');
   const [taskRetry, setTaskRetry] = useState(0);
   const [taskLoading, setTaskLoading] = useState(true);
@@ -493,8 +496,8 @@ export default function PlanningPanel({
   const basis = useRef(events);
   const currentPane = useRef(pane);
   const selected = editingId === 'new' ? newTask : tasks.find(task => task.id === editingId);
-  const inbox = tasks.filter(task => task.status === 'open' && !task.scheduled);
-  const scheduled = tasks.filter(task => task.status === 'open' && task.scheduled);
+  const inbox = tasks.filter(task => task.status === 'open' && !task.scheduled && !task.expired);
+  const scheduled = tasks.filter(task => task.status === 'open' && task.scheduled && !task.expired);
   const completed = tasks.filter(task => task.status === 'completed');
   const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
 
@@ -521,6 +524,11 @@ export default function PlanningPanel({
       if (!controller.signal.aborted) { setProjects(data); setProjectError(''); }
     }).catch(() => {
       if (!controller.signal.aborted) setProjectError('Projects could not be loaded.');
+    });
+    api('/task-recurrences', 'get', undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted) { setRecurrences(data); setRecurrenceError(''); }
+    }).catch(() => {
+      if (!controller.signal.aborted) setRecurrenceError('Repeating tasks could not be loaded.');
     });
     return () => controller.abort();
   }, [events, taskRetry]);
@@ -635,6 +643,8 @@ export default function PlanningPanel({
             <summary>Completed <span>{completed.length}</span></summary>{renderRows(completed)}
           </details>}
           <Projects projects={projects} tasks={tasks} onEditProject={setEditingProject} onEditTask={onEdit} error={projectError} />
+          <TaskRecurrences rules={recurrences} tasks={tasks} onEditTask={onEdit} busy={busy} error={recurrenceError}
+            onSave={(id, data) => mutate(id ? `/task-recurrences/${id}` : '/task-recurrences', id ? 'put' : 'post', data)} />
         </div>
         {canUndo && <footer className="lane-footer"><button className="quiet-button" type="button" onClick={onUndo}>↶ Undo last change</button></footer>}
       </> : <>

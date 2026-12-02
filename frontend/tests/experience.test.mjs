@@ -386,5 +386,26 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Cancel', settings).click();
   await page.locator('.App[data-theme="dark"]').waitFor();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-projects-dark.png') });
+
+  await lane.locator('summary').filter({ hasText: /^Repeating tasks/ }).click();
+  await button('New repeating task', lane).click();
+  const repeatEditor = page.getByRole('dialog', { name: 'New repeating task' });
+  await repeatEditor.getByLabel('Title').fill('Monthly paperwork');
+  await repeatEditor.getByLabel('First date').fill(personalizedDay);
+  await repeatEditor.getByLabel(/^Repeat:$/).selectOption('monthly');
+  const [recurrenceResponse] = await Promise.all([post('/task-recurrences'), button('Save repeating task', repeatEditor).click()]);
+  assert.equal(recurrenceResponse.status(), 201);
+  await repeatEditor.waitFor({ state: 'hidden' });
+  const recurrence = await recurrenceResponse.json();
+  await button('Plan').click();
+  const [recurringPreview] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const recurringPlacement = (await recurringPreview.json()).new_allocations.find(block => block.occurrence_key);
+  assert.equal(recurringPlacement.title, 'Monthly paperwork');
+  assert.equal(await task('Monthly paperwork'), undefined);
+  await review.getByText('Monthly paperwork', { exact: true }).waitFor();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-recurrence-dark.png') });
+  const [appliedOccurrence] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
+  assert.equal(appliedOccurrence.status(), 200);
+  assert.equal((await task('Monthly paperwork')).recurrence_id, recurrence.id);
   assert.deepEqual(errors, []);
 });

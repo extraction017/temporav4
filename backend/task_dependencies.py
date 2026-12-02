@@ -45,7 +45,7 @@ class DependencyState:
         involved = "SELECT task_id FROM task_dependencies UNION SELECT prerequisite_id FROM task_dependencies"
         self.tasks = {row["id"]: dict(row) for row in conn.execute(f"""
             SELECT t.id, t.title, t.status, COALESCE(t.remaining_minutes, t.duration) AS remaining,
-                   t.deadline, p.deadline AS project_deadline
+                   t.deadline, t.occurrence_end, p.deadline AS project_deadline
             FROM tasks t LEFT JOIN projects p ON t.project_id = p.id WHERE t.id IN ({involved}) ORDER BY t.id
         """)}
         now = local_datetime_to_utc(now)
@@ -59,7 +59,7 @@ class DependencyState:
             if end > now:
                 task_id = row["task_id"]
                 task = self.tasks[task_id]
-                deadline = earlier_deadline(task["deadline"], task["project_deadline"])
+                deadline = earlier_deadline(earlier_deadline(task["deadline"], task["occurrence_end"]), task["project_deadline"])
                 if (deadline and end > local_datetime_to_utc(deadline)) or (
                     start >= now and not availability.contains(start, end, start.astimezone(zone).date())
                 ):

@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS projects (
     status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'completed'))
 );
 
+CREATE TABLE IF NOT EXISTS task_recurrences (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settings TEXT NOT NULL CHECK(json_valid(settings))
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -84,6 +89,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     deadline TEXT,
     project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT,
     is_milestone INTEGER NOT NULL DEFAULT 0 CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL)),
+    recurrence_id INTEGER REFERENCES task_recurrences(id) ON DELETE RESTRICT,
+    occurrence_key TEXT,
+    occurrence_start TEXT,
+    occurrence_end TEXT,
     preferred_time TEXT,
     status TEXT NOT NULL DEFAULT 'open'
         CHECK(status IN ('open', 'completed', 'cancelled')),
@@ -91,10 +100,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     actual_duration INTEGER CHECK(actual_duration IS NULL OR actual_duration > 0),
     legacy_event_id INTEGER UNIQUE,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK((recurrence_id IS NULL AND occurrence_key IS NULL AND occurrence_start IS NULL AND occurrence_end IS NULL)
+       OR (recurrence_id IS NOT NULL AND occurrence_key IS NOT NULL AND occurrence_start IS NOT NULL AND occurrence_end IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status_deadline ON tasks(status, deadline);
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_occurrence_key ON tasks(occurrence_key) WHERE occurrence_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_recurrence_window ON tasks(recurrence_id, occurrence_end) WHERE recurrence_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS task_dependencies (
     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

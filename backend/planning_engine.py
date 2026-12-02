@@ -20,9 +20,10 @@ from scheduling.core import (
 )
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
 from scheduling.splitting import split_groups
+from task_recurrences import later_start, pending_occurrences, recurrence_context
 from task_service import (
     _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, dependency_state, effort_remaining,
-    insert_work_block, record_task_fact, record_task_operation, task_state,
+    insert_task, insert_work_block, record_task_fact, record_task_operation, task_state,
 )
 
 
@@ -32,7 +33,7 @@ class PlanRejected(Exception):
         self.rejected = rejected
 
 
-def _read_schedule(conn):
+def _read_schedule(conn, now=None):
     projects = read_projects(conn)
     rows = conn.execute("""
         SELECT e.*, t.id AS linked_task_id, t.title AS task_title, t.notes AS task_notes,
@@ -40,7 +41,8 @@ def _read_schedule(conn):
                t.earliest_start AS task_earliest_start, t.deadline AS task_deadline,
                t.preferred_time AS task_preferred_time, t.status AS task_status,
                t.remaining_minutes AS task_remaining, t.max_blocks AS task_max_blocks,
-               t.updated_at AS task_version, t.project_id AS project_id
+               t.updated_at AS task_version, t.project_id AS project_id,
+               t.occurrence_start AS occurrence_start, t.occurrence_end AS occurrence_end
         FROM events e LEFT JOIN tasks t ON e.task_id = t.id
         ORDER BY e.id
     """)
@@ -56,12 +58,18 @@ def _read_schedule(conn):
             event["_task_version"] = row["task_version"]
             event["_managed_block"] = row["task_max_blocks"] > 1
             event["duration"] = row["task_remaining"] or row["task_duration"]
+            if row["occurrence_end"]:
+                event["earliest_start"] = later_start(event["earliest_start"], row["occurrence_start"])
+                event["deadline"] = earlier_deadline(event["deadline"], row["occurrence_end"])
             if project := projects.get(row["project_id"]):
                 event["deadline"] = earlier_deadline(event["deadline"], project["deadline"])
                 event["_project"] = project
         event["_version"] = row["updated_at"]
         events.append(event)
-    tasks = conn.execute("SELECT * FROM tasks WHERE status = 'open' ORDER BY id").fetchall()
+    now = now or schedule_now(preserve_instant=True)
+    local_now = _schedule_instant(now).astimezone(get_schedule_timezone()).replace(tzinfo=None)
+    tasks = conn.execute("""SELECT * FROM tasks WHERE status = 'open' AND (occurrence_end IS NULL OR occurrence_end > ?)
+                         ORDER BY id""", (local_now.isoformat(),))
     for row in tasks:
         project = projects.get(row["project_id"])
         events.append({
@@ -74,15 +82,19 @@ def _read_schedule(conn):
             "duration": effort_remaining(dict(row)),
             "max_blocks": row["max_blocks"],
             "min_block_minutes": row["min_block_minutes"],
-            "earliest_start": row["earliest_start"],
-            "deadline": earlier_deadline(row["deadline"], project["deadline"] if project else None),
+            "earliest_start": later_start(row["earliest_start"], row["occurrence_start"]),
+            "deadline": earlier_deadline(earlier_deadline(row["deadline"], row["occurrence_end"]),
+                                         project["deadline"] if project else None),
             "preferred_time": json.loads(row["preferred_time"]) if row["preferred_time"] else None,
             "type": "floating",
             "_unscheduled": True,
             "_version": row["updated_at"],
             **({"_project": project} if project else {}),
         })
-    return events, db._preferences(conn, versioned=True)
+    preferences = db._preferences(conn, versioned=True)
+    if recurrences := recurrence_context(conn, now):
+        preferences["_recurrences"] = recurrences
+    return events, preferences
 
 
 def _plan_id(events, preferences, learning_revision, preferred_periods, dependencies=None):
@@ -370,6 +382,9 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
                     reason = f"{reason} {explanation}"
                 else:
                     code, reason = "learned_time", explanation
+            if key := task.get("occurrence_key"):
+                details["occurrence_key"] = key
+                details["occurrence_start"] = task["earliest_start"]
             allocations.extend({
                 **details, "new_start": block.start.isoformat(), "new_end": block.end.isoformat(),
                 "code": code, "reason": reason,
@@ -459,6 +474,9 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
                 *, preferred_periods=None, recovery_id=None, dependencies=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
+    if recovery_id is None and (recurrences := preferences.get("_recurrences")):
+        occurrences = pending_occurrences(recurrences["rules"], set(recurrences["keys"]), now, horizon_end)
+        events = [*events, *occurrences.values()]
     tasks, capacity = _planning_inputs(events, preferences, now, horizon_end, recovery_id=recovery_id,
                                        dependencies=dependencies)
     prepare_options(tasks, horizon_end)
@@ -510,7 +528,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
     now = now or schedule_now(preserve_instant=True)
     with db.get_connection() as conn:
         conn.execute("BEGIN")
-        events, preferences = _read_schedule(conn)
+        events, preferences = _read_schedule(conn, now)
         observations = read_observations(conn)
         dependencies = dependency_state(conn, now, preferences=preferences)
     if recovery_id is not None and not any(event.get("_unscheduled") and event.get("task_id") == recovery_id
@@ -536,7 +554,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
     if pending:
         with db.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            current_events, current_preferences = _read_schedule(conn)
+            current_events, current_preferences = _read_schedule(conn, now)
             current_dependencies = dependency_state(conn, now, preferences=current_preferences)
             current_snapshot = (current_dependencies.edges, current_dependencies.tasks) if current_dependencies.edges else None
             if _plan_id(current_events, current_preferences, read_observations(conn)[-1], preferred_periods,
@@ -646,7 +664,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         now = now or schedule_now(preserve_instant=True)
-        events, preferences = _read_schedule(conn)
+        events, preferences = _read_schedule(conn, now)
         preview = conn.execute(
             "SELECT snapshot_id, moves_json FROM planning_previews WHERE plan_id = ?",
             (plan_id,),
@@ -694,11 +712,31 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
         validated_allocations = []
         block_lengths = {}
         task_requirements = {}
+        before_states = {}
+        fact_ids = []
+        tasks = {}
+        recurrences = preferences.get("_recurrences") or {"rules": [], "keys": []}
+        occurrences = pending_occurrences(recurrences["rules"], set(recurrences["keys"]), now, horizon_end) if any(
+            allocation.get("occurrence_key") for allocation in expected_allocations
+        ) else {}
         for allocation in expected_allocations:
-            task = conn.execute(
-                "SELECT * FROM tasks WHERE id = ? AND status = 'open'",
-                (allocation.get("task_id"),),
-            ).fetchone()
+            key = allocation.get("occurrence_key")
+            identity = key or allocation.get("task_id")
+            if identity not in tasks:
+                if key:
+                    occurrence = occurrences.get(key)
+                    if not occurrence:
+                        raise PlanRejected("This recurring occurrence is no longer available", [key])
+                    task_id = insert_task(conn, occurrence, occurrence=occurrence)
+                    before_states["task", task_id] = {"task": None, "allocations": []}
+                    facts = task_state(conn, task_id)["task"]
+                    fact_ids.append(record_task_fact(conn, task_id, "create", facts))
+                else:
+                    task_id = identity
+                tasks[identity] = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ? AND status = 'open'", (task_id,),
+                ).fetchone()
+            task = tasks[identity]
             if not task:
                 raise PlanRejected("A proposed task allocation is no longer valid", [
                     allocation.get("task_id")
@@ -724,7 +762,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 ]) from None
             validated_allocations.append((allocation, task, start, end, length))
             static_events.append({
-                "id": f"task:{allocation['task_id']}",
+                "id": f"task:{task['id']}",
                 "start": start[1].isoformat(),
                 "end": end[1].isoformat(),
             })
@@ -736,8 +774,8 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             (update["id"], _schedule_instant(update["start"]), _schedule_instant(update["end"]))
             for update in updates
         ] + [
-            (f"task:{allocation['task_id']}", start[0], end[0])
-            for allocation, _, start, end, _ in validated_allocations
+            (f"task:{task['id']}", start[0], end[0])
+            for _, task, start, end, _ in validated_allocations
         ]
         for index, (_, start, end) in enumerate(final_intervals):
             if any(
@@ -748,8 +786,6 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                     item[0] for item in final_intervals
                 ])
 
-        before_states = {}
-        fact_ids = []
         for update in updates:
             row = dict(conn.execute(
                 "SELECT * FROM events WHERE id = ?", (update["id"],)
