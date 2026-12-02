@@ -61,7 +61,7 @@ def index():
     """Simple health check endpoint to verify server is running."""
     return {
         "status": "running",
-        "version": "4.0-alpha.3.1",
+        "version": "4.0-alpha.4",
         "message": "Tempora Backend API",
         "endpoints": {
             "events": "/events",

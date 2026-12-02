@@ -804,16 +804,18 @@ class DatabaseManager:
     def update_user_preferences(self, preferences):
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            updated = self._preferences(conn)
-            if unknown := preferences.keys() - updated.keys():
+            saved = self._preferences(conn)
+            if unknown := preferences.keys() - saved.keys():
                 raise ValueError(f"Unknown preference: {min(unknown)}")
-            updated.update(preferences)
+            updated = {**saved, **preferences}
             updated["availability"] = normalize_availability(updated["availability"])
             for key in ("sleep_start", "sleep_end"):
                 updated[key] = parse_time_string(updated[key]).strftime("%H:%M")
             rounding = updated["round_to_minutes"]
             if type(rounding) is not int or rounding not in (5, 10, 15, 30):
                 raise ValueError("round_to_minutes must be 5, 10, 15, or 30")
+            if saved == updated:
+                return saved
             conn.execute(
                 "UPDATE scheduling_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
                 "availability = :availability, round_to_minutes = :round_to_minutes, "

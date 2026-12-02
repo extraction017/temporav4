@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS, SCHEDULE_TIME_ZONE } from '../utils/constants';
-import { getCurrentDateTime } from '../utils/eventHelpers';
 import Dialog from './Dialog';
 import FormField from './FormField';
 import ConfirmDialog from './ConfirmDialog';
@@ -15,6 +14,7 @@ const berlinInput = new Intl.DateTimeFormat('sv-SE', {
   timeZone: SCHEDULE_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
+const weekDisplay = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', day: 'numeric', month: 'short' });
 
 function wallInput(value) {
   if (!value) return '';
@@ -24,6 +24,9 @@ function wallInput(value) {
 }
 
 const formatTime = value => wallDisplay.format(new Date(`${wallInput(value)}:00Z`));
+const formatWindow = (start, end) => wallInput(start).slice(0, 10) === wallInput(end).slice(0, 10)
+  ? `${formatTime(start)}–${wallInput(end).slice(11)}`
+  : `${formatTime(start)}–${formatTime(end)}`;
 const minutesLabel = minutes => minutes < 60 ? `${minutes} min` :
   `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`;
 const api = (path, method, data, signal) =>
@@ -152,7 +155,7 @@ function ChangeGroup({ title, items, moved, onLocate }) {
               {moved && <span className="previous-time">{formatTime(item.old_start)} – {wallInput(item.old_end).slice(11)}</span>}
               <span>{formatTime(item.new_start)} – {wallInput(item.new_end).slice(11)}</span>
             </button>
-            {moved && item.reason && <p>{item.reason}</p>}
+            {item.reason && <p>{item.reason}</p>}
           </li>
         ))}
       </ul>
@@ -160,8 +163,65 @@ function ChangeGroup({ title, items, moved, onLocate }) {
   );
 }
 
+function CapacitySummary({ capacity, risks }) {
+  if (!capacity.valid) return <p className="work-error">Capacity is unavailable because a calendar interval could not be validated.</p>;
+  const duration = minutes => minutesLabel(Math.round(minutes));
+  const mostConstrained = [...risks].sort((a, b) => a.headroom_minutes - b.headroom_minutes)[0];
+  const affected = mostConstrained?.affected_ids.length;
+  return (
+    <section className="plan-capacity" aria-label="Planning capacity">
+      <dl>
+        <div><dt>Available for tasks</dt><dd>{duration(capacity.free_minutes)}</dd></div>
+        <div><dt>Task demand</dt><dd>{duration(capacity.demand_minutes)}</dd></div>
+        <div><dt>Free after this plan</dt><dd>{duration(capacity.remaining_minutes)}</dd></div>
+      </dl>
+      {mostConstrained && <div className="deadline-risk">
+        <strong>{mostConstrained.at_horizon ? 'Planning capacity' : 'Deadline pressure'}</strong>
+        <p>{mostConstrained.headroom_minutes < 0
+          ? `${affected} ${affected === 1 ? 'task needs' : 'tasks need'} ${mostConstrained.additional_minutes_lower_bound < 1 ? 'more time' : `at least ${minutesLabel(Math.floor(mostConstrained.additional_minutes_lower_bound))} more`} within ${formatWindow(mostConstrained.start, mostConstrained.end)}.`
+          : `${duration(mostConstrained.headroom_minutes)} spare in the window ending ${formatTime(mostConstrained.end)}.`}</p>
+      </div>}
+      <details>
+        <summary>Capacity breakdown</summary>
+        <dl>
+          <div><dt>Configured availability</dt><dd>{duration(capacity.configured_minutes)}</dd></div>
+          {capacity.sleep_minutes > 0 && <div><dt>Protected sleep</dt><dd>{duration(capacity.sleep_minutes)}</dd></div>}
+          <div><dt>Fixed and repeating events</dt><dd>{duration(capacity.commitment_minutes)}</dd></div>
+          <div><dt>Protected task time</dt><dd>{duration(capacity.protected_minutes)}</dd></div>
+          <div><dt>Rearrangeable scheduled time</dt><dd>{duration(capacity.flexible_minutes)}</dd></div>
+          <div><dt>Free in gaps shorter than any task</dt><dd>{duration(capacity.fragmented_minutes)}</dd></div>
+          {capacity.weeks.map(week => <div key={week.week_start}>
+            <dt>Free in week of {weekDisplay.format(new Date(week.week_start))}</dt><dd>{duration(week.remaining_minutes)}</dd>
+          </div>)}
+        </dl>
+      </details>
+    </section>
+  );
+}
+
+function PlanOptions({ proposal, preview, onSelect, busy }) {
+  if (!proposal.alternatives.length) return null;
+  return (
+    <fieldset className="plan-options" disabled={busy}>
+      <legend>Plan options</legend>
+      {[proposal, ...proposal.alternatives].map(option => (
+        <label key={option.plan_id}>
+          <input type="radio" name="plan-option" aria-label={option.label}
+            checked={preview.plan_id === option.plan_id} onChange={() => onSelect(option)} />
+          <span>{option.label}<small>
+            {option.metrics.scheduled_tasks} fit · {option.metrics.changed_allocations} {option.metrics.changed_allocations === 1 ? 'move' : 'moves'}
+            {option.metrics.movement_minutes >= 1 && ` (${minutesLabel(Math.floor(option.metrics.movement_minutes))})`}
+            {' · '}{option.metrics.deadlines_met} due tasks fit
+          </small></span>
+        </label>
+      ))}
+    </fieldset>
+  );
+}
+
 export default function PlanningPanel({
-  events, pane, onClose, onTasks, onRefresh, preview, onPreviewChange, editingId, onEdit, onLocate, onUndo, canUndo,
+  events, pane, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
+  editingId, onEdit, onLocate, onUndo, canUndo,
 }) {
   const [tasks, setTasks] = useState([]);
   const [taskError, setTaskError] = useState('');
@@ -268,6 +328,7 @@ export default function PlanningPanel({
   };
   const apply = async () => {
     if (!changes || busy) return;
+    setPlanError('');
     try {
       const result = await mutate('/planning/apply', 'post', {
         plan_id: preview.plan_id, moves: preview.moves, new_allocations: preview.new_allocations,
@@ -283,15 +344,6 @@ export default function PlanningPanel({
     <TaskRow key={task.id} task={task} busy={busy} onEdit={onEdit} onAction={action} onLocate={onLocate} />,
   )}</ul>;
 
-  const now = getCurrentDateTime();
-  const until = new Date(`${now}:00Z`);
-  until.setUTCDate(until.getUTCDate() + 14);
-  const limit = until.toISOString().slice(0, 16);
-  const horizon = preview ? events.filter(event => wallInput(event.end) > now && wallInput(event.start) < limit) : [];
-  const fixed = horizon.filter(event => event.type !== 'floating').length;
-  const locked = horizon.filter(event => event.type === 'floating' && event.locked).length;
-  const moved = new Set(preview?.moves.map(item => item.id));
-  const unchanged = horizon.filter(event => event.type === 'floating' && !event.locked && !moved.has(event.id)).length;
   const closeDetails = () => onEdit(null);
 
   return (<>
@@ -325,15 +377,26 @@ export default function PlanningPanel({
           {generating && <p className="lane-empty" role="status">Finding time for your tasks…</p>}
           {!preview && !generating && <p className="lane-empty">Generate a proposal to see where your tasks could fit.</p>}
           {preview && <>
-            <div className="plan-summary"><strong>{changes}</strong><span>proposed {changes === 1 ? 'change' : 'changes'}</span></div>
+            <PlanOptions proposal={proposal} preview={preview} onSelect={onSelectPlan} busy={busy} />
+            <div className="plan-summary">
+              <strong>{preview.metrics.scheduled_tasks} of {proposal.task_count}</strong><span>tasks fit in this plan</span>
+            </div>
+            <CapacitySummary capacity={preview.capacity} risks={proposal.deadline_risks} />
+            {preview.search_budget_exhausted && preview.infeasible.length > 0 &&
+              <p className="lane-empty">The planning search reached its limit. Other placements may still fit.</p>}
+            {preview.infeasible.length > 0 && <section className="plan-group infeasible-group"><h3>Could not schedule <span>{preview.infeasible.length}</span></h3>
+              <ul>{preview.infeasible.map(item => <li key={item.id}>
+                {item.task_id == null ? <strong>{item.title}</strong> : (
+                  <button type="button" className="task-title" onClick={() => onEdit(item.task_id)}>{item.title}</button>
+                )}
+                <p>{item.reason}{item.existing_kept && ' The existing block stays on the calendar.'}</p>
+              </li>)}</ul>
+            </section>}
             <ChangeGroup title="New placements" items={preview.new_allocations} onLocate={onLocate} />
             <ChangeGroup title="Moves" items={preview.moves} moved onLocate={onLocate} />
-            {preview.infeasible.length > 0 && <section className="plan-group infeasible-group"><h3>Could not schedule <span>{preview.infeasible.length}</span></h3>
-              <ul>{preview.infeasible.map(item => <li key={item.id}><strong>{item.title}</strong><p>{item.reason}</p></li>)}</ul>
-            </section>}
-            <dl className="plan-protected"><div><dt>Fixed & repeating commitments</dt><dd>{fixed}</dd></div>
-              <div><dt>Locked task allocations</dt><dd>{locked}</dd></div>
-              {unchanged > 0 && <div><dt>Other allocations kept</dt><dd>{unchanged}</dd></div>}</dl>
+            {preview.metrics.kept_allocations > 0 && <p className="lane-empty">
+              {preview.metrics.kept_allocations} existing {preview.metrics.kept_allocations === 1 ? 'time kept' : 'times kept'}
+            </p>}
           </>}
         </div>
         <footer className="lane-footer plan-footer">

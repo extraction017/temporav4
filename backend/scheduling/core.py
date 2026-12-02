@@ -9,6 +9,7 @@ from scheduling.availability import (
 )
 from utils.datetime_utils import (
     get_schedule_timezone,
+    local_datetime_to_utc as _instant,
     parse_datetime,
     parse_time_string,
     resolve_local_datetime,
@@ -63,29 +64,17 @@ def overlaps_sleep(start, end, preferences):
     return False
 
 
-def _instant(value):
-    aware = resolve_local_datetime(value, ambiguous="reject")
-    if aware is None:
-        raise ValueError("A timestamp is required")
-    return aware.astimezone(timezone.utc)
-
-
 def _bound(value):
-    if isinstance(value, str):
-        normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
-        parsed = datetime.fromisoformat(normalized)
-    else:
-        parsed = value
-    if parsed is None:
+    if value is None:
         return None, None
-    if parsed.tzinfo is None:
-        aware = resolve_local_datetime(parsed, ambiguous="reject")
-    else:
-        aware = resolve_local_datetime(parsed)
-    return (
-        aware.astimezone(get_schedule_timezone()).replace(tzinfo=None),
-        aware.astimezone(timezone.utc),
-    )
+    aware = resolve_local_datetime(value)
+    return aware.replace(tzinfo=None), aware.astimezone(timezone.utc)
+
+
+def task_time_bounds(earliest, deadline, *, now=None, horizon_end=None):
+    first = max((_instant(value) for value in (earliest, now) if value not in (None, "")), default=None)
+    last = min((_instant(value) for value in (deadline, horizon_end) if value not in (None, "")), default=None)
+    return first, last
 
 
 def overlaps_events(start, end, events, exclude_id=None):
@@ -137,10 +126,11 @@ class ScheduleIntervals:
         for event in events:
             start, end = event.get("start"), event.get("end")
             try:
-                local_start, _ = _bound(start)
-                if local_start is not None:
-                    self.categories[local_start.date(), event.get("category")] += 1
-                first, last = _instant(start), _instant(end)
+                local_start, first = _bound(start)
+                last = _instant(end)
+                if local_start is None:
+                    raise ValueError("Missing interval start")
+                self.categories[local_start.date(), event.get("category")] += 1
                 if last <= first:
                     self.invalid = True
                 intervals.append((first, last))
@@ -248,69 +238,25 @@ class Placement(NamedTuple):
 def candidate_placements(task, schedule, availability, interval, earliest, deadline, now,
                          horizon_end=None):
     try:
-        current_start, current_start_utc = (
-            _bound(task.get("start")) if task.get("start") else (None, None)
+        lower_bound, deadline_utc = task_time_bounds(
+            earliest, deadline, now=now or schedule_now(preserve_instant=True), horizon_end=horizon_end,
         )
-        current_end, current_end_utc = (
-            _bound(task.get("end")) if task.get("end") else (None, None)
-        )
-        earliest, earliest_utc = _bound(earliest)
-        deadline, deadline_utc = _bound(deadline)
-        now, now_utc = _bound(
-            now or schedule_now(preserve_instant=True)
-        )
-        horizon_end, horizon_end_utc = _bound(horizon_end)
-    except (TypeError, ValueError):
-        return []
-
-    earliest = earliest or current_start or now
-    if earliest_utc is None:
-        earliest = max(earliest, now)
-    elif now_utc is not None and earliest_utc < now_utc:
-        earliest = now
-        earliest_utc = now_utc
-    deadline = deadline or horizon_end
-    deadline_utc = deadline_utc or horizon_end_utc
-    if horizon_end and deadline:
-        if (
-            deadline_utc is not None
-            and horizon_end_utc is not None
-            and horizon_end_utc < deadline_utc
-        ) or (
-            deadline_utc is None
-            and horizon_end_utc is not None
-            and deadline > horizon_end
-        ):
-            deadline = horizon_end
-            deadline_utc = horizon_end_utc
-    if not deadline or (
-        earliest_utc is None and earliest > deadline
-    ) or (
-        earliest_utc is not None
-        and deadline_utc is not None
-        and earliest_utc > deadline_utc
-    ):
-        return []
-
-    duration = task.get("duration")
-    try:
+        duration = task.get("duration")
         duration_minutes = int(duration) if duration is not None else int(
-            (current_end_utc - current_start_utc).total_seconds() / 60
+            (_instant(task.get("end")) - _instant(task.get("start"))).total_seconds() / 60
         )
     except (TypeError, ValueError):
         return []
-    if duration_minutes <= 0 or duration_minutes > (deadline_utc - now_utc).total_seconds() / 60:
+    if (schedule.invalid or deadline_utc is None or duration_minutes <= 0
+            or duration_minutes > (deadline_utc - lower_bound).total_seconds() / 60):
         return []
     candidates = []
-    if schedule.invalid:
-        return []
     step = timedelta(minutes=interval)
     duration_delta = timedelta(minutes=duration_minutes)
     zone = get_schedule_timezone()
-    lower_bound = max(earliest_utc or now_utc, now_utc)
-
     day = lower_bound.astimezone(zone).date()
-    while day <= deadline.date():
+    last_day = deadline_utc.astimezone(zone).date()
+    while day <= last_day:
         offsets = _day_offsets(day)
         for free_start, free_end in schedule.free(availability.day(day)):
             first = max(free_start, lower_bound)
@@ -334,6 +280,8 @@ def candidate_placements(task, schedule, availability, interval, earliest, deadl
                         candidates.append(Placement(cursor, slot_end, start_utc, end_utc))
                     start_utc += step
                     cursor += step
+        if day == last_day:
+            break
         day += timedelta(days=1)
 
     return candidates
@@ -348,7 +296,7 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
     )
     if not placements:
         return []
-    latest = min(_instant(bound) for bound in (deadline, horizon_end) if bound is not None)
+    _, latest = task_time_bounds(None, deadline, horizon_end=horizon_end)
     existing = _existing_slot(task)
     window = _preferred_window(task.get("preferred_time"))
     candidates = [

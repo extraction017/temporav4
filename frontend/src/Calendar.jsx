@@ -120,7 +120,8 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [showTemplates, setShowTemplates] = useState(false);
   const [pane, setPane] = useState(() => window.matchMedia('(min-width: 1050px)').matches ? 'tasks' : null);
   const [plan, setPlan] = useState(null);
-  const planPreview = pane === 'plan' && plan?.events === events ? plan.result : null;
+  const proposal = pane === 'plan' && plan?.events === events ? plan.result : null;
+  const planPreview = proposal?.alternatives.find(option => option.plan_id === plan.selectedId) || proposal;
   const [navCollapsed, setNavCollapsed] = useState(() => window.matchMedia('(max-width: 760px)').matches);
   const [editingTaskId, setEditingTaskId] = useState(null);
   const [hiddenCategories, setHiddenCategories] = useState([]);
@@ -371,6 +372,12 @@ const Calendar = ({ theme, onThemeChange }) => {
     } else {
       toast.error(result.message);
     }
+  };
+
+  const selectPlan = option => {
+    setPlan(previous => previous?.result === proposal ? { ...previous, selectedId: option.plan_id } : previous);
+    const first = option.moves[0] || option.new_allocations[0];
+    if (first) locate(first.new_start);
   };
 
   const runMoreAction = action => (event) => {
@@ -740,7 +747,7 @@ const Calendar = ({ theme, onThemeChange }) => {
               eventContent={({ event, timeText }) => {
                 const { isProposal, locked, reason, moved, type } = event.extendedProps;
                 const title = [event.title, isProposal ? reason : null, locked ? 'Locked' : null]
-                  .filter(Boolean).join(' ? ');
+                  .filter(Boolean).join(' · ');
                 return (
                   <div className={`event-copy${isProposal ? ' is-proposal' : ''}`} title={title}>
                     {isProposal && <span className="event-kind">{moved ? 'Moved' : 'Proposed'}</span>}
@@ -775,7 +782,8 @@ const Calendar = ({ theme, onThemeChange }) => {
 
         {pane && <button type="button" className="task-lane-scrim" onClick={dismissPane} aria-label="Dismiss side panel" />}
         <PlanningPanel events={events} pane={pane} onClose={dismissPane} onTasks={showTasks}
-          onRefresh={fetchEvents} preview={planPreview} onPreviewChange={setPlan}
+          onRefresh={fetchEvents} proposal={proposal} preview={planPreview}
+          onPreviewChange={setPlan} onSelectPlan={selectPlan}
           editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}
           onUndo={handleUndo} canUndo={canUndo && !isUndoing} />
       </div>

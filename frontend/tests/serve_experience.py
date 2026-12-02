@@ -51,6 +51,12 @@ create_task(
     earliest_start=date.isoformat(),
     deadline=(date + timedelta(hours=1)).isoformat(),
 )
+create_task(
+    title="Overloaded review",
+    duration=120,
+    earliest_start=date.replace(minute=30).isoformat(),
+    deadline=date.replace(hour=11, minute=15).isoformat(),
+)
 
 server = make_server("127.0.0.1", 0, app, threaded=True)
 print(f"READY {server.server_port}", flush=True)

@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime, timedelta
+from functools import partial
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app import app
 from database import DB_FILE, db
-from utils.datetime_utils import elapsed_minutes
+from planning_engine import plan_tasks
 
 
 NOW = datetime(2027, 1, 11, 8)
@@ -57,6 +58,39 @@ def seed_scarcity():
         )
 
 
+def seed_tradeoff():
+    with db.get_connection() as conn:
+        held = conn.execute(
+            "INSERT INTO tasks (title, duration, earliest_start, deadline) "
+            "VALUES ('Flexible review', 60, '2027-01-11T09:00', '2027-01-11T13:00')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO events (title, type, priority, start_time, end_time, task_id) "
+            "VALUES ('Flexible review', 'floating', 'medium', '2027-01-11T10:00', '2027-01-11T11:00', ?)",
+            (held,),
+        )
+        conn.executemany(
+            "INSERT INTO tasks (title, priority, duration, earliest_start, deadline) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("Urgent handoff", "high", 60, "2027-01-11T10:00", "2027-01-11T11:00"),
+                ("Independent task", "medium", 30, "2027-01-11T13:00", "2027-01-11T14:00"),
+            ],
+        )
+
+
+def seed_off_grid():
+    with db.get_connection() as conn:
+        task = conn.execute(
+            "INSERT INTO tasks (title, duration, earliest_start, deadline) "
+            "VALUES ('Already scheduled', 20, '2027-01-11T09:00', '2027-01-11T11:00')"
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO events (title, type, priority, start_time, end_time, task_id) "
+            "VALUES ('Already scheduled', 'floating', 'medium', '2027-01-11T09:07', '2027-01-11T09:27', ?)",
+            (task,),
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
@@ -66,7 +100,17 @@ def main():
         parser.error("--repeats must be positive")
 
     client = app.test_client()
-    for commitments, tasks in [(12, 6), (48, 24), (84, 55), (0, 2)]:
+    cases = [
+        ("12 commitments, 6 tasks", partial(seed, 12, 6), 14, True),
+        ("48 commitments, 24 tasks", partial(seed, 48, 24), 14, True),
+        ("84 commitments, 55 tasks", partial(seed, 84, 55), 14, True),
+        ("Scarce slot", seed_scarcity, 14, True),
+        ("Accepted off-grid time", seed_off_grid, 14, True),
+        ("Move trade-off, primary only", seed_tradeoff, 14, False),
+        ("Move trade-off, with alternative", seed_tradeoff, 14, True),
+        ("168 commitments, 125 tasks", partial(seed, 168, 125), 30, True),
+    ]
+    for label, seed_case, horizon, alternatives in cases:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "preview.sqlite3"
             with db.use_database(path):
@@ -76,32 +120,35 @@ def main():
                 db.init_db()
                 if not args.weekday_defaults:
                     db.update_user_preferences({"availability": [[["09:00", "18:00"]]] * 7})
-                if commitments:
-                    seed(commitments, tasks)
-                else:
-                    seed_scarcity()
+                seed_case()
                 samples = []
                 fingerprints = set()
-                with patch("planning_engine.schedule_now", return_value=NOW):
+                with (
+                    patch("planning_engine.schedule_now", return_value=NOW),
+                    patch("routes.planning_routes.plan_tasks", partial(plan_tasks, include_alternatives=alternatives)),
+                ):
                     for _ in range(args.repeats):
                         begin = perf_counter()
-                        response = client.post("/planning/preview", json={"horizon_days": 14})
+                        response = client.post("/planning/preview", json={"horizon_days": horizon})
                         samples.append(perf_counter() - begin)
                         if response.status_code != 200:
                             raise RuntimeError(response.get_data(as_text=True))
                         result = response.get_json()
                         result.pop("plan_id")
+                        for option in result["alternatives"]:
+                            option.pop("plan_id")
                         payload = json.dumps(result, sort_keys=True).encode()
                         fingerprints.add(hashlib.sha256(payload).hexdigest()[:16])
                 if len(fingerprints) != 1:
                     raise RuntimeError("The same schedule produced different previews")
                 fingerprint = fingerprints.pop()
-                planned = result["new_allocations"]
-                minutes = sum(elapsed_minutes(item["new_start"], item["new_end"]) for item in planned)
-                print(f"{commitments:2} commitments, {tasks:2} tasks: "
+                metrics = result["metrics"]
+                print(f"{label}: "
                       f"{median(samples) * 1000:8.1f} ms median, "
-                      f"{len(planned)} scheduled ({minutes} min), {len(result['infeasible'])} unresolved, "
-                      f"{len(result['moves'])} moves, result {fingerprint}",
+                      f"{metrics['scheduled_tasks']} scheduled ({metrics['scheduled_minutes']} min), "
+                      f"{metrics['unscheduled_tasks']} unresolved, {metrics['high_priority_deadlines_met']} high deadlines, "
+                      f"{metrics['changed_allocations']} moves, {len(result['alternatives'])} alternatives, "
+                      f"budget exhausted: {result['search_budget_exhausted']}, result {fingerprint}",
                       flush=True)
 
 

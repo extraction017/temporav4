@@ -73,6 +73,7 @@ def test_search_revisits_scarce_placements_against_an_exhaustive_oracle(client):
     assert capped["search_budget_exhausted"]
     assert capped["new_allocations"] == []
     assert len(capped["infeasible"]) == len(tasks)
+    assert {item["code"] for item in capped["infeasible"]} == {"search_limited"}
 
     plan = client.post("/planning/preview", json={"horizon_days": 1}).get_json()
     placed = {item["task_id"]: item for item in plan["new_allocations"]}
@@ -95,6 +96,21 @@ def test_valid_existing_off_grid_time_stays_and_priority_wins_overload(client):
     assert plan["moves"] == []
     assert [item["task_id"] for item in plan["new_allocations"]] == [high]
     assert [item["task_id"] for item in plan["infeasible"]] == [low]
+    assert plan["infeasible"][0]["code"] == "deadline_capacity"
+    risk = next(risk for risk in plan["deadline_risks"] if risk["additional_minutes_lower_bound"] > 0)
+    assert (risk["available_minutes"], risk["demand_minutes"], risk["additional_minutes_lower_bound"]) == (60, 120, 60)
+    assert set(risk["affected_ids"]) == {f"task:{high}", f"task:{low}"}
+
+
+def test_tight_search_budget_still_considers_high_priority_work(client):
+    for index in range(12):
+        _create(client, f"Low {index}", 60, "09:00", "10:00", priority="low")
+    high = _create(client, "High", 60, "09:00", "13:00", priority="high")
+    with db.get_connection() as conn:
+        events, preferences = _read_schedule(conn)
+    plan = _build_plan(events, preferences, 1, NOW, search_limit=8)
+    assert plan["search_budget_exhausted"]
+    assert high in {item["task_id"] for item in plan["new_allocations"]}
 
 
 def test_existing_invalid_allocation_still_blocks_overlapping_proposals(client):
@@ -109,3 +125,62 @@ def test_existing_invalid_allocation_still_blocks_overlapping_proposals(client):
     assert [item["task_id"] for item in plan["new_allocations"]] == [other]
     assert _apply(client, plan).status_code == 200
     assert client.get(f"/tasks/{existing}").get_json()["allocation"]["start"] == "2027-01-11T09:00:00"
+
+
+def test_fragmentation_diagnosis_is_distinct_from_insufficient_total_minutes(client):
+    db.update_user_preferences({"availability": [[["09:00", "09:30"], ["10:00", "10:30"]]] + [[]] * 6})
+    task = _create(client, "One continuous hour", 60, "09:00", "11:00")
+    plan = client.post("/planning/preview").get_json()
+    failure, = plan["infeasible"]
+    assert (failure["task_id"], failure["code"]) == (task, "fragmented")
+    assert (failure["free_minutes"], failure["longest_free_minutes"]) == (60, 30)
+    assert all(risk["additional_minutes_lower_bound"] == 0 for risk in plan["deadline_risks"])
+
+
+def test_overload_between_different_earliest_starts_and_deadlines(client):
+    first = _create(client, "Earlier cut-off", 60, "11:00", "12:00")
+    second = _create(client, "Later cut-off", 45, "11:30", "12:15")
+    plan = client.post("/planning/preview").get_json()
+    pressure = next(risk for risk in plan["deadline_risks"] if risk["additional_minutes_lower_bound"] > 0)
+    assert set(pressure["affected_ids"]) == {f"task:{first}", f"task:{second}"}
+    assert (pressure["available_minutes"], pressure["demand_minutes"], pressure["additional_minutes_lower_bound"]) == (75, 105, 30)
+    assert plan["capacity"]["free_minutes"] > 105
+
+
+@pytest.mark.parametrize("choose_alternative", [False, True])
+def test_alternatives_are_exact_and_apply_or_undo_independently(client, choose_alternative):
+    held = _create(client, "Flexible review", 60, "09:00", "13:00")
+    assert client.post(f"/tasks/{held}/schedule", json={"start": "2027-01-11T10:00"}).status_code == 200
+    urgent = _create(client, "Urgent handoff", 60, "10:00", "11:00", priority="high")
+    extra = _create(client, "Independent work", 30, "13:00", "14:00")
+    primary = client.post("/planning/preview").get_json()
+    alternative, = primary["alternatives"]
+    assert primary["metrics"]["scheduled_tasks"] == 3
+    assert primary["metrics"]["high_priority_deadlines_met"] == 1
+    assert primary["moves"][0]["reason"] == "Urgent handoff uses part of the previous time in this proposal."
+    assert alternative["metrics"]["scheduled_tasks"] == 2
+    assert alternative["metrics"]["high_priority_deadlines_met"] == 0
+    assert alternative["moves"] == []
+    assert {item["task_id"] for item in alternative["infeasible"]} == {urgent}
+    assert alternative["infeasible"][0]["reason"] == "Flexible review keeps its existing time in this option."
+    chosen, sibling = (alternative, primary) if choose_alternative else (primary, alternative)
+    assert chosen["plan_id"] != sibling["plan_id"]
+    assert _apply(client, {**chosen, "plan_id": sibling["plan_id"]}).status_code == 409
+    assert _apply(client, chosen).status_code == 200
+    assert _apply(client, sibling).status_code == 409
+    assert client.get(f"/tasks/{extra}").get_json()["scheduled"]
+    assert client.get(f"/tasks/{urgent}").get_json()["scheduled"] is not choose_alternative
+    assert client.post("/undo").status_code == 200
+    assert client.get(f"/tasks/{held}").get_json()["allocation"]["start"] == "2027-01-11T10:00:00"
+    assert not client.get(f"/tasks/{extra}").get_json()["scheduled"]
+    assert not client.get(f"/tasks/{urgent}").get_json()["scheduled"]
+
+
+def test_availability_change_invalidates_a_preview(client):
+    task = _create(client, "Affected", 60, "09:00", "14:00")
+    preview = client.post("/planning/preview").get_json()
+    saved = client.get("/preferences").get_json()
+    saved["availability"][0] = [["12:00", "17:00"]]
+    assert client.put("/preferences", json=saved).status_code == 200
+    assert _apply(client, preview).status_code == 409
+    assert not client.get(f"/tasks/{task}").get_json()["scheduled"]

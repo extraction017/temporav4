@@ -57,7 +57,7 @@ def _move_work_hours_to_noon():
 
 
 def _preview(client):
-    response = client.post("/planning/preview", json={"horizon_days": 3})
+    response = client.post("/planning/preview", json={"horizon_days": 4})
     assert response.status_code == 200
     return response.get_json()
 
@@ -311,12 +311,13 @@ def test_infeasible_task_is_reported_when_its_deadline_window_is_full():
     task = _add_task(day, deadline_hour=18, duration=120, start_hour=7)
     client = app.test_client()
 
-    preview = client.post("/planning/preview", json={"horizon_days": 2})
+    preview = client.post("/planning/preview", json={"horizon_days": 4})
 
     assert preview.status_code == 200
     result = preview.get_json()
     assert result["moves"] == []
     assert [item["id"] for item in result["infeasible"]] == [task["id"]]
+    assert result["infeasible"][0]["code"] == "insufficient_time"
 
 
 def test_planning_routes_reject_invalid_request_shapes():
@@ -743,6 +744,7 @@ def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkey
 
     assert preview["moves"] == []
     assert [item["id"] for item in preview["infeasible"]] == [event["id"]]
+    assert preview["infeasible"][0]["code"] == "invalid_requirements"
     with db.get_connection() as connection:
         events, current_preferences = planning_engine._read_schedule(connection)
     proposed = {

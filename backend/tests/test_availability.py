@@ -73,3 +73,21 @@ def test_capacity_counts_elapsed_minutes_in_split_windows_across_dst():
     for date, expected in ((datetime(2027, 3, 28), 60), (datetime(2027, 10, 31), 150)):
         capacity = PlanningCapacity(preferences, [], date, date.replace(hour=6)).summarize([], timedelta())
         assert capacity["configured_minutes"] == expected
+
+
+def test_initialization_adds_the_new_profile_alongside_existing_calendar_data():
+    with db.get_connection() as conn:
+        conn.execute("DROP TABLE scheduling_preferences")
+        conn.execute("CREATE TABLE user_preferences (work_start TEXT, work_end TEXT)")
+        conn.execute("INSERT INTO user_preferences VALUES ('03:00', '04:00')")
+        conn.execute("INSERT INTO tasks (title, duration) VALUES ('Existing task', 60)")
+        conn.execute(
+            "INSERT INTO events (title, type, priority, start_time, end_time) "
+            "VALUES ('Existing event', 'event', 'medium', '2027-01-11T08:00', '2027-01-11T09:00')"
+        )
+    db.init_db()
+    db.init_db()
+    client = app.test_client()
+    assert client.get("/preferences").get_json()["availability"][0] == [["09:00", "17:00"]]
+    assert [task["title"] for task in client.get("/tasks").get_json()] == ["Existing task"]
+    assert [event["title"] for event in client.get("/events").get_json()] == ["Existing event"]

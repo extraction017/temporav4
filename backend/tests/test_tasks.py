@@ -5,7 +5,6 @@ import pytest
 
 from app import app
 from database import DatabaseManager, db
-from utils.datetime_utils import schedule_now
 
 
 def test_preview_preserves_a_valid_allocation_that_cannot_be_moved(monkeypatch):
@@ -416,9 +415,12 @@ def test_same_second_actions_use_database_operation_order_and_preserve_task_fact
     assert not client.get("/history/undo-status").get_json()["can_undo"]
 
 
-def test_mixed_plan_undo_restores_the_original_allocation_and_inbox():
+def test_mixed_plan_undo_restores_the_original_allocation_and_inbox(monkeypatch):
+    now = datetime(2027, 1, 11, 8)
+    monkeypatch.setattr("planning_engine.schedule_now", lambda **_: now)
+    monkeypatch.setattr("task_service.schedule_now", lambda **_: now)
     client = app.test_client()
-    day = (schedule_now() + timedelta(days=1)).date().isoformat()
+    day = now.date().isoformat()
     moving = client.post("/tasks", json={
         "title": "Flexible work", "priority": "low", "duration": 60,
         "earliest_start": f"{day}T09:00:00", "deadline": f"{day}T17:00:00",
