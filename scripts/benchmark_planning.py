@@ -16,7 +16,7 @@ os.environ["TEMPORA_TESTING"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from app import app
-from database import db
+from database import DB_FILE, db
 
 
 NOW = datetime(2027, 1, 11, 8)
@@ -55,7 +55,8 @@ def main():
         with TemporaryDirectory() as directory:
             path = Path(directory) / "preview.sqlite3"
             with db.use_database(path):
-                if Path(db.db_path).resolve() != path.resolve():
+                if (Path(db.db_path).resolve() != path.resolve()
+                        or path.resolve() == Path(DB_FILE).resolve() or path.exists()):
                     raise RuntimeError("The benchmark requires its disposable database")
                 db.init_db()
                 seed(commitments, tasks)

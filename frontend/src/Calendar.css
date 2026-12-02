@@ -680,6 +680,20 @@ button:disabled { opacity: .55; cursor: default; }
 .settings-form .theme-choice button[aria-pressed="true"] { color: var(--accent-ink); background: var(--cobalt-soft); }
 .settings-form .settings-section { background: transparent; padding: 0 0 6px; margin-bottom: 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
 .settings-form .settings-section h3 { font-size: 13px; margin: 0 0 7px; }
+.settings-dialog { width: min(590px, calc(100vw - 28px)); }
+.settings-form .availability-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 7px 14px; }
+.availability-settings h3 { align-self: center; }
+.settings-form .copy-availability { justify-self: end; }
+.availability-day { border: 0; border-top: 1px solid var(--line); padding: 5px 0 6px; margin: 0; min-width: 0; }
+.availability-day legend { font-size: 12px; font-weight: 600; padding-right: 7px; }
+.availability-window { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 5px; margin-bottom: 4px; }
+.availability-window input { min-width: 0; padding: 3px 4px; background: var(--control-surface); color: var(--ink); border: 1px solid var(--line); border-radius: 5px; font: inherit; font-size: 13px; }
+.availability-empty { font-size: 12px; margin-right: 4px; }
+.availability-add { padding: 4px 7px; font-size: 12px; }
+@media (max-width: 525px) {
+  .settings-form .availability-settings { grid-template-columns: minmax(0, 1fr); }
+  .settings-form .copy-availability { justify-self: start; }
+}
 .search-filters { border-bottom: 1px solid var(--line); margin-bottom: 10px; padding: 7px 0; }
 .search-filters summary { cursor: pointer; font-size: 12px; color: var(--ink-soft); }
 .event-form .form-group > label, .work-form .form-group > label { font-size: 12px; letter-spacing: 0; }

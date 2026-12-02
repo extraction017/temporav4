@@ -698,7 +698,7 @@ const Calendar = ({ theme, onThemeChange }) => {
             ))}
           </details>
           <div className="sidebar-utilities">
-            <button type="button" onClick={() => setShowSettings(true)}><Icon name="preferences" /> Preferences</button>
+            <button type="button" disabled={!preferences} onClick={() => setShowSettings(true)}><Icon name="preferences" /> Preferences</button>
           </div>
         </aside>}
         <main className="calendar-stage" aria-label="Calendar workspace" aria-busy={eventsLoading}>

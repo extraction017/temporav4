@@ -16,8 +16,7 @@ class TestScorePredictor(unittest.TestCase):
         self.preferences = {
             'sleep_start': '23:00',
             'sleep_end': '07:00',
-            'work_start': '09:00',
-            'work_end': '18:00'
+            "availability": [[["09:00", "18:00"]]] * 7
         }
         
         # Base schedule with some existing events

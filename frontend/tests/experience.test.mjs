@@ -79,6 +79,30 @@ test('capture stays in the inbox and plan review applies and undoes the current 
 
   await page.goto(origin, { waitUntil: 'domcontentloaded' });
   await button('Urgent handoff', lane).waitFor();
+  await page.getByRole('main', { name: 'Calendar workspace' }).getByRole('table').waitFor();
+  await button('Preferences').click();
+  const settings = page.getByRole('dialog', { name: 'Preferences' });
+  const monday = settings.getByRole('group', { name: 'Monday' });
+  assert.equal(await monday.getByLabel('Monday start 1').inputValue(), '09:00');
+  await settings.getByRole('group', { name: 'Saturday' }).getByText('Unavailable').waitFor();
+  await button('Dark', settings).click();
+  await page.locator('.App[data-theme="dark"]').waitFor();
+  await monday.getByLabel('Monday end 1').fill('12:00');
+  await button('Add Monday window', monday).click();
+  await monday.getByLabel('Monday start 2').fill('14:00');
+  await monday.getByLabel('Monday end 2').fill('17:00');
+  await button('Copy Monday to weekdays', settings).click();
+  assert.equal(await settings.getByLabel('Friday start 2').inputValue(), '14:00');
+  const preferenceSaved = page.waitForResponse(response => response.request().method() === 'PUT' &&
+    response.url() === `${origin}/api/preferences`);
+  await button('Save preferences', settings).click();
+  assert.equal((await preferenceSaved).status(), 200);
+  await settings.waitFor({ state: 'hidden' });
+  await button('Preferences').click();
+  assert.equal(await monday.getByLabel('Monday start 2').inputValue(), '14:00');
+  await button('Light', settings).click();
+  await page.locator('.App[data-theme="light"]').waitFor();
+  await button('Cancel', settings).click();
   assert.equal(await page.locator('.event-proposed').count(), 0);
   const input = lane.getByRole('textbox', { name: 'New task' });
   await input.fill('Quick note');

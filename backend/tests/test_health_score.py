@@ -15,8 +15,7 @@ class TestHealthScoreCalculator:
     def default_preferences(self):
         """Standard user preferences"""
         return {
-            'work_start': '09:00',
-            'work_end': '17:00',
+            "availability": [[["09:00", "17:00"]]] * 5 + [[], []],
             'sleep_start': '22:00',
             'sleep_end': '07:00'
         }

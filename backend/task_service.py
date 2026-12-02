@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, LockedEventError, db
-from scheduling.core import find_candidate_slots, overlaps_events, overlaps_sleep, wall_datetime, within_work_hours
+from scheduling.core import find_candidate_slots, overlaps_events, wall_datetime, within_availability
 from utils.datetime_utils import (
     allocation_endpoint, resolve_local_datetime, schedule_now,
 )
@@ -87,10 +87,8 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
     deadline = task.get("deadline")
     if deadline and end_utc > resolve_local_datetime(deadline).astimezone(timezone.utc):
         raise ValueError("Allocation ends after the deadline")
-    if not within_work_hours(start_wall, end_wall, preferences) or overlaps_sleep(
-        start_wall, end_wall, preferences
-    ):
-        raise ValueError("Allocation is outside permitted work hours")
+    if not within_availability(start_utc, end_utc, preferences):
+        raise ValueError("Allocation is outside scheduling availability")
     if overlaps_events(start_utc, end_utc, events):
         raise EventConflictError("Time slot is occupied")
     return start_wall, end_wall

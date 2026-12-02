@@ -452,7 +452,7 @@ def test_mixed_plan_undo_restores_the_original_allocation_and_inbox():
 ])
 def test_repeated_hour_allocation_endpoints_cannot_be_persisted(interval):
     db.update_user_preferences({
-        "work_start": "01:00", "work_end": "05:00", "sleep_start": "19:00", "sleep_end": "00:00",
+        "availability": [[["01:00", "05:00"]]] * 7, "sleep_start": "19:00", "sleep_end": "00:00",
     })
     client = app.test_client()
     task = client.post("/tasks", json={"title": "Overnight work", "duration": 30}).get_json()

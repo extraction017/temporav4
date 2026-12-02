@@ -10,6 +10,7 @@ from utils.datetime_utils import (
     resolve_local_datetime,
     schedule_now,
 )
+from scheduling.capacity import PlanningCapacity
 from scheduling.core import find_candidate_slots
 from task_service import _allocation_bounds, record_task_fact, record_task_operation, task_state
 
@@ -62,27 +63,7 @@ def _read_schedule(conn):
             "_unscheduled": True,
             "_version": row["updated_at"],
         })
-    row = conn.execute(
-        "SELECT sleep_start, sleep_end, work_start, work_end, round_to_minutes, updated_at "
-        "FROM user_preferences WHERE user_id = ?",
-        (1,),
-    ).fetchone()
-    preferences = {
-        "sleep_start": row["sleep_start"],
-        "sleep_end": row["sleep_end"],
-        "work_start": row["work_start"],
-        "work_end": row["work_end"],
-        "round_to_minutes": row["round_to_minutes"],
-        "_version": row["updated_at"],
-    } if row else {
-        "sleep_start": "23:00",
-        "sleep_end": "07:00",
-        "work_start": "09:00",
-        "work_end": "18:00",
-        "round_to_minutes": 5,
-        "_version": None,
-    }
-    return events, preferences
+    return events, db._preferences(conn, versioned=True)
 
 
 def _plan_id(events, preferences):
@@ -198,6 +179,14 @@ def _build_plan(events, preferences, horizon_days, now):
             break
         retained.update(newly_retained)
 
+    protected = [*anchors, *(task for task in tasks if task["id"] in retained)]
+    capacity = PlanningCapacity(preferences, protected, now, horizon_end)
+    demand = [task["duration"] for task in tasks if task.get("duration")]
+    capacity_summary = capacity.summarize(
+        [task for task in tasks if not task.get("_unscheduled") and task["id"] not in retained],
+        timedelta(minutes=min(demand, default=0)),
+    )
+    capacity_summary["demand_minutes"] = sum(demand)
     return {
         "moves": moves,
         "new_allocations": allocations,
@@ -207,6 +196,7 @@ def _build_plan(events, preferences, horizon_days, now):
         } for task in failures],
         "task_count": len(tasks),
         "horizon_days": horizon_days,
+        "capacity": capacity_summary,
     }
 
 

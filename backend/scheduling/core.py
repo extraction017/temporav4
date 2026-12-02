@@ -2,6 +2,10 @@ from bisect import bisect_left, bisect_right
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 
+from scheduling.availability import (
+    WeeklyAvailability, _day_offsets, _project_windows, interval_minutes,
+    merge_intervals, sleep_intervals, subtract_intervals,
+)
 from utils.datetime_utils import (
     get_schedule_timezone,
     parse_datetime,
@@ -48,27 +52,14 @@ def ceil_to_interval(value, interval_minutes):
 def overlaps_sleep(start, end, preferences):
     sleep_start = parse_time_string(preferences.get("sleep_start", "23:00"))
     sleep_end = parse_time_string(preferences.get("sleep_end", "07:00"))
-    return any(
-        start < sleep_finish and end > sleep_begin
-        for sleep_begin, sleep_finish in _sleep_intervals(
-            start.date(), end.date(), sleep_start, sleep_end
-        )
-    )
-
-
-def _sleep_intervals(first_day, last_day, sleep_start, sleep_end):
-    if sleep_start == sleep_end:
-        return
-    sleep_end_is_next_day = sleep_end <= sleep_start
-    day = first_day - timedelta(days=1) if sleep_end_is_next_day else first_day
+    start_utc, end_utc = _instant(start), _instant(end)
+    day, last_day = wall_datetime(start).date(), wall_datetime(end).date()
     while day <= last_day:
-        sleep_begin = datetime.combine(day, sleep_start)
-        sleep_finish = datetime.combine(
-            day + timedelta(days=1) if sleep_end_is_next_day else day,
-            sleep_end,
-        )
-        yield sleep_begin, sleep_finish
+        if any(start_utc < finish and end_utc > begin for begin, finish in
+               _project_windows(day, tuple(sleep_intervals(day, day, sleep_start, sleep_end)))):
+            return True
         day += timedelta(days=1)
+    return False
 
 
 def _instant(value):
@@ -112,16 +103,10 @@ def overlaps_events(start, end, events, exclude_id=None):
     return False
 
 
-def within_work_hours(start, end, preferences):
-    work_start = parse_time_string(preferences.get("work_start", "09:00"))
-    work_end = parse_time_string(preferences.get("work_end", "18:00"))
-    if work_start >= work_end:
-        return False
-    if start.date() != end.date():
-        return False
-    day_start = datetime.combine(start.date(), work_start)
-    day_end = datetime.combine(start.date(), work_end)
-    return start >= day_start and end <= day_end
+def within_availability(start, end, preferences, *, include_sleep=False):
+    return WeeklyAvailability(preferences).contains(
+        _instant(start), _instant(end), wall_datetime(start).date(), include_sleep=include_sleep
+    )
 
 
 def _preferred_window(preferred):
@@ -154,10 +139,14 @@ class ScheduleIntervals:
                 local_start, _ = _bound(start)
                 if local_start is not None:
                     self.categories[local_start.date(), event.get("category")] += 1
-                intervals.append((_instant(start), _instant(end)))
+                first, last = _instant(start), _instant(end)
+                if last <= first:
+                    self.invalid = True
+                intervals.append((first, last))
             except (TypeError, ValueError):
                 self.invalid = True
         self.intervals = sorted(intervals)
+        self.occupied = merge_intervals(intervals)
         self.starts = []
         self.ends = sorted(end for _, end in intervals)
         self.max_ends = []
@@ -165,6 +154,9 @@ class ScheduleIntervals:
             self.starts.append(start)
             self.max_ends.append(max(end, self.max_ends[-1]) if self.max_ends else end)
         self.loads = {}
+
+    def free(self, windows):
+        return [] if self.invalid else subtract_intervals(windows, self.occupied)
 
     def overlaps(self, start, end):
         index = bisect_left(self.starts, end) - 1
@@ -186,13 +178,10 @@ class ScheduleIntervals:
         if day not in self.loads:
             day_start = _instant(datetime.combine(day, time.min))
             day_end = _instant(datetime.combine(day + timedelta(days=1), time.min))
-            total = 0
-            for index in range(bisect_left(self.starts, day_end)):
-                start, end = self.intervals[index]
-                overlap = min(end, day_end) - max(start, day_start)
-                if overlap > timedelta():
-                    total += int(overlap.total_seconds() / 60)
-            self.loads[day] = total
+            self.loads[day] = interval_minutes(
+                (max(start, day_start), min(end, day_end))
+                for start, end in self.occupied if start < day_end and end > day_start
+            )
         return self.loads[day]
 
 
@@ -306,60 +295,46 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
         return []
     interval = max(1, int(preferences.get("round_to_minutes", 15)))
     candidates = []
-    schedule = ScheduleIntervals(schedule)
+    if not isinstance(schedule, ScheduleIntervals):
+        schedule = ScheduleIntervals(schedule)
     if schedule.invalid:
         return []
     existing = _existing_slot(task)
     window = _preferred_window(task.get("preferred_time"))
-    work_start = parse_time_string(preferences.get("work_start", "09:00"))
-    work_end = parse_time_string(preferences.get("work_end", "18:00"))
-    sleep_start = parse_time_string(preferences.get("sleep_start", "23:00"))
-    sleep_end = parse_time_string(preferences.get("sleep_end", "07:00"))
-    if work_start >= work_end:
-        return []
+    availability = WeeklyAvailability(preferences)
     step = timedelta(minutes=interval)
     duration_delta = timedelta(minutes=duration_minutes)
+    zone = get_schedule_timezone()
+    lower_bound = max(earliest_utc or now_utc, now_utc)
 
-    day = earliest.date()
+    day = lower_bound.astimezone(zone).date()
     while day <= deadline.date():
-        day_start = datetime.combine(day, work_start)
-        cursor = ceil_to_interval(max(day_start, earliest), interval)
-        day_end = min(datetime.combine(day, work_end), deadline)
-        sleep_intervals = tuple(_sleep_intervals(day, day, sleep_start, sleep_end))
-        while cursor <= day_end:
-            try:
-                start_aware = resolve_local_datetime(cursor, ambiguous="reject")
-                start_utc = start_aware.astimezone(timezone.utc)
-                end_utc = start_utc + duration_delta
-                slot_end_aware = end_utc.astimezone(get_schedule_timezone())
-                slot_end = slot_end_aware.replace(tzinfo=None)
-                resolve_local_datetime(slot_end, ambiguous="reject")
-            except (OverflowError, ValueError):
-                cursor += step
-                continue
-            if (
-                earliest_utc is not None and start_utc < earliest_utc
-            ) or (
-                now_utc is not None and start_utc < now_utc
-            ):
-                cursor += step
-                continue
-            if deadline_utc is not None and end_utc > deadline_utc:
-                cursor += step
-                continue
-            if slot_end > day_end:
-                cursor += step
-                continue
-            if (
-                not any(cursor < sleep_finish and slot_end > sleep_begin
-                        for sleep_begin, sleep_finish in sleep_intervals)
-                and not schedule.overlaps(start_utc, end_utc)
-            ):
-                score = _score_candidate(
-                    task, cursor, start_utc, end_utc, schedule, deadline_utc, existing, window,
-                )
-                candidates.append((score, cursor, slot_end, start_utc))
-            cursor += step
+        offsets = _day_offsets(day)
+        for free_start, free_end in schedule.free(availability.day(day)):
+            first = max(free_start, lower_bound)
+            last_start = min(free_end, deadline_utc) - duration_delta
+            for segment_start, segment_end, offset in offsets:
+                segment_first = max(first, segment_start)
+                if segment_first > last_start:
+                    continue
+                cursor = ceil_to_interval((segment_first + offset).replace(tzinfo=None), interval)
+                start_utc = (cursor - offset).replace(tzinfo=timezone.utc)
+                while start_utc <= last_start and start_utc < segment_end:
+                    end_utc = start_utc + duration_delta
+                    slot_end = end_utc.astimezone(zone).replace(tzinfo=None)
+                    try:
+                        if len(offsets) != 1:
+                            resolve_local_datetime(cursor)
+                            resolve_local_datetime(slot_end)
+                    except ValueError:
+                        pass
+                    else:
+                        score = _score_candidate(
+                            task, cursor, start_utc, end_utc, schedule, deadline_utc, existing, window,
+                        )
+                        candidates.append((score, cursor, slot_end, start_utc))
+                    start_utc += step
+                    cursor += step
         day += timedelta(days=1)
 
     candidates.sort(key=lambda candidate: (-candidate[0], candidate[3]))

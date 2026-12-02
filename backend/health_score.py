@@ -9,6 +9,7 @@ but give much higher weight to active recovery (Recreational/Meal events).
 
 from datetime import datetime, timedelta, time
 from collections import defaultdict
+from scheduling.availability import WeeklyAvailability
 
 
 class HealthScoreCalculator:
@@ -29,7 +30,7 @@ class HealthScoreCalculator:
         
         Args:
             events: List of event dictionaries with keys: id, title, category, start_time, end_time, notes
-            preferences: User preferences dictionary with keys: work_start, work_end, sleep_start, sleep_end
+            preferences: Weekly availability and sleep hours
         """
         self.events = events
         self.preferences = preferences
@@ -188,13 +189,12 @@ class HealthScoreCalculator:
         long_day_penalty = max(0, (long_days - 1) * 3)
         
         # Weekend/night work penalty
-        work_start = self._parse_time_string(self.preferences.get('work_start', '09:00'))
-        work_end = self._parse_time_string(self.preferences.get('work_end', '18:00'))
+        week = WeeklyAvailability(self.preferences).week
         
         weekend_night_minutes = 0
         for event in work_events:
             dt = self._parse_iso(event['start'])
-            if dt.weekday() >= 5 or not (work_start <= dt.time() < work_end):
+            if not any(start <= dt.time() < end for start, end in week[dt.weekday()]):
                 weekend_night_minutes += self._calculate_duration(event)
         
         weekend_penalty = weekend_night_minutes / 60

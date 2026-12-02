@@ -30,6 +30,8 @@ db.init_db()
 
 client = app.test_client()
 date = (schedule_now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+while date.weekday() >= 5:
+    date += timedelta(days=1)
 
 
 def create_task(**data):

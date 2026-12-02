@@ -49,7 +49,7 @@ def _add_task(
 
 def _move_work_hours_to_noon():
     preferences = db.get_user_preferences()
-    preferences["work_start"] = "12:00"
+    preferences["availability"] = [[["12:00", "18:00"]]] * 7
     db.update_user_preferences(preferences)
 
 
@@ -106,7 +106,7 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
     rejected_undo = client.post("/undo")
     assert rejected_undo.status_code == 409
     assert db.get_event_by_id(task["id"]) == updated
-    db.update_user_preferences({"work_start": "09:00"})
+    db.update_user_preferences({"availability": [[["09:00", "18:00"]]] * 7})
 
     undone = client.post("/undo")
     assert undone.status_code == 200
@@ -341,8 +341,7 @@ def test_candidate_slots_round_up_after_earliest_without_before_deadline():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "09:00",
-        "work_end": "18:00",
+        "availability": [[["09:00", "18:00"]]] * 7,
         "sleep_start": "23:00",
         "sleep_end": "07:00",
         "round_to_minutes": 15,
@@ -372,8 +371,7 @@ def test_sleep_and_work_boundaries_exclude_midnight_crossing_slot():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "07:00",
-        "work_end": "18:00",
+        "availability": [[["07:00", "18:00"]]] * 7,
         "sleep_start": "23:00",
         "sleep_end": "07:00",
         "round_to_minutes": 15,
@@ -466,8 +464,7 @@ def test_dst_earliest_and_deadline_reject_outside_window():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -512,8 +509,7 @@ def test_candidate_iteration_skips_nonexistent_spring_hour():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -549,8 +545,7 @@ def test_candidate_iteration_skips_both_repeated_autumn_hours():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -581,8 +576,7 @@ def test_autumn_transition_candidate_duration_uses_elapsed_time():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -617,8 +611,7 @@ def test_spring_candidate_duration_uses_elapsed_time():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -652,8 +645,7 @@ def test_candidate_scoring_uses_elapsed_deadline_slack_across_spring_gap():
     from scheduling.core import score_candidate
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "07:00",
+        "availability": [[["01:00", "07:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -681,8 +673,7 @@ def test_impossible_nonexistent_spring_window_returns_no_candidates():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -704,8 +695,7 @@ def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkey
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -833,8 +823,7 @@ def test_preview_apply_preserves_actual_now_in_repeated_hour(monkeypatch):
 
     preferences = db.get_user_preferences()
     preferences.update({
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -889,8 +878,7 @@ def test_conflict_and_deadline_comparisons_preserve_offset_aware_instants():
     )
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -922,8 +910,7 @@ def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
 
     preferences = db.get_user_preferences()
     preferences.update({
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -1035,8 +1022,7 @@ def test_initial_placement_has_no_stability_bonus_but_replanning_does():
     from scheduling.core import score_candidate
 
     preferences = {
-        "work_start": "09:00",
-        "work_end": "18:00",
+        "availability": [[["09:00", "18:00"]]] * 7,
         "sleep_start": "23:00",
         "sleep_end": "07:00",
         "round_to_minutes": 15,

@@ -7,6 +7,11 @@ from app import app
 from database import DatabaseManager, EventConflictError, db
 
 
+@pytest.fixture(autouse=True)
+def recurring_availability():
+    db.update_user_preferences({"availability": [[["09:00", "17:00"]]] * 7})
+
+
 def _start_date(days=2):
     return (datetime.now() + timedelta(days=days)).replace(
         hour=9, minute=0, second=0, microsecond=0

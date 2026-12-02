@@ -85,15 +85,6 @@ export const DEFAULT_FORM_DATA = {
   notes: "",
 };
 
-// Default preferences
-export const DEFAULT_PREFERENCES = {
-  sleep_start: '23:00',
-  sleep_end: '07:00',
-  work_start: '09:00',
-  work_end: '18:00',
-  round_to_minutes: 5
-};
-
 // Default preferred time window
 export const DEFAULT_PREFERRED_TIME = {
   enabled: false,
