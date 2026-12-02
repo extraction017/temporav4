@@ -1,12 +1,12 @@
 from datetime import datetime, timedelta
-from math import exp
+from math import exp, log
 from random import Random
 from statistics import mean
 
 import pytest
 
 from app import app
-from personalization import duration_factor
+from personalization import derive_profile, duration_factor, temporal_estimate, utc_stamp
 
 
 @pytest.fixture
@@ -129,7 +129,7 @@ def test_multi_month_duration_predictions_use_only_prior_observations():
         "drift": lambda day: 70 + day / 4,
     }
     for name, actual_for_day in scenarios.items():
-        absolute_errors = [[], [], []]
+        absolute_errors = [[], [], [], []]
         for seed in range(5):
             random = Random(seed)
             history = []
@@ -140,13 +140,89 @@ def test_multi_month_duration_predictions_use_only_prior_observations():
                 recent = [(day - experienced, 60, minutes) for experienced, minutes in history]
                 factor, support = duration_factor(recent)
                 adaptive = 60 * exp(factor) if len(history) >= 3 and support >= 2 else 60
-                for errors, prediction in zip(absolute_errors, (60, single, adaptive)):
+                previous, _ = temporal_estimate([(age, max(-log(2), min(log(2), log(minutes / estimate))))
+                                                 for age, estimate, minutes in recent], (7, 60))
+                previous = 60 * exp(previous) if len(history) >= 3 and support >= 2 else 60
+                for errors, prediction in zip(absolute_errors, (60, single, previous, adaptive)):
                     errors.append(abs(prediction - typical))
                 if day in {64, 130}:
                     actual *= 5
                 history.append((day, actual))
                 single = 0.15 * actual + 0.85 * single
-        baseline_mae, single_mae, adaptive_mae = map(mean, absolute_errors)
-        print(f"{name}: static {baseline_mae:.1f}, single EWMA {single_mae:.1f}, adaptive {adaptive_mae:.1f} minutes MAE")
+        baseline_mae, single_mae, previous_mae, adaptive_mae = map(mean, absolute_errors)
+        print(f"{name}: static {baseline_mae:.1f}, single EWMA {single_mae:.1f}, "
+              f"two scales {previous_mae:.1f}, adaptive {adaptive_mae:.1f} minutes MAE against scenario centers")
         assert adaptive_mae < baseline_mae
         assert adaptive_mae < single_mae
+        assert adaptive_mae < previous_mae
+
+
+@pytest.mark.parametrize("preferred_day", [2, 4])
+def test_distinct_manual_weekday_choices_produce_different_valid_plans(learning_calendar, preferred_day):
+    client, clock = learning_calendar
+    client.put("/personalization", json={"enabled": True})
+    anchor = clock[0]
+    for weeks in (3, 2, 1):
+        clock[0] = anchor - timedelta(weeks=weeks)
+        url = create_task(client)
+        start = clock[0].replace(hour=10)
+        block = client.post(f"{url}/schedule", json={"start": start.isoformat()}).get_json()["allocations"][0]
+        selected = start + timedelta(days=preferred_day)
+        result = client.put(f"/events/{block['id']}", json={"start": selected.isoformat(),
+                                                           "end": (selected + timedelta(hours=1)).isoformat()})
+        assert result.status_code == 200
+        assert client.post(f"{url}/complete").status_code == 200
+    clock[0] = anchor
+    profile = client.get("/personalization").get_json()
+    assert profile["preferred_weekdays"]["Work"] == {"weekday": preferred_day, "count": 3}
+    assert profile["preferred_periods"] == {}
+    url = create_task(client, deadline=(anchor + timedelta(days=4, hours=9)).isoformat())
+    preview = client.post("/planning/preview", json={"horizon_days": 5}).get_json()
+    block, = preview["new_allocations"]
+    assert block["task_id"] == int(url.rsplit("/", 1)[1])
+    assert datetime.fromisoformat(block["new_start"]).weekday() == preferred_day
+    assert block["code"] == "learned_time"
+    payload = {field: preview[field] for field in ("plan_id", "moves", "new_allocations")}
+    assert client.post("/planning/apply", json=payload).status_code == 200
+    assert client.get("/personalization").get_json()["time_choices"] == 3
+
+
+def test_empty_sparse_conflicting_and_inactive_histories_use_defaults():
+    now = datetime(2027, 1, 11, 12)
+    settings = {"enabled": True}
+    facts = [(index, "Work", 60, 110, utc_stamp(now - timedelta(days=index))) for index in range(1, 5)]
+    empty = derive_profile((settings, [], [], [], ""), now)
+    assert empty["duration"] == {} and empty["preferred_weekdays"] == {}
+    assert derive_profile((settings, facts[:2], [], [], ""), now)["duration"] == {}
+    choices = [(index, '{"dimension":"weekday","chosen":%d,"other":%d,"category":"Work","at":"%s"}' %
+                (index % 2, 1 - index % 2, utc_stamp(now - timedelta(days=index)))) for index in range(6)]
+    assert derive_profile((settings, facts, choices, [], ""), now)["preferred_weekdays"] == {}
+    assert derive_profile((settings, facts, choices, [], ""), now + timedelta(days=400))["duration"] == {}
+
+
+def test_typical_block_suggestion_requires_manual_sizing_and_explicit_report(learning_calendar):
+    client, clock = learning_calendar
+    client.put("/personalization", json={"enabled": True})
+    automatic = create_task(client, max_blocks=2)
+    preview = client.post("/planning/preview").get_json()
+    assert client.post("/planning/apply", json={field: preview[field] for field in
+                                              ("plan_id", "moves", "new_allocations")}).status_code == 200
+    automatic_block, = client.get(automatic).get_json()["allocations"]
+    clock[0] = clock[0].replace(hour=11)
+    assert client.put(f"{automatic}/allocations/{automatic_block['id']}/report", json={"outcome": "completed", "actual_minutes": 60}).status_code == 200
+    assert client.get("/personalization").get_json()["block_reports"] == 0
+    target = create_task(client, max_blocks=3)
+    for _ in range(3):
+        clock[0] = (clock[0] + timedelta(days=1)).replace(hour=8)
+        task = create_task(client, max_blocks=3, duration=120)
+        result = client.post(f"{task}/schedule", json={"start": clock[0].replace(hour=9).isoformat(), "planned_minutes": 60})
+        block = result.get_json()["allocations"][0]
+        clock[0] = clock[0].replace(hour=10)
+        report = f"{task}/allocations/{block['id']}/report"
+        assert client.put(report, json={"outcome": "completed", "actual_minutes": 70}).status_code == 200
+    typical = client.get(target).get_json()["recommended_block"]
+    assert typical["count"] == 3 and 45 < typical["minutes"] <= 70
+    assert client.put(report, json={"actual_minutes": 10}).status_code == 200
+    assert client.get(target).get_json()["recommended_block"]["minutes"] < typical["minutes"]
+    assert client.post("/undo").status_code == 200
+    assert client.get(target).get_json()["recommended_block"] == typical

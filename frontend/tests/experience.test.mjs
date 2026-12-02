@@ -271,8 +271,11 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Preferences').click();
   const personalization = settings.getByRole('checkbox', { name: 'Use past effort reports and time choices' });
   await personalization.check();
-  await settings.getByText('3 effort reports · 3 time choices').waitFor();
+  await settings.getByText('3 effort reports · 6 time choices').waitFor();
   await settings.getByText('Work · afternoon · 3 choices').waitFor();
+  await settings.getByText('Personal · Friday · 3 choices').waitFor();
+  await settings.getByText('3 manually sized work blocks reported').waitFor();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-evidence-dark.png') });
   await button('Cancel', settings).click();
 
   blockDay.setUTCDate(blockDay.getUTCDate() + 1);
@@ -284,7 +287,18 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   } });
   assert.equal(createdReport.status(), 201);
   const followupId = (await createdReport.json()).id;
+  const sampleSplit = await page.request.post(`${origin}/api/tasks`, { data: {
+    title: 'Try a suggested block', category: 'Work', duration: 120, max_blocks: 2,
+  } });
+  assert.equal(sampleSplit.status(), 201);
+  const sampleSplitId = (await sampleSplit.json()).id;
   await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Try a suggested block', lane).click();
+  await work.getByText('Add work block').click();
+  await work.getByRole('button', { name: /from 3 past work blocks/ }).click();
+  assert.ok(Number(await work.getByLabel('Planned minutes').inputValue()) >= 45);
+  await button('Cancel', taskDialog).click();
+  assert.equal((await page.request.post(`${origin}/api/tasks/${sampleSplitId}/cancel`, { data: {} })).status(), 200);
   await button('Follow-up design', lane).click();
   const recommended = taskDialog.getByRole('button', { name: /^Use suggested estimate/ });
   await recommended.click();
@@ -316,7 +330,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Cancel', taskDialog).click();
   await button('Preferences').click();
   await button('Light', settings).click();
-  await settings.getByText('4 effort reports · 3 time choices').waitFor();
+  await settings.getByText('4 effort reports · 6 time choices').waitFor();
   await button('Reset learning', settings).click();
   await button('Reset personalization', settings).click();
   await settings.getByText('0 effort reports · 0 time choices').waitFor();

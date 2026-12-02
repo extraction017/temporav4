@@ -128,6 +128,8 @@ CREATE TABLE IF NOT EXISTS task_history (
 CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_task_history_time_choice ON task_history(json_extract(snapshot, '$.time_choice.at'))
     WHERE undone_at IS NULL AND json_extract(snapshot, '$.time_choice.at') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_history_work_report ON task_history(json_extract(snapshot, '$.work_report_at'))
+    WHERE undone_at IS NULL AND json_extract(snapshot, '$.work_report_at') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_completed_effort ON tasks(completed_at)
     WHERE status = 'completed' AND actual_duration IS NOT NULL AND original_duration IS NOT NULL;
 

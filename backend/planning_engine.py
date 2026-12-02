@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, db
-from personalization import derive_profile, read_observations
+from personalization import WEEKDAYS, derive_profile, read_observations
 from project_service import earlier_deadline, project_placement, read_projects
 from utils.datetime_utils import (
     allocation_endpoint,
@@ -98,10 +98,10 @@ def _read_schedule(conn, now=None):
     return events, preferences
 
 
-def _plan_id(events, preferences, learning_revision, preferred_periods, dependencies=None):
+def _plan_id(events, preferences, learning_revision, learned_preferences, dependencies=None):
     snapshot = json.dumps(
         {"events": events, "preferences": preferences, "learning_revision": learning_revision,
-         "preferred_periods": preferred_periods, "dependencies": dependencies},
+         "learned_preferences": learned_preferences, "dependencies": dependencies},
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -452,40 +452,59 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     }
 
 
-def _prefer_learned_times(tasks, chosen, periods, dependency_tasks, workload=None):
+def _prefer_learned_times(tasks, chosen, preferences, dependency_tasks, workload=None):
+    periods, weekdays = preferences
     occupied = 0
-    tasks_with_preferred_periods = []
+    eligible = []
     for item in tasks:
         task = item.task
         option = chosen.get(task["id"])
         occupied |= option.mask if option else item.retained_mask
-        if (option and task.get("_unscheduled") and task.get("task_id") not in dependency_tasks
-                and not _preferred_window(task.get("preferred_time"))):
-            if learned := periods.get(task.get("category")):
-                tasks_with_preferred_periods.append((item, option, learned))
+        if option and task.get("_unscheduled") and task.get("task_id") not in dependency_tasks:
+            category = task.get("category")
+            period = periods.get(category) if not _preferred_window(task.get("preferred_time")) else None
+            weekday = weekdays.get(category)
+            if period or weekday:
+                eligible.append((item, option, period, weekday))
 
     personalized = {}
-    for item, original, learned in tasks_with_preferred_periods:
-        window = _preferred_window(learned["window"])
-        if all(matches_preferred_time(block.start, window) for block in original.blocks):
+    for item, original, period, weekday in eligible:
+        window = _preferred_window(period["window"]) if period else None
+
+        def matches(option):
+            return (bool(window) and all(matches_preferred_time(block.start, window) for block in option.blocks),
+                    bool(weekday) and all(block.start.weekday() == weekday["weekday"] for block in option.blocks))
+
+        best, best_match = original, matches(original)
+        full_match = int(bool(period)) + int(bool(weekday))
+        if sum(best_match) == full_match:
             continue
         reserved = occupied ^ original.mask
         booked = workload.load(tuple(block for key, option in chosen.items() if key != item.task["id"]
                                     for block in option.blocks)) if workload else None
         for option in item.options:
-            if (option.score == original.score and not option.mask & reserved
-                    and (not workload or workload.admit(booked, option.blocks) is not None)
-                    and all(matches_preferred_time(block.start, window) for block in option.blocks)):
-                task_id = item.task["id"]
-                chosen[task_id] = option
-                occupied = reserved | option.mask
-                personalized[task_id] = ("learned_time", f"Matches {learned['count']} previous choices for {learned['period']} work.")
-                break
+            if option.score != original.score or option.mask & reserved:
+                continue
+            matched = matches(option)
+            if sum(matched) > sum(best_match) and (not workload or workload.admit(booked, option.blocks) is not None):
+                best, best_match = option, matched
+                if sum(best_match) == full_match:
+                    break
+        if best is not original:
+            task_id = item.task["id"]
+            chosen[task_id] = best
+            occupied = reserved | best.mask
+            explanation = []
+            if best_match[0]:
+                explanation.append(f"Matches {period['count']} previous choices for {period['period']} work.")
+            if best_match[1]:
+                explanation.append(f"Matches {weekday['count']} previous choices for {WEEKDAYS[weekday['weekday']]} work.")
+            personalized[task_id] = ("learned_time", " ".join(explanation))
     return personalized
 
 
 def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True,
-                *, preferred_periods=None, recovery_ids=None, dependencies=None):
+                *, learned_preferences=None, recovery_ids=None, dependencies=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
     if recovery_ids is None and (recurrences := preferences.get("_recurrences")):
@@ -498,7 +517,7 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
     chosen, exhausted = optimize(tasks, limit=search_limit, workload=capacity.workload)
     dependency_tasks = dependencies.tasks if dependencies else {}
     def refine(options):
-        reasons = _prefer_learned_times(tasks, options, preferred_periods, dependency_tasks, capacity.workload) if preferred_periods else {}
+        reasons = _prefer_learned_times(tasks, options, learned_preferences, dependency_tasks, capacity.workload) if learned_preferences else {}
         reasons.update(refine_work_style(tasks, events, options, preferences, dependency_tasks, capacity.workload,
                                          _schedule_instant(now), horizon_end, search_limit))
         return reasons
@@ -560,11 +579,12 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
             if task_id in open_tasks and recovery_ids.intersection(dependencies.edges.get(task_id, ())):
                 recovery_ids.add(task_id)
     profile = derive_profile(observations, now)
-    preferred_periods = profile["preferred_periods"]
+    preferences_for_times = (profile["preferred_periods"], profile["preferred_weekdays"])
+    learned_preferences = preferences_for_times if any(preferences_for_times) else None
     result = _build_plan(events, preferences, horizon_days, now, include_alternatives=include_alternatives,
-                         preferred_periods=preferred_periods, recovery_ids=recovery_ids, dependencies=dependencies)
+                         learned_preferences=learned_preferences, recovery_ids=recovery_ids, dependencies=dependencies)
     dependency_snapshot = (dependencies.edges, dependencies.tasks) if dependencies.edges else None
-    snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods, dependency_snapshot)
+    snapshot_id = _plan_id(events, preferences, observations[-1], learned_preferences, dependency_snapshot)
     horizon_end = result["horizon_end"]
     pending = []
     for plan in [result, *result["alternatives"]]:
@@ -582,7 +602,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
             current_events, current_preferences = _read_schedule(conn, now)
             current_dependencies = dependency_state(conn, now, preferences=current_preferences)
             current_snapshot = (current_dependencies.edges, current_dependencies.tasks) if current_dependencies.edges else None
-            if _plan_id(current_events, current_preferences, read_observations(conn)[-1], preferred_periods,
+            if _plan_id(current_events, current_preferences, read_observations(conn)[-1], learned_preferences,
                         current_snapshot) == snapshot_id:
                 conn.execute("DELETE FROM planning_previews WHERE snapshot_id != ?", (snapshot_id,))
                 conn.executemany(
@@ -695,10 +715,11 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             (plan_id,),
         ).fetchone()
         observations = read_observations(conn)
-        preferred_periods = derive_profile(observations, now)["preferred_periods"]
+        profile = derive_profile(observations, now)
+        times = (profile["preferred_periods"], profile["preferred_weekdays"])
         dependencies = dependency_state(conn, now, preferences=preferences)
         dependency_snapshot = (dependencies.edges, dependencies.tasks) if dependencies.edges else None
-        snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods, dependency_snapshot)
+        snapshot_id = _plan_id(events, preferences, observations[-1], times if any(times) else None, dependency_snapshot)
         if not preview or preview["snapshot_id"] != snapshot_id:
             raise PlanRejected("The preview is stale; create a new preview", [
                 move.get("id") for move in moves

@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, LockedEventError, db
-from personalization import derive_profile, duration_recommendation, period_of, read_observations, utc_stamp
+from personalization import derive_profile, duration_recommendation, read_observations, time_comparison, utc_stamp
 from project_service import earlier_deadline, get_project, project_placement, read_projects
 from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
@@ -348,6 +348,8 @@ def get_task(task_id):
             profile = derive_profile(read_observations(conn), now)
             if recommendation := duration_recommendation(profile, task):
                 task["recommended_duration"] = recommendation
+            if task["max_blocks"] > 1 and (block := profile["typical_blocks"].get(task["category"])):
+                task["recommended_block"] = block
         return task
 
 
@@ -524,7 +526,7 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                     and all(current[key] == value for key, value in changes.items())
                     and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
                 old_start = datetime.fromisoformat(allocation["start_time"])
-                if old_start.date() == start_wall.date() and period_of(old_start) != period_of(start_wall):
+                if comparison := time_comparison(old_start, start_wall):
                     try:
                         if dependencies.project()[1].get(task_id):
                             raise ValueError("The old time no longer satisfies prerequisites")
@@ -533,8 +535,7 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                     except (ValueError, EventConflictError):
                         pass  # The previous time must still have been a real option.
                     else:
-                        evidence = {"at": utc_stamp(now), "category": current["category"],
-                                    "chosen": period_of(start_wall), "other": period_of(old_start)}
+                        evidence = {**comparison, "at": utc_stamp(now), "category": current["category"]}
             conn.execute("UPDATE events SET start_time = ?, end_time = ?, duration = ? WHERE id = ?",
                          (start_wall.isoformat(), end_wall.isoformat(), length, allocation_id))
         if locked is not None:
@@ -665,13 +666,14 @@ def _schedule_allocation(conn, task, start, end, locked, now=None, *, planned_mi
     )
     edges = read_dependencies(conn)
     dependencies = dependency_state(conn, now, edges=edges)
-    fact_id = insert_work_block(conn, task, start_wall, end_wall, length, locked)
+    fact_id = insert_work_block(conn, task, start_wall, end_wall, length, locked,
+                                manual_split=planned_minutes is not None and task["max_blocks"] > 1)
     if task["id"] in dependencies.tasks:
         dependencies.validate_changes(dependency_state(conn, now, edges=edges), (task["id"],))
     return fact_id
 
 
-def insert_work_block(conn, task, start, end, minutes, locked=False):
+def insert_work_block(conn, task, start, end, minutes, locked=False, *, manual_split=False):
     cursor = conn.execute(
         "INSERT INTO events (title, priority, type, category, start_time, end_time, locked, duration, task_id) "
         "VALUES (?, ?, 'floating', ?, ?, ?, ?, ?, ?)",
@@ -680,6 +682,7 @@ def insert_work_block(conn, task, start, end, minutes, locked=False):
     )
     return record_task_fact(conn, task["id"], "schedule", {
         "event_id": cursor.lastrowid, "start": start.isoformat(), "end": end.isoformat(),
+        **({"manual_split": True} if manual_split else {}),
     })
 
 
@@ -719,6 +722,7 @@ def report_work(task_id, block_id, data):
                          (remaining, version, task_id))
         facts.append(record_task_fact(conn, task_id, "update", {
             "event_id": block_id, "outcome": outcome, "actual_minutes": actual,
+            "work_report_at": utc_stamp(now),
         }))
         _record_change(conn, task_id, "report_work", before, facts)
         return _task_row(conn, task_id, now)

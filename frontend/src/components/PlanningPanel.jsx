@@ -35,7 +35,7 @@ const api = (path, method, data, signal) =>
   axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
 const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
 
-function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
+function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock }) {
   const [report, setReport] = useState(null);
   const [start, setStart] = useState('');
   const [minutes, setMinutes] = useState('');
@@ -51,6 +51,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
     }
   };
   const now = getCurrentDateTime();
+  const suggestedMinutes = Math.min(recommendedBlock?.minutes ?? 0, task.unallocated_minutes);
   return <section className="work-form task-work" aria-label="Work blocks">
     <h3>Work blocks</h3>
     <p className="task-meta">
@@ -112,6 +113,10 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
           {task.max_blocks > 1 && <FormField label="Planned minutes" type="number" min={1}
             value={minutes} onChange={event => setMinutes(event.target.value)} />}
         </div>
+        {task.max_blocks > 1 && suggestedMinutes >= Math.min(task.min_block_minutes ?? 30, task.remaining_minutes) &&
+          <button type="button" className="quiet-button" onClick={() => setMinutes(String(suggestedMinutes))}>
+            Use {minutesLabel(suggestedMinutes)} from {recommendedBlock.count} past work blocks
+          </button>}
         <button type="submit" className="primary-button" disabled={busy}>Schedule block</button>
       </form>
     </details>}
@@ -153,12 +158,16 @@ function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, o
   });
   const [error, setError] = useState('');
   const [recommended, setRecommended] = useState(null);
+  const [recommendedBlock, setRecommendedBlock] = useState(null);
   const taskId = task.id;
   const taskStatus = task.status;
   useEffect(() => {
     if (!taskId || taskStatus !== 'open') return;
     const request = new AbortController();
-    api(`/tasks/${taskId}`, 'get', undefined, request.signal).then(result => setRecommended(result.recommended_duration))
+    api(`/tasks/${taskId}`, 'get', undefined, request.signal).then(result => {
+      setRecommended(result.recommended_duration);
+      setRecommendedBlock(result.recommended_block);
+    })
       .catch(failure => {
         if (!axios.isCancel(failure)) toast.error('Could not check the suggested duration.');
       });
@@ -282,7 +291,8 @@ function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, o
           <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>{busy ? 'Saving…' : creating ? 'Add to inbox' : 'Save task'}</button>
         </footer>
       </form>
-      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} onRecover={onRecover} />}
+      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} onRecover={onRecover}
+        recommendedBlock={recommendedBlock} />}
     </Dialog>
   );
 }

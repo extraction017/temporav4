@@ -45,8 +45,15 @@ function PersonalizationSettings() {
     </label>
     {profile?.enabled && <>
       <p className="task-meta">{profile.duration_reports} effort reports · {profile.time_choices} time choices</p>
+      {profile.block_reports > 0 && <p className="task-meta">{profile.block_reports} manually sized work blocks reported</p>}
       {Object.entries(profile.preferred_periods).map(([category, { period, count }]) => (
         <p className="task-meta" key={category}>{category} · {period} · {count} choices</p>
+      ))}
+      {Object.entries(profile.preferred_weekdays).map(([category, { weekday, count }]) => (
+        <p className="task-meta" key={`weekday-${category}`}>{category} · {weekdays[weekday]} · {count} choices</p>
+      ))}
+      {Object.entries(profile.typical_blocks).map(([category, { minutes, count }]) => (
+        <p className="task-meta" key={`block-${category}`}>{category} · {minutes} min blocks · {count} reports</p>
       ))}
       {confirmReset ? <>
         <p>Start learning from future reports and choices? Your work history is kept.</p>
