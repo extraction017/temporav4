@@ -27,7 +27,7 @@ function portWhenReady(backend) {
   });
 }
 
-test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 75000 }, async t => {
+test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 110000 }, async t => {
   const expectedRoot = join(await realpath(root), 'frontend', 'node_modules');
   const testRoot = await realpath(expectedRoot);
   if (testRoot !== expectedRoot) throw new Error('The browser fixture must stay inside the checkout');
@@ -346,5 +346,21 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   const restored = await task('Recovery exercise');
   assert.equal(restored.unallocated_minutes, 0);
   assert.deepEqual(restored.allocations.find(block => block.id === locked.id), locked);
+
+  await page.locator('.new-menu summary').click();
+  await button('Task').click();
+  await editor.getByLabel('Title').fill('Review recovered work');
+  await editor.getByText('Scheduling options').click();
+  await editor.getByLabel('Add prerequisite').selectOption({ label: 'Recovery exercise' });
+  const [dependentResponse] = await Promise.all([post('/tasks'), button('Add to inbox', editor).click()]);
+  assert.equal(dependentResponse.status(), 201);
+  const dependent = await dependentResponse.json();
+  assert.deepEqual(dependent.prerequisite_ids, [recoverId]);
+  await button('Plan').click();
+  const [ordered] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const proposal = (await ordered.json()).new_allocations.find(block => block.task_id === dependent.id);
+  assert.ok(proposal.new_start >= restored.allocations.at(-1).end);
+  await review.getByRole('heading', { name: /New placements/ }).waitFor();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-dependencies-light.png') });
   assert.deepEqual(errors, []);
 });

@@ -138,7 +138,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
   </section>;
 }
 
-function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
+function TaskDetails({ task, tasks, onClose, mutate, busy, onLocate, onRecover }) {
   const creating = !task.id;
   const [draft, setDraft] = useState({
     title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
@@ -146,6 +146,7 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
     category: task.category, notes: task.notes || '',
     max_blocks: task.max_blocks ?? 1, min_block_minutes: task.min_block_minutes ?? 30,
     remaining_minutes: task.remaining_minutes ?? '',
+    prerequisite_ids: task.prerequisite_ids || [],
     preferred_time: task.preferred_time || { enabled: false, start: '09:00', end: '12:00' },
   });
   const [error, setError] = useState('');
@@ -178,6 +179,7 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
       if (draft[key] === wallInput(task[key])) delete change[key];
     }
     if (!creating && change.duration === task.duration) delete change.duration;
+    if (JSON.stringify(change.prerequisite_ids) === JSON.stringify(task.prerequisite_ids || [])) delete change.prerequisite_ids;
     if (!creating && task.status === 'open' && draft.remaining_minutes !== '' &&
         Number(draft.remaining_minutes) !== task.remaining_minutes) {
       change.remaining_minutes = Number(draft.remaining_minutes);
@@ -210,6 +212,7 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
           </button>}
         <details className="details-fields">
           <summary>Scheduling options</summary>
+          {task.dependency_issue && <p className="work-error">{task.dependency_issue}</p>}
           <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={draft.earliest_start} onChange={field} />
           {!creating && task.status === 'open' && <FormField label="Remaining effort (minutes)" type="number"
             name="remaining_minutes" min={1} value={draft.remaining_minutes} onChange={field} />}
@@ -233,6 +236,24 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
             <FormField label="From" type="time" value={draft.preferred_time.start || ''} onChange={event => preference('start', event.target.value)} required />
             <FormField label="To" type="time" value={draft.preferred_time.end || ''} onChange={event => preference('end', event.target.value)} required />
           </div>}
+          {(creating || task.status === 'open') && <fieldset className="details-fields">
+            <legend>Prerequisites</legend>
+            {draft.prerequisite_ids.map(id => <div className="work-block-actions" key={id}>
+              <span>{tasks.find(item => item.id === id)?.title || `Task ${id}`}</span>
+              <button type="button" className="quiet-button" onClick={() => setDraft({
+                ...draft, prerequisite_ids: draft.prerequisite_ids.filter(value => value !== id),
+              })}>Remove prerequisite</button>
+            </div>)}
+            <FormField label="Add prerequisite" type="select" value="" options={[
+              { value: '', label: 'Choose a task' },
+              ...tasks.filter(item => item.id !== task.id && item.status !== 'cancelled' && !draft.prerequisite_ids.includes(item.id))
+                .map(item => ({ value: item.id, label: item.title })),
+            ]} onChange={event => {
+              if (!event.target.value) return;
+              const ids = [...draft.prerequisite_ids, Number(event.target.value)].sort((a, b) => a - b);
+              setDraft({ ...draft, prerequisite_ids: ids });
+            }} />
+          </fieldset>}
         </details>
         <label className="work-label">Notes<textarea name="notes" rows="3" maxLength={200} value={draft.notes} onChange={field} /></label>
         {error && <p className="work-error" role="alert">{error}</p>}
@@ -272,6 +293,7 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
             : task.deadline && !completed ? `Due ${formatTime(task.deadline)}` : minutesLabel(task.duration)}
           {locked && ' · Locked'}
         </span>
+        {task.dependency_issue && <span className="task-meta">{task.dependency_issue}</span>}
       </div>
       {(task.deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
       {!completed && <details className="action-menu row-actions" name="workspace-actions">
@@ -569,7 +591,7 @@ export default function PlanningPanel({
         </footer>
       </>}
     </aside>}
-    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate}
+    {selected && <TaskDetails key={selected.id} task={selected} tasks={tasks} onClose={closeDetails} busy={busy} mutate={mutate}
       onLocate={onLocate} onRecover={onRecover} />}
     {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">
       {taskLoading ? 'Loading task…' : taskError || 'This task is no longer available.'}

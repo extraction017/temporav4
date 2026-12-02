@@ -6,6 +6,7 @@ from personalization import derive_profile, duration_recommendation, period_of, 
 from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
 )
+from task_dependencies import DependencyState, read_dependencies, replace_dependencies
 from utils.datetime_utils import (
     allocation_endpoint, elapsed_minutes, resolve_local_datetime, schedule_now,
 )
@@ -62,7 +63,7 @@ def _future_work(allocations, now):
     ]
 
 
-def _task_row(conn, task_id, now=None):
+def _task_row(conn, task_id, now=None, dependency_problems=None):
     state = task_state(conn, task_id)
     task = state["task"]
     if not task:
@@ -88,6 +89,11 @@ def _task_row(conn, task_id, now=None):
     actual = [block["actual_minutes"] for block in task["allocations"] if block["actual_minutes"] is not None]
     task["recorded_actual_minutes"] = task["actual_duration"] or (sum(actual) if actual else None)
     task["scheduled"] = bool(active_ids)
+    if prerequisites := state.get("prerequisite_ids"):
+        task["prerequisite_ids"] = prerequisites
+        if dependency_problems is None:
+            dependency_problems = DependencyState(conn, read_dependencies(conn), now).project()[1]
+        task["dependency_issue"] = dependency_problems.get(task_id)
     return task
 
 
@@ -128,10 +134,17 @@ def task_state(conn, task_id):
     allocations = conn.execute(
         "SELECT * FROM events WHERE task_id = ? ORDER BY start_time, id", (task_id,)
     )
-    return {
+    state = {
         "task": dict(task) if task else None,
         "allocations": [dict(allocation) for allocation in allocations],
     }
+    if task:
+        prerequisites = [row[0] for row in conn.execute(
+            "SELECT prerequisite_id FROM task_dependencies WHERE task_id = ? ORDER BY prerequisite_id", (task_id,)
+        )]
+        if prerequisites:
+            state["prerequisite_ids"] = prerequisites
+    return state
 
 
 def record_task_fact(conn, task_id, operation, snapshot):
@@ -171,6 +184,8 @@ def _record_change(conn, task_id, operation, before, fact_ids):
 
 
 def restore_task_operation(conn, changes, fact_ids):
+    now = schedule_now(preserve_instant=True)
+    dependencies = DependencyState(conn, read_dependencies(conn), now)
     pairs = [(change["before"], change["after"]) for change in changes]
     replaced_ids = set()
     for before, after in pairs:
@@ -228,9 +243,15 @@ def restore_task_operation(conn, changes, fact_ids):
         if before["task"]:
             _restore_row(conn, "tasks", before["task"])
         elif after["task"]:
+            if any(after["task"]["id"] in ids for ids in dependencies.edges.values()):
+                raise EventConflictError("This task is a prerequisite for another task")
             conn.execute("DELETE FROM tasks WHERE id = ?", (after["task"]["id"],))
         for block in before["allocations"]:
             _restore_row(conn, "events", block)
+    for before, after in pairs:
+        if before["task"] and before.get("prerequisite_ids") != after.get("prerequisite_ids"):
+            replace_dependencies(conn, before["task"]["id"], before.get("prerequisite_ids", []))
+    dependencies.validate_changes(DependencyState(conn, read_dependencies(conn), now))
     conn.executemany(
         "UPDATE task_history SET undone_at = CURRENT_TIMESTAMP WHERE id = ?",
         [(fact_id,) for fact_id in fact_ids],
@@ -250,6 +271,7 @@ def _restore_row(conn, table, row):
 
 def list_tasks(status=None):
     with db.get_connection() as conn:
+        conn.execute("BEGIN")
         query = "SELECT id FROM tasks"
         params = ()
         if status:
@@ -259,7 +281,9 @@ def list_tasks(status=None):
             params = (status,)
         query += " ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, deadline IS NULL, deadline, id"
         ids = [row["id"] for row in conn.execute(query, params)]
-        return [_task_row(conn, task_id) for task_id in ids]
+        now = schedule_now(preserve_instant=True)
+        problems = DependencyState(conn, read_dependencies(conn), now).project()[1]
+        return [_task_row(conn, task_id, now, problems) for task_id in ids]
 
 
 def get_task(task_id):
@@ -301,9 +325,11 @@ def create_task(data, auto_allocate=False):
             ),
         )
         task_id = cursor.lastrowid
+        if "prerequisite_ids" in data:
+            replace_dependencies(conn, task_id, data["prerequisite_ids"])
         snapshot = _task_row(conn, task_id)
         fact_ids = [record_task_fact(conn, task_id, "create", snapshot)]
-        if auto_allocate:
+        if auto_allocate and not snapshot.get("dependency_issue"):
             schedule_start = schedule_now(preserve_instant=True)
             earliest = wall_datetime(snapshot["earliest_start"]) or wall_datetime(schedule_start)
             horizon_start = max(earliest, wall_datetime(schedule_start))
@@ -365,7 +391,7 @@ def check_block_budget(task, lengths):
 
 def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                                allocation_id=None, toggle_lock=False, expected_interval=None):
-    changes = _normalize_task_changes(data)
+    changes = _normalize_task_changes({key: value for key, value in data.items() if key != "prerequisite_ids"})
     times_requested = start is not None or end is not None
     if locked is not None and not isinstance(locked, bool):
         raise ValueError("locked must be a boolean")
@@ -408,6 +434,14 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
         _validate_payload({**projected, "preferred_time": json.loads(projected["preferred_time"])
                            if projected["preferred_time"] else None}, partial=True)
         now = schedule_now(preserve_instant=True)
+        dependency_edit = "prerequisite_ids" in data and data["prerequisite_ids"] != before.get("prerequisite_ids", [])
+        if dependency_edit and current["status"] != "open":
+            raise ValueError("Only open tasks can change their prerequisites")
+        dependencies = None
+        if times_requested or dependency_edit:
+            dependencies = DependencyState(conn, read_dependencies(conn), now)
+        if dependency_edit:
+            replace_dependencies(conn, task_id, data["prerequisite_ids"])
         preferences = db._preferences(conn)
         fact_ids = []
         evidence = None
@@ -419,12 +453,14 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                 {**projected, "duration": length}, proposed_start, proposed_end,
                 preferences, occupied, now,
             )
-            if (current["max_blocks"] == 1 and not allocation["locked"]
+            if (current["max_blocks"] == 1 and not allocation["locked"] and not dependency_edit
                     and all(current[key] == value for key, value in changes.items())
                     and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
                 old_start = datetime.fromisoformat(allocation["start_time"])
                 if old_start.date() == start_wall.date() and period_of(old_start) != period_of(start_wall):
                     try:
+                        if dependencies.project()[1].get(task_id):
+                            raise ValueError("The old time no longer satisfies prerequisites")
                         _allocation_bounds({**current, "duration": length}, allocation["start_time"],
                                            allocation["end_time"], preferences, occupied, now)
                     except (ValueError, EventConflictError):
@@ -451,7 +487,9 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
             conn.execute("UPDATE events SET updated_at = ? WHERE id = ?",
                          (datetime.now().isoformat(timespec="microseconds"), allocation_id))
         removed = bool(fact_ids)
-        if changes or times_requested or locked is not None:
+        if dependencies is not None:
+            dependencies.validate_changes(DependencyState(conn, read_dependencies(conn), now), (task_id,))
+        if changes or dependency_edit or times_requested or locked is not None:
             fact = {**before, "time_choice": evidence} if evidence else before
             fact_ids.append(record_task_fact(conn, task_id, "update", fact))
             operation = "update" if locked is None or changes or times_requested else ("lock" if locked else "unlock")
@@ -555,7 +593,12 @@ def _schedule_allocation(conn, task, start, end, locked, now=None, *, planned_mi
     start_wall, end_wall = _allocation_bounds(
         {**task, "duration": length}, start, end, db._preferences(conn), _calendar_intervals(conn), now,
     )
-    return insert_work_block(conn, task, start_wall, end_wall, length, locked)
+    edges = read_dependencies(conn)
+    dependencies = DependencyState(conn, edges, now)
+    fact_id = insert_work_block(conn, task, start_wall, end_wall, length, locked)
+    if task["id"] in dependencies.tasks:
+        dependencies.validate_changes(DependencyState(conn, edges, now), (task["id"],))
+    return fact_id
 
 
 def insert_work_block(conn, task, start, end, minutes, locked=False):
@@ -672,6 +715,8 @@ def delete_task(task_id):
         task = _task_row(conn, task_id)
         if not task:
             return False
+        if conn.execute("SELECT 1 FROM task_dependencies WHERE prerequisite_id = ?", (task_id,)).fetchone():
+            raise ValueError("Remove this task from its successors’ prerequisites before deleting it")
         if any(block["locked"] for block in task["allocations"]):
             raise ValueError("Locked allocations must be unlocked before deletion")
         before = task_state(conn, task_id)

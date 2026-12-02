@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status_deadline ON tasks(status, deadline);
 
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    prerequisite_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+    CHECK(task_id <> prerequisite_id),
+    PRIMARY KEY (task_id, prerequisite_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_prerequisite ON task_dependencies(prerequisite_id);
+
 CREATE TABLE IF NOT EXISTS task_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER NOT NULL,

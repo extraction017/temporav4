@@ -1,6 +1,7 @@
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
+from heapq import heappop, heappush
 from itertools import chain
 from operator import attrgetter
 from typing import NamedTuple
@@ -69,6 +70,8 @@ class TaskOptions:
     retained_mask: int = 0
     ambiguous_endpoint: bool = False
     chronological: bool = False
+    prerequisites: tuple = ()
+    final_kept: datetime | None = None
 
 
 def _add(left, right):
@@ -144,6 +147,43 @@ def prepare_options(tasks, horizon_end):
             item.retained_mask = ((1 << length) - 1) << offset
 
 
+def _dependency_order(ordered):
+    ranks = {item.task["id"]: index for index, item in enumerate(ordered)}
+    successors = [[] for _ in ordered]
+    remaining = [len(item.prerequisites) for item in ordered]
+    for index, item in enumerate(ordered):
+        for prerequisite, _ in item.prerequisites:
+            successors[ranks[prerequisite]].append(index)
+    ready = []
+    for index, count in enumerate(remaining):
+        if not count:
+            heappush(ready, index)
+    result = []
+    while ready:
+        index = heappop(ready)
+        result.append(ordered[index])
+        for successor in successors[index]:
+            remaining[successor] -= 1
+            if not remaining[successor]:
+                heappush(ready, successor)
+    return result
+
+
+def _prerequisite_finish(item, selected, final_kept):
+    finish = None
+    for prerequisite, limit in item.prerequisites:
+        option = selected.get(prerequisite)
+        if option is None:
+            return False
+        end = option.blocks[-1].end_utc
+        if kept := final_kept.get(prerequisite):
+            end = max(end, kept)
+        if limit and end > limit:
+            return False
+        finish = max(finish, end) if finish else end
+    return finish
+
+
 def optimize(tasks, *, limit=SEARCH_LIMIT):
     """Find a feasible incumbent, then improve it within a deterministic evaluation budget."""
     scarce_first = sorted(tasks, key=lambda item: (len(item.options), PRIORITY[item.task["priority"]]))
@@ -169,6 +209,11 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
             blockers.update(other.task["id"] for other in covering)
     # Let flexible blockers try another time before committing the only available slot.
     due_first.sort(key=lambda item: item.task["id"] not in blockers)
+    final_kept = {item.task["id"]: item.final_kept for item in tasks if item.final_kept}
+    if any(item.prerequisites for item in tasks):
+        due_first, priority_first, scarce_first, existing_first = map(
+            _dependency_order, (due_first, priority_first, scarce_first, existing_first),
+        )
     option_offset = attrgetter("offset")
 
     best = {}
@@ -198,10 +243,17 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
                 unavailable |= reservations ^ reserved.get(item.task["id"], 0)
             accepted = False
             cursor = 0
+            earliest = _prerequisite_finish(item, selected, final_kept) if item.prerequisites else None
+            if earliest is False:
+                occupied |= item.retained_mask
+                continue
             while quota and cursor < len(item.options):
                 option = item.options[cursor]
                 quota -= 1
                 remaining -= 1
+                if earliest and option.placement.start_utc < earliest:
+                    cursor += 1
+                    continue
                 mask = option.mask
                 if blocked := mask & unavailable:
                     cursor += 1
@@ -261,6 +313,10 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
             mask = choice.mask
             if mask & (placed | retained):
                 continue
+            if item.prerequisites:
+                earliest = _prerequisite_finish(item, selected, final_kept)
+                if earliest is False or earliest and choice.placement.start_utc < earliest:
+                    continue
             selected[task_id] = choice
             score = _add(score, choice.score)
             placed |= mask
