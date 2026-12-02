@@ -261,7 +261,7 @@ function ChangeGroup({ title, items, moved, onLocate }) {
       <h3>{title} <span>{items.length}</span></h3>
       <ul>
         {items.map(item => (
-          <li key={item.id ?? item.task_id}>
+          <li key={item.id ?? `${item.task_id}/${item.new_start}`}>
             <button type="button" onClick={() => onLocate(item.new_start)}>
               <strong>{item.title}</strong>
               {moved && <span className="previous-time">{formatTime(item.old_start)} – {wallInput(item.old_end).slice(11)}</span>}

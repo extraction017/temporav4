@@ -11,10 +11,11 @@ from utils.datetime_utils import (
     local_datetime_to_utc as _schedule_instant,
     schedule_now,
 )
-from scheduling.availability import interval_minutes
+from scheduling.availability import WeeklyAvailability, interval_minutes
 from scheduling.capacity import PlanningCapacity, deadline_capacity
 from scheduling.core import Placement, ScheduleIntervals, _preferred_window, candidate_placements, task_time_bounds
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
+from scheduling.splitting import split_groups
 from task_service import (
     _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, effort_remaining,
     insert_work_block, record_task_fact, record_task_operation, task_state,
@@ -114,7 +115,9 @@ def _allocation_timestamp(value):
 
 def _planning_inputs(events, preferences, now, horizon_end):
     now_utc = _schedule_instant(now)
+    availability = WeeklyAvailability(preferences)
     active = defaultdict(list)
+    invalid_kept = set()
     for event in events:
         if event.get("work_outcome") != "planned" or event.get("task_status") != "open":
             continue
@@ -124,19 +127,27 @@ def _planning_inputs(events, preferences, now, horizon_end):
         except ValueError:
             continue
         if last > now_utc:
-            active[event["task_id"]].append(_minutes(first, last))
+            task_id = event["task_id"]
+            active[task_id].append(_minutes(first, last))
+            if event.get("_managed_block") and first >= now_utc and not availability.contains(
+                first, last, first.astimezone(get_schedule_timezone()).date(),
+            ):
+                invalid_kept.add(task_id)
     anchors = []
     tasks = []
     for event in events:
         if event.get("_unscheduled") and "max_blocks" in event:
-            lengths = active.get(event["task_id"], ())
-            if len(lengths) >= event["max_blocks"]:
+            task_id = event["task_id"]
+            lengths = active.get(task_id, ())
+            if event["max_blocks"] == 1 and lengths:
                 continue
             outstanding = event["duration"] - sum(lengths)
-            if outstanding <= 0:
+            if outstanding <= 0 and task_id not in invalid_kept:
                 continue
             minimum = min(event.get("min_block_minutes") or 30, event["duration"])
-            event = {**event, "duration": outstanding, "_minimum_block": minimum,
+            event = {**event, "duration": max(0, outstanding), "_minimum_block": minimum,
+                     "_protected_outside_availability": task_id in invalid_kept,
+                     "_existing_blocks": len(lengths),
                      "_available_blocks": event["max_blocks"] - len(lengths)}
         old = None
         if not event.get("_unscheduled"):
@@ -170,10 +181,13 @@ def _planning_inputs(events, preferences, now, horizon_end):
     capacity = PlanningCapacity(preferences, anchors, now, horizon_end)
     occupied = ScheduleIntervals(anchors)
     geometry = {}
+    group_geometry = {}
     for item in tasks:
         task = item.task
+        if task.get("_protected_outside_availability"):
+            continue
         if item.earliest is not None and (task.get("max_blocks", 1) == 1
-                                         or item.duration >= task["_minimum_block"]):
+                                         or (task["_available_blocks"] > 0 and item.duration >= task["_minimum_block"])):
             latest = min(item.deadline or horizon_end, horizon_end)
             key = (item.duration, item.earliest, latest)
             if key not in geometry:
@@ -184,6 +198,15 @@ def _planning_inputs(events, preferences, now, horizon_end):
                 )
                 geometry[key] = (tuple(placements), bool(excluded))
             item.placements, item.ambiguous_endpoint = geometry[key]
+            if task.get("_available_blocks", 1) > 1:
+                group_key = (*key, task["_minimum_block"], task["_available_blocks"])
+                if group_key not in group_geometry:
+                    group_geometry[group_key] = tuple(split_groups(
+                        capacity.free_between(item.earliest, latest), capacity.availability,
+                        preferences["round_to_minutes"], item.duration, task["_minimum_block"],
+                        task["_available_blocks"],
+                    ))
+                item.groups = group_geometry[group_key]
         old = item.old
         if old and old.end_utc <= horizon_end and old not in item.placements:
             # Previously accepted manual allocations can be off-grid.
@@ -206,6 +229,10 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
     longest = max((interval_minutes([window]) for window in windows), default=0)
     if not capacity.valid:
         code, reason = "invalid_occupancy", "An existing calendar interval could not be validated."
+    elif item.task.get("_protected_outside_availability"):
+        code, reason = "invalid_kept_blocks", "An accepted work block falls outside current availability."
+    elif item.task.get("_available_blocks") == 0:
+        code, reason = "block_limit", "The accepted blocks reach the block limit before covering all remaining work."
     elif item.earliest is None or item.duration <= 0:
         code, reason = "invalid_requirements", "Check the task's start time, deadline or duration."
     elif item.earliest >= latest:
@@ -214,6 +241,8 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
         code, reason = "outside_availability", "Weekly availability and protected sleep leave no time in this task's window."
     elif not item.options and free < item.duration:
         code, reason = "insufficient_time", f"Only {int(free)} full minutes free in the task's time window."
+    elif not item.options and item.task.get("max_blocks", 1) > 1:
+        code, reason = "split_unplaced", "The search found no complete placement within this task's block limits."
     elif not item.options and longest < item.duration:
         code, reason = "fragmented", f"No uninterrupted {item.duration}-minute block in the task's time window."
     elif not item.options and item.ambiguous_endpoint:
@@ -234,7 +263,7 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
         "id": item.task["id"], "task_id": item.task.get("task_id"), "title": item.task["title"],
         "code": code, "reason": reason, "duration": item.duration,
         "free_minutes": free, "longest_free_minutes": longest, "candidate_count": len(item.options),
-        "existing_kept": existing_kept,
+        "existing_kept": existing_kept or bool(item.task.get("_existing_blocks")),
     }
 
 
@@ -280,11 +309,16 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
         }
         if task.get("_unscheduled"):
             code, reason = None, None
-            if len(item.options) == 1:
+            if selected.fragments:
+                code, reason = "split_work", f"Fits the remaining effort in {len(selected.blocks)} work blocks."
+            elif len(item.options) == 1:
                 code, reason = "unique_start", "Only one start fits this task's time window."
             if has_preference and not selected.score.preferred:
                 code, reason = "outside_preferred_time", "Fits the hard time limits, outside the preferred start window."
-            allocations.append({**details, "code": code, "reason": reason})
+            allocations.extend({
+                **details, "new_start": block.start.isoformat(), "new_end": block.end.isoformat(),
+                "code": code, "reason": reason,
+            } for block in selected.blocks)
             continue
         flexible.append(task)
         if placement == item.old:
@@ -313,7 +347,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     max_duration = int((horizon_end - now_utc).total_seconds() // 60) + 1
     summary = capacity.summarize(
         flexible, timedelta(minutes=min(min(durations, default=0), max_duration)),
-        (option.placement for option in chosen.values()), retained,
+        (block for option in chosen.values() for block in option.blocks), retained,
     )
     summary["demand_minutes"] = sum(durations)
     summary["retained_task_demand_minutes"] = retained_demand
@@ -547,6 +581,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
         ]
         validated_allocations = []
         block_lengths = {}
+        task_requirements = {}
         for allocation in expected_allocations:
             task = conn.execute(
                 "SELECT * FROM tasks WHERE id = ? AND status = 'open'",
@@ -558,6 +593,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 ])
             try:
                 task_data = dict(task)
+                task_requirements[task["id"]] = effort_remaining(task_data)
                 start = _allocation_timestamp(allocation["new_start"])
                 end = _allocation_timestamp(allocation["new_end"])
                 length = _minutes(start[0], end[0])
@@ -580,6 +616,9 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 "start": start[1].isoformat(),
                 "end": end[1].isoformat(),
             })
+        if incomplete := [task_id for task_id, lengths in block_lengths.items()
+                          if sum(lengths) != task_requirements[task_id]]:
+            raise PlanRejected("The proposal no longer covers the remaining effort", incomplete)
 
         final_intervals = [
             (update["id"], _schedule_instant(update["start"]), _schedule_instant(update["end"]))

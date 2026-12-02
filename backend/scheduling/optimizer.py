@@ -23,6 +23,7 @@ class Score(NamedTuple):
     movement_seconds: float = 0
     deadline_rank: int = 0
     minutes: int = 0
+    fragments: int = 0
     preferred: int = 0
 
 
@@ -35,10 +36,16 @@ class Option:
     score: Score
     offset: int
     length: int
+    fragments: tuple[Placement, ...] = ()
+    fragment_mask: int = 0
 
     @property
     def mask(self):
-        return ((1 << self.length) - 1) << self.offset
+        return self.fragment_mask or ((1 << self.length) - 1) << self.offset
+
+    @property
+    def blocks(self):
+        return self.fragments or (self.placement,)
 
 
 @dataclass(slots=True)
@@ -49,6 +56,7 @@ class TaskOptions:
     deadline: datetime | None
     duration: int
     placements: tuple[Placement, ...] = ()
+    groups: tuple[tuple[Placement, ...], ...] = ()
     options: list[Option] = field(default_factory=list)
     can_keep: bool = False
     retained_mask: int = 0
@@ -66,8 +74,12 @@ def _coordinates(placement, points):
 
 def prepare_options(tasks, horizon_end):
     shapes = {id(item.placements): item.placements for item in tasks}
+    group_shapes = {id(item.groups): item.groups for item in tasks}
     endpoints = sorted({
-        instant for placement in chain(chain.from_iterable(shapes.values()), (item.old for item in tasks))
+        instant for placement in chain(
+            chain.from_iterable(shapes.values()), (item.old for item in tasks),
+            chain.from_iterable(chain.from_iterable(group_shapes.values())),
+        )
         if placement for instant in (placement.start_utc, placement.end_utc)
     })
     points = {instant: index for index, instant in enumerate(endpoints)}
@@ -87,8 +99,8 @@ def prepare_options(tasks, horizon_end):
         base = Score(due_days, 1, high, int(priority == "medium"), deadline_rank=rank, minutes=item.duration)
         preferred = base._replace(preferred=1)
         window = _preferred_window(item.task.get("preferred_time"))
-        item.chronological = item.old is None and window is None
-        key = (id(item.placements), base, window)
+        item.chronological = item.old is None and window is None and not item.groups
+        key = (id(item.placements), id(item.groups), base, window)
         if item.old is None and key in shared:
             item.options = shared[key]
             item.placements = ()
@@ -101,10 +113,18 @@ def prepare_options(tasks, horizon_end):
                 score = Score(
                     due_days, 1, high, base.medium, -int(placement.start.date() != item.old.start.date()), -1,
                     -abs((placement.start_utc - item.old.start_utc).total_seconds()),
-                    rank, item.duration, score.preferred,
+                    rank, item.duration, preferred=score.preferred,
                 )
             options.append(Option(placement, score, *_coordinates(placement, points)))
-        if item.old or window:
+        for blocks in item.groups:
+            mask = 0
+            for block in blocks:
+                offset, length = _coordinates(block, points)
+                mask |= ((1 << length) - 1) << offset
+            matches = int(bool(window) and all(matches_preferred_time(block.start, window) for block in blocks))
+            score = base._replace(fragments=1 - len(blocks), preferred=matches)
+            options.append(Option(blocks[0], score, 0, 0, blocks, mask))
+        if item.old or window or item.groups:
             options.sort(key=lambda option: option.score, reverse=True)
         item.options = options
         if item.old is None:
@@ -195,7 +215,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     for index in range(len(ordered) - 1, -1, -1):
         options = ordered[index].options
         upper = options[0].score._replace(
-            day_changes=0, moves=0, movement_seconds=0,
+            day_changes=0, moves=0, movement_seconds=0, fragments=0,
             preferred=max(option.score.preferred for option in options),
         ) if options else ZERO
         bounds[index] = _add(bounds[index + 1], upper)

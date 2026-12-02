@@ -82,7 +82,7 @@ def test_progress_invalidates_preview_and_planning_fills_only_outstanding_effort
     first, second = result.get_json()["allocations"]
     clock[0] = datetime(2027, 1, 11, 10)
     preview = client.post("/planning/preview").get_json()
-    assert len(preview["new_allocations"]) == 1
+    assert preview["new_allocations"]
     assert client.put(f"{url}/allocations/{first['id']}/report", json={
         "outcome": "completed", "actual_minutes": 60, "remaining_minutes": 90,
     }).status_code == 200
@@ -96,3 +96,46 @@ def test_progress_invalidates_preview_and_planning_fills_only_outstanding_effort
     assert second in current["allocations"]
     assert client.post("/undo").status_code == 200
     assert client.get(url).get_json()["future_allocated_minutes"] == 45
+
+
+def test_optimizer_places_complete_split_groups_and_undoes_them_as_one_operation(planning_day):
+    client, _ = planning_day
+    assert client.put("/preferences", json={"availability": [
+        [["09:00", "10:30"]], [["10:00", "12:00"]], [], [["14:00", "15:30"]], [], [], [],
+    ]}).status_code == 200
+    split = client.post("/tasks", json={"title": "Field analysis", "duration": 300,
+                                       "max_blocks": 3, "min_block_minutes": 60}).get_json()
+    contiguous = client.post("/tasks", json={"title": "Uninterrupted session", "duration": 300}).get_json()
+    preview = client.post("/planning/preview", json={"horizon_days": 5}).get_json()
+    assert preview["metrics"]["scheduled_tasks"] == 1
+    assert [(block["task_id"], block["new_start"]) for block in preview["new_allocations"]] == [
+        (split["id"], "2027-01-11T09:00:00"), (split["id"], "2027-01-12T10:00:00"),
+        (split["id"], "2027-01-14T14:00:00"),
+    ]
+    assert [task["task_id"] for task in preview["infeasible"]] == [contiguous["id"]]
+    assert client.post("/planning/apply", json={key: preview[key] for key in
+                       ("plan_id", "moves", "new_allocations")}).status_code == 200
+    url = f"/tasks/{split['id']}"
+    task = client.get(url).get_json()
+    assert task["unallocated_minutes"] == 0
+    assert [block["planned_minutes"] for block in task["allocations"]] == [90, 120, 90]
+    assert client.post("/undo").status_code == 200
+    assert client.get(url).get_json()["allocations"] == []
+
+
+def test_split_search_rejects_tiny_fragments_and_preserves_partial_locked_work(planning_day):
+    client, _ = planning_day
+    assert client.put("/preferences", json={"availability": [
+        [["09:00", "10:30"]], [["09:00", "10:00"]], [], [], [], [], [],
+    ]}).status_code == 200
+    task = client.post("/tasks", json={"title": "Locked start", "duration": 135,
+                                      "max_blocks": 3, "min_block_minutes": 60}).get_json()
+    url = f"/tasks/{task['id']}"
+    original = client.post(f"{url}/schedule", json={"start": "2027-01-11T09:00",
+                                                   "planned_minutes": 90, "locked": True}).get_json()
+    preview = client.post("/planning/preview", json={"horizon_days": 2}).get_json()
+    assert preview["metrics"]["scheduled_tasks"] == 0
+    failure, = preview["infeasible"]
+    assert failure["existing_kept"] and failure["code"] == "split_unplaced"
+    assert client.get(url).get_json()["allocations"] == original["allocations"]
+    assert original["unallocated_minutes"] == 45

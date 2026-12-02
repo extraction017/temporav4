@@ -27,7 +27,7 @@ function portWhenReady(backend) {
   });
 }
 
-test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 45000 }, async t => {
+test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 75000 }, async t => {
   const expectedRoot = join(await realpath(root), 'frontend', 'node_modules');
   const testRoot = await realpath(expectedRoot);
   if (testRoot !== expectedRoot) throw new Error('The browser fixture must stay inside the checkout');
@@ -240,5 +240,32 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Lock', work).first().click();
   await button('Unlock', work).waitFor();
   assert.deepEqual((await task('Split workshop')).allocations.map(block => block.locked), [true, false]);
+  await button('Cancel', taskDialog).click();
+  await page.locator('.new-menu summary').click();
+  await button('Task').click();
+  await editor.getByLabel('Title').fill('Fragmented preparation');
+  await editor.getByLabel('Duration (minutes)').fill('240');
+  await editor.getByLabel('Deadline').fill(`${day}T17:00`);
+  await editor.getByText('Scheduling options').click();
+  await editor.getByLabel('Earliest start').fill(`${day}T09:00`);
+  await editor.getByLabel('Allow splitting').check();
+  const [createdSplit] = await Promise.all([post('/tasks'), button('Add to inbox', editor).click()]);
+  assert.equal(createdSplit.status(), 201);
+  await button('Fragmented preparation', lane).waitFor();
+  await button('Plan').click();
+  const [splitResponse] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const splitId = (await createdSplit.json()).id;
+  const splitDraft = (await splitResponse.json()).new_allocations.filter(block => block.task_id === splitId);
+  assert.equal(splitDraft.length, 2);
+  await review.getByText('Fits the remaining effort in 2 work blocks.').first().waitFor();
+  await button('Preferences').click();
+  await button('Dark', settings).click();
+  await button('Cancel', settings).click();
+  await page.locator('.App[data-theme="dark"]').waitFor();
+  const [appliedSplit] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
+  assert.equal(appliedSplit.status(), 200);
+  const prepared = await task('Fragmented preparation');
+  assert.equal(prepared.allocations.length, 2);
+  assert.equal(prepared.unallocated_minutes, 0);
   assert.deepEqual(errors, []);
 });

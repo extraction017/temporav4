@@ -120,6 +120,18 @@ def seed_broad():
         )
 
 
+def seed_split_work():
+    db.update_user_preferences({
+        "availability": [[["09:00", "10:30"], ["14:00", "16:00"]]] * 5 + [[], []],
+    })
+    with db.get_connection() as conn:
+        conn.executemany(
+            "INSERT INTO tasks (title, duration, max_blocks, min_block_minutes, deadline) VALUES (?, ?, 4, 45, ?)",
+            [(f"Split task {index}", 180 + index % 3 * 30, (NOW + timedelta(days=4, hours=8)).isoformat())
+             for index in range(6)],
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
@@ -141,6 +153,7 @@ def main():
         ("168 commitments, 125 tasks", partial(seed, 168, 125), 30, True),
         ("Broad 30 days, primary only", seed_broad, 30, False),
         ("Broad 30 days, with alternative", seed_broad, 30, True),
+        ("Fragmented week with split tasks", seed_split_work, 7, True),
     ]
     for label, seed_case, horizon, alternatives in cases:
         with TemporaryDirectory() as directory:
