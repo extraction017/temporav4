@@ -4,6 +4,7 @@ Undo/history routes for reverting operations
 from flask import Blueprint, jsonify
 from database import EventConflictError, LockedEventError, db
 from routes.request_data import json_object
+from project_service import restore_project
 from task_service import restore_task_operation
 from utils.datetime_utils import local_datetime_to_utc
 from datetime import datetime, timedelta, timezone
@@ -89,7 +90,7 @@ def _history_time(value):
 def _latest_action(conn):
     for entry in conn.execute("SELECT * FROM event_history ORDER BY id DESC"):
         details = json.loads(entry["operation_details"] or "{}")
-        if details.get("task_changes"):
+        if details.get("task_changes") or details.get("project_change"):
             return entry, details
         if entry["operation"] not in {"create", "update", "drag", "delete"}:
             continue
@@ -138,7 +139,15 @@ def undo_last_operation():
         event_id = last_entry['event_id']
         operation = last_entry['operation']
 
-        if operation_details.get("task_changes"):
+        if operation_details.get("project_change"):
+            try:
+                restore_project(conn, operation_details["project_change"])
+            except ValueError as error:
+                conn.rollback()
+                return jsonify({"success": False, "message": str(error)}), 409
+            operation = "project"
+            message = f"Undid changes to '{snapshot['title']}'"
+        elif operation_details.get("task_changes"):
             operation = operation_details["task_operation"]
             try:
                 restore_task_operation(
@@ -317,7 +326,7 @@ def undo_status():
         "can_undo": True,
         "last_operation": {
             "id": last_entry["id"],
-            "type": details.get("task_operation", last_entry["operation"]),
+            "type": "project" if details.get("project_change") else details.get("task_operation", last_entry["operation"]),
             "event_title": snapshot.get("title", "Untitled"),
             "seconds_remaining": max(0, int(300 - age.total_seconds())),
         },

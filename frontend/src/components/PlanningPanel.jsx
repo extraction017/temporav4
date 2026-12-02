@@ -138,7 +138,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
   </section>;
 }
 
-function TaskDetails({ task, tasks, onClose, mutate, busy, onLocate, onRecover }) {
+function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, onRecover }) {
   const creating = !task.id;
   const [draft, setDraft] = useState({
     title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
@@ -147,6 +147,7 @@ function TaskDetails({ task, tasks, onClose, mutate, busy, onLocate, onRecover }
     max_blocks: task.max_blocks ?? 1, min_block_minutes: task.min_block_minutes ?? 30,
     remaining_minutes: task.remaining_minutes ?? '',
     prerequisite_ids: task.prerequisite_ids || [],
+    project_id: task.project_id ?? '', is_milestone: Boolean(task.is_milestone),
     preferred_time: task.preferred_time || { enabled: false, start: '09:00', end: '12:00' },
   });
   const [error, setError] = useState('');
@@ -174,12 +175,17 @@ function TaskDetails({ task, tasks, onClose, mutate, busy, onLocate, onRecover }
       deadline: draft.deadline || null, earliest_start: draft.earliest_start || null,
       max_blocks: Number(draft.max_blocks),
       min_block_minutes: Number(draft.max_blocks) > 1 ? Number(draft.min_block_minutes) : null,
+      project_id: draft.project_id === '' ? null : Number(draft.project_id),
     };
     for (const key of ['deadline', 'earliest_start']) {
       if (draft[key] === wallInput(task[key])) delete change[key];
     }
     if (!creating && change.duration === task.duration) delete change.duration;
     if (JSON.stringify(change.prerequisite_ids) === JSON.stringify(task.prerequisite_ids || [])) delete change.prerequisite_ids;
+    if (change.project_id === (task.project_id ?? null) && change.is_milestone === Boolean(task.is_milestone)) {
+      delete change.project_id;
+      delete change.is_milestone;
+    }
     if (!creating && task.status === 'open' && draft.remaining_minutes !== '' &&
         Number(draft.remaining_minutes) !== task.remaining_minutes) {
       change.remaining_minutes = Number(draft.remaining_minutes);
@@ -213,6 +219,19 @@ function TaskDetails({ task, tasks, onClose, mutate, busy, onLocate, onRecover }
         <details className="details-fields">
           <summary>Scheduling options</summary>
           {task.dependency_issue && <p className="work-error">{task.dependency_issue}</p>}
+          {projects.length > 0 && <FormField label="Project" type="select" value={draft.project_id}
+            options={[{ value: '', label: 'No project' }, ...projects
+              .filter(project => project.status !== 'completed' || project.id === task.project_id)
+              .map(project => ({ value: project.id, label: project.title }))]}
+            onChange={event => setDraft({ ...draft, project_id: event.target.value,
+              is_milestone: Boolean(event.target.value) && draft.is_milestone })} />}
+          {draft.project_id !== '' && <label className="check-label">
+            <input type="checkbox" checked={draft.is_milestone}
+              onChange={event => setDraft({ ...draft, is_milestone: event.target.checked })} />
+            Project milestone
+          </label>}
+          {task.effective_deadline && task.effective_deadline !== task.deadline &&
+            <p className="task-meta">Project deadline {formatTime(task.effective_deadline)}</p>}
           <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={draft.earliest_start} onChange={field} />
           {!creating && task.status === 'open' && <FormField label="Remaining effort (minutes)" type="number"
             name="remaining_minutes" min={1} value={draft.remaining_minutes} onChange={field} />}
@@ -290,12 +309,12 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
         <button type="button" className="task-title" onClick={() => onEdit(task.id)}>{task.title}</button>
         <span className="task-meta">
           {upcoming ? (active.length > 1 ? `${active.length} work blocks` : formatTime(upcoming.start))
-            : task.deadline && !completed ? `Due ${formatTime(task.deadline)}` : minutesLabel(task.duration)}
+            : task.effective_deadline && !completed ? `Due ${formatTime(task.effective_deadline)}` : minutesLabel(task.duration)}
           {locked && ' · Locked'}
         </span>
         {task.dependency_issue && <span className="task-meta">{task.dependency_issue}</span>}
       </div>
-      {(task.deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
+      {(task.effective_deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
       {!completed && <details className="action-menu row-actions" name="workspace-actions">
         <summary aria-label={`Actions for ${task.title}`}>···</summary>
         <div className="menu-popover">
@@ -311,6 +330,63 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
       </details>}
     </li>
   );
+}
+
+function ProjectEditor({ project, onSave, onClose, busy }) {
+  const [draft, setDraft] = useState({ title: project.title, status: project.status,
+    description: project.description || '', deadline: wallInput(project.deadline) });
+  const [error, setError] = useState('');
+  const field = event => setDraft({ ...draft, [event.target.name]: event.target.value });
+  const save = async event => {
+    event.preventDefault();
+    setError('');
+    try {
+      await onSave({ ...draft, deadline: draft.deadline || null });
+      onClose();
+    } catch (failure) {
+      setError(failure.response?.data?.error || 'Could not save this project.');
+    }
+  };
+  return <Dialog title={project.id ? 'Edit project' : 'New project'} onClose={() => !busy && onClose()}>
+    <form className="work-form" onSubmit={save}>
+      <FormField label="Project name" name="title" value={draft.title} onChange={field} required />
+      <div className="work-form-grid">
+        <FormField label="Project deadline" name="deadline" type="datetime-local" value={draft.deadline} onChange={field} />
+        <FormField label="Project status" name="status" type="select" value={draft.status} onChange={field}
+          options={['active', 'paused', 'completed'].map(status => ({ value: status, label: status }))} />
+      </div>
+      <label className="work-label">Description<textarea name="description" value={draft.description}
+        onChange={field} maxLength={500} rows="3" /></label>
+      {error && <p className="work-error" role="alert">{error}</p>}
+      <footer className="dialog-actions">
+        <button type="button" className="quiet-button" onClick={onClose}>Cancel</button>
+        <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>Save project</button>
+      </footer>
+    </form>
+  </Dialog>;
+}
+
+function Projects({ projects, tasks, onEditProject, onEditTask, error }) {
+  return <details className="task-group completed-group">
+    <summary>Projects <span>{projects.length}</span></summary>
+    <button type="button" className="quiet-button" onClick={() => onEditProject({ title: '', status: 'active' })}>New project</button>
+    {error && <p className="work-error" role="alert">{error}</p>}
+    {projects.map(project => <details className="details-fields" key={project.id}>
+      <summary>{project.title}</summary>
+      <p className="task-meta">{project.status} · {project.completed_tasks} of {project.task_ids.length} complete</p>
+      {project.deadline && <p className="task-meta">Due {formatTime(project.deadline)}</p>}
+      <p className="task-meta">{minutesLabel(project.remaining_minutes)} remaining · {minutesLabel(project.allocated_minutes)} allocated</p>
+      {project.deadline_risk_ids.length > 0 && <p className="work-error">
+        {project.deadline_risk_ids.length} {project.deadline_risk_ids.length === 1 ? 'task needs' : 'tasks need'} a feasible plan before the deadline.
+      </p>}
+      {project.blocked_tasks > 0 && <p className="task-meta">{project.blocked_tasks} blocked</p>}
+      <ul className="task-rows">{tasks.filter(task => task.project_id === project.id).map(task => <li key={task.id}>
+        <button type="button" className="task-title" onClick={() => onEditTask(task.id)}>{task.title}</button>
+        <span className="task-meta">{task.is_milestone ? 'Milestone · ' : ''}{task.status}</span>
+      </li>)}</ul>
+      <button type="button" className="quiet-button" onClick={() => onEditProject(project)}>Edit project</button>
+    </details>)}
+  </details>;
 }
 
 function ChangeGroup({ title, items, moved, onLocate }) {
@@ -401,6 +477,9 @@ export default function PlanningPanel({
   editingId, onEdit, onLocate, onUndo, canUndo, recoveryId, onRecover,
 }) {
   const [tasks, setTasks] = useState([]);
+  const [projects, setProjects] = useState([]);
+  const [projectError, setProjectError] = useState('');
+  const [editingProject, setEditingProject] = useState(null);
   const [taskError, setTaskError] = useState('');
   const [taskRetry, setTaskRetry] = useState(0);
   const [taskLoading, setTaskLoading] = useState(true);
@@ -437,6 +516,11 @@ export default function PlanningPanel({
       if (!controller.signal.aborted) setTaskError('Tasks could not be loaded.');
     }).finally(() => {
       if (!controller.signal.aborted) setTaskLoading(false);
+    });
+    api('/projects', 'get', undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted) { setProjects(data); setProjectError(''); }
+    }).catch(() => {
+      if (!controller.signal.aborted) setProjectError('Projects could not be loaded.');
     });
     return () => controller.abort();
   }, [events, taskRetry]);
@@ -550,6 +634,7 @@ export default function PlanningPanel({
           {completed.length > 0 && <details className="task-group completed-group">
             <summary>Completed <span>{completed.length}</span></summary>{renderRows(completed)}
           </details>}
+          <Projects projects={projects} tasks={tasks} onEditProject={setEditingProject} onEditTask={onEdit} error={projectError} />
         </div>
         {canUndo && <footer className="lane-footer"><button className="quiet-button" type="button" onClick={onUndo}>↶ Undo last change</button></footer>}
       </> : <>
@@ -591,8 +676,10 @@ export default function PlanningPanel({
         </footer>
       </>}
     </aside>}
-    {selected && <TaskDetails key={selected.id} task={selected} tasks={tasks} onClose={closeDetails} busy={busy} mutate={mutate}
+    {selected && <TaskDetails key={selected.id} task={selected} tasks={tasks} projects={projects} onClose={closeDetails} busy={busy} mutate={mutate}
       onLocate={onLocate} onRecover={onRecover} />}
+    {editingProject && <ProjectEditor project={editingProject} busy={busy} onClose={() => setEditingProject(null)}
+      onSave={data => mutate(editingProject.id ? `/projects/${editingProject.id}` : '/projects', editingProject.id ? 'put' : 'post', data)} />}
     {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">
       {taskLoading ? 'Loading task…' : taskError || 'This task is no longer available.'}
     </p></Dialog>}

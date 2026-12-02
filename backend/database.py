@@ -133,6 +133,10 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE tasks ADD COLUMN remaining_minutes INTEGER CHECK(remaining_minutes > 0)")
                 conn.execute("ALTER TABLE tasks ADD COLUMN min_block_minutes INTEGER CHECK(min_block_minutes > 0)")
                 conn.execute("ALTER TABLE tasks ADD COLUMN max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12)")
+            if task_columns and "project_id" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT")
+                conn.execute("ALTER TABLE tasks ADD COLUMN is_milestone INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL))")
             conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"

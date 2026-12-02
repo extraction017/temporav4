@@ -14,6 +14,7 @@ from routes.history_scores_routes import history_scores_bp
 from routes.template_routes import template_bp
 from routes.planning_routes import planning_bp
 from routes.personalization_routes import personalization_bp
+from routes.project_routes import projects_bp
 from routes.task_routes import tasks_bp
 
 # Create Flask app
@@ -54,6 +55,7 @@ app.register_blueprint(history_scores_bp)
 app.register_blueprint(template_bp)
 app.register_blueprint(planning_bp)
 app.register_blueprint(personalization_bp)
+app.register_blueprint(projects_bp)
 app.register_blueprint(tasks_bp)
 
 

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, db
 from personalization import derive_profile, read_observations
+from project_service import earlier_deadline, project_placement, read_projects
 from utils.datetime_utils import (
     allocation_endpoint,
     get_schedule_timezone,
@@ -19,9 +20,8 @@ from scheduling.core import (
 )
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
 from scheduling.splitting import split_groups
-from task_dependencies import DependencyState, read_dependencies
 from task_service import (
-    _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, effort_remaining,
+    _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, dependency_state, effort_remaining,
     insert_work_block, record_task_fact, record_task_operation, task_state,
 )
 
@@ -33,13 +33,14 @@ class PlanRejected(Exception):
 
 
 def _read_schedule(conn):
+    projects = read_projects(conn)
     rows = conn.execute("""
         SELECT e.*, t.id AS linked_task_id, t.title AS task_title, t.notes AS task_notes,
                t.priority AS task_priority, t.category AS task_category, t.duration AS task_duration,
                t.earliest_start AS task_earliest_start, t.deadline AS task_deadline,
                t.preferred_time AS task_preferred_time, t.status AS task_status,
                t.remaining_minutes AS task_remaining, t.max_blocks AS task_max_blocks,
-               t.updated_at AS task_version
+               t.updated_at AS task_version, t.project_id AS project_id
         FROM events e LEFT JOIN tasks t ON e.task_id = t.id
         ORDER BY e.id
     """)
@@ -55,10 +56,14 @@ def _read_schedule(conn):
             event["_task_version"] = row["task_version"]
             event["_managed_block"] = row["task_max_blocks"] > 1
             event["duration"] = row["task_remaining"] or row["task_duration"]
+            if project := projects.get(row["project_id"]):
+                event["deadline"] = earlier_deadline(event["deadline"], project["deadline"])
+                event["_project"] = project
         event["_version"] = row["updated_at"]
         events.append(event)
     tasks = conn.execute("SELECT * FROM tasks WHERE status = 'open' ORDER BY id").fetchall()
     for row in tasks:
+        project = projects.get(row["project_id"])
         events.append({
             "id": f"task:{row['id']}",
             "task_id": row["id"],
@@ -70,11 +75,12 @@ def _read_schedule(conn):
             "max_blocks": row["max_blocks"],
             "min_block_minutes": row["min_block_minutes"],
             "earliest_start": row["earliest_start"],
-            "deadline": row["deadline"],
+            "deadline": earlier_deadline(row["deadline"], project["deadline"] if project else None),
             "preferred_time": json.loads(row["preferred_time"]) if row["preferred_time"] else None,
             "type": "floating",
             "_unscheduled": True,
             "_version": row["updated_at"],
+            **({"_project": project} if project else {}),
         })
     return events, db._preferences(conn, versioned=True)
 
@@ -123,6 +129,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
     availability = WeeklyAvailability(preferences)
     active = defaultdict(list)
     invalid_kept = set()
+    dependency_tasks = dependencies.tasks if dependencies else {}
     for event in events:
         if event.get("work_outcome") != "planned" or event.get("task_status") != "open":
             continue
@@ -134,13 +141,14 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
         if last > now_utc:
             task_id = event["task_id"]
             active[task_id].append(_minutes(first, last))
-            if event.get("_managed_block") and first >= now_utc and not availability.contains(
-                first, last, first.astimezone(get_schedule_timezone()).date(),
-            ):
-                invalid_kept.add(task_id)
+            if first >= now_utc and (event.get("_managed_block") or event.get("locked") or task_id in dependency_tasks):
+                deadline = event.get("deadline")
+                if (deadline and last > _schedule_instant(deadline)) or not availability.contains(
+                    first, last, first.astimezone(get_schedule_timezone()).date(),
+                ):
+                    invalid_kept.add(task_id)
     anchors = []
     tasks = []
-    dependency_tasks = dependencies.tasks if dependencies else {}
     for event in events:
         if recovery_id is not None and event.get("task_id") != recovery_id:
             if not event.get("_unscheduled"):
@@ -149,7 +157,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
         if event.get("_unscheduled") and "max_blocks" in event:
             task_id = event["task_id"]
             lengths = active.get(task_id, ())
-            if event["max_blocks"] == 1 and lengths:
+            if event["max_blocks"] == 1 and lengths and task_id not in invalid_kept:
                 continue
             outstanding = event["duration"] - sum(lengths)
             if outstanding <= 0 and task_id not in invalid_kept:
@@ -174,6 +182,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
             event["type"] != "floating" or event.get("locked")
             or event.get("task_status", "open") != "open"
             or event.get("_managed_block")
+            or old and event.get("_project", {}).get("status", "active") != "active"
             or old and event.get("task_id") in dependency_tasks
             or ("work_outcome" in event and (event["work_outcome"] != "planned" or old.end_utc <= now_utc))
             or old and (old.start_utc <= now_utc < old.end_utc or old.start_utc >= horizon_end)
@@ -193,10 +202,13 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
     occupied = ScheduleIntervals(anchors)
     geometry = {}
     group_geometry = {}
-    rules = dependencies.planning_rules({item.task["task_id"] for item in tasks if item.task.get("_unscheduled")}) if dependency_tasks else {}
+    rules = dependencies.planning_rules({item.task["task_id"] for item in tasks if item.task.get("_unscheduled")},
+                                        invalid_kept) if dependency_tasks else {}
     for item in tasks:
         task = item.task
         if task.get("_protected_outside_availability"):
+            continue
+        if task.get("_project", {}).get("status", "active") != "active":
             continue
         if task.get("task_id") in rules:
             task_id = task["task_id"]
@@ -251,7 +263,10 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
     if not capacity.valid:
         code, reason = "invalid_occupancy", "An existing calendar interval could not be validated."
     elif item.task.get("_protected_outside_availability"):
-        code, reason = "invalid_kept_blocks", "An accepted work block falls outside current availability."
+        code, reason = "invalid_kept_blocks", "An accepted work block falls outside current availability or its deadline."
+    elif item.task.get("_project", {}).get("status", "active") != "active":
+        project = item.task["_project"]
+        code, reason = "project_inactive", f"{project['title']} is {project['status']}."
     elif item.task.get("_available_blocks") == 0:
         code, reason = "block_limit", "The accepted blocks reach the block limit before covering all remaining work."
     elif item.earliest is None or item.duration <= 0:
@@ -325,6 +340,8 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
             if issue:
                 failure.update(code="unresolved_prerequisite", reason=issue,
                                existing_kept=existing_kept or bool(dependencies.blocks[task["task_id"]]))
+            if task.get("_protected_outside_availability"):
+                failure["existing_kept"] = True
             failures.append(failure)
             continue
         placement = selected.placement
@@ -495,7 +512,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
         observations = read_observations(conn)
-        dependencies = DependencyState(conn, read_dependencies(conn), now)
+        dependencies = dependency_state(conn, now, preferences=preferences)
     if recovery_id is not None and not any(event.get("_unscheduled") and event.get("task_id") == recovery_id
                                            for event in events):
         raise ValueError("Select an open task to plan its remaining work")
@@ -520,7 +537,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
         with db.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current_events, current_preferences = _read_schedule(conn)
-            current_dependencies = DependencyState(conn, read_dependencies(conn), now)
+            current_dependencies = dependency_state(conn, now, preferences=current_preferences)
             current_snapshot = (current_dependencies.edges, current_dependencies.tasks) if current_dependencies.edges else None
             if _plan_id(current_events, current_preferences, read_observations(conn)[-1], preferred_periods,
                         current_snapshot) == snapshot_id:
@@ -636,7 +653,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
         ).fetchone()
         observations = read_observations(conn)
         preferred_periods = derive_profile(observations, now)["preferred_periods"]
-        dependencies = DependencyState(conn, read_dependencies(conn), now)
+        dependencies = dependency_state(conn, now, preferences=preferences)
         dependency_snapshot = (dependencies.edges, dependencies.tasks) if dependencies.edges else None
         snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods, dependency_snapshot)
         if not preview or preview["snapshot_id"] != snapshot_id:
@@ -687,7 +704,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                     allocation.get("task_id")
                 ])
             try:
-                task_data = dict(task)
+                task_data = project_placement(conn, dict(task))
                 task_requirements[task["id"]] = effort_remaining(task_data)
                 start = _allocation_timestamp(allocation["new_start"])
                 end = _allocation_timestamp(allocation["new_end"])
@@ -780,7 +797,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
 
         if dependencies.edges:
             try:
-                dependencies.validate_changes(DependencyState(conn, dependencies.edges, now),
+                dependencies.validate_changes(dependency_state(conn, now, edges=dependencies.edges, preferences=preferences),
                                               {identity for kind, identity in before_states if kind == "task"})
             except ValueError as error:
                 raise PlanRejected(str(error), list(block_lengths)) from None

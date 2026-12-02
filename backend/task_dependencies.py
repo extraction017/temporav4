@@ -1,7 +1,9 @@
 from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 
-from utils.datetime_utils import local_datetime_to_utc
+from project_service import earlier_deadline
+from scheduling.availability import WeeklyAvailability
+from utils.datetime_utils import get_schedule_timezone, local_datetime_to_utc
 
 
 def read_dependencies(conn):
@@ -32,26 +34,37 @@ def replace_dependencies(conn, task_id, prerequisites):
 
 
 class DependencyState:
-    def __init__(self, conn, edges, now):
+    def __init__(self, conn, edges, now, preferences):
         self.edges = edges
         self.order = tuple(TopologicalSorter(edges).static_order())
         self.tasks = {}
         self.blocks = defaultdict(list)
+        self.invalid = set()
         if not edges:
             return
         involved = "SELECT task_id FROM task_dependencies UNION SELECT prerequisite_id FROM task_dependencies"
         self.tasks = {row["id"]: dict(row) for row in conn.execute(f"""
-            SELECT id, title, status, COALESCE(remaining_minutes, duration) AS remaining
-            FROM tasks WHERE id IN ({involved}) ORDER BY id
+            SELECT t.id, t.title, t.status, COALESCE(t.remaining_minutes, t.duration) AS remaining,
+                   t.deadline, p.deadline AS project_deadline
+            FROM tasks t LEFT JOIN projects p ON t.project_id = p.id WHERE t.id IN ({involved}) ORDER BY t.id
         """)}
         now = local_datetime_to_utc(now)
+        availability = WeeklyAvailability(preferences)
+        zone = get_schedule_timezone()
         for row in conn.execute(f"""
             SELECT task_id, start_time, end_time FROM events
             WHERE work_outcome = 'planned' AND task_id IN ({involved}) ORDER BY start_time, id
         """):
             start, end = map(local_datetime_to_utc, (row["start_time"], row["end_time"]))
             if end > now:
-                self.blocks[row["task_id"]].append((start, end))
+                task_id = row["task_id"]
+                task = self.tasks[task_id]
+                deadline = earlier_deadline(task["deadline"], task["project_deadline"])
+                if (deadline and end > local_datetime_to_utc(deadline)) or (
+                    start >= now and not availability.contains(start, end, start.astimezone(zone).date())
+                ):
+                    self.invalid.add(task_id)
+                self.blocks[task_id].append((start, end))
 
     def project(self, proposed=None):
         proposed = proposed or {}
@@ -74,13 +87,13 @@ class DependencyState:
                 if start and finished[other] and start < finished[other]:
                     problems[task_id] = f"Work must start after the last block of {title}."
                     break
-            if task_id not in problems and blocks and sum(
+            if task_id not in problems and task_id not in self.invalid and blocks and sum(
                 (end - begin).total_seconds() for begin, end in blocks
             ) >= task["remaining"] * 60:
                 finished[task_id] = max(end for _, end in blocks)
         return finished, problems
 
-    def planning_rules(self, searchable):
+    def planning_rules(self, searchable, invalid):
         covered = {}
         for task_id, blocks in self.blocks.items():
             if blocks and sum((end - start).total_seconds() for start, end in blocks) >= self.tasks[task_id]["remaining"] * 60:
@@ -94,7 +107,8 @@ class DependencyState:
                 if status == "completed":
                     continue
                 earlier, ancestors, unresolved = rules[other]
-                if status != "open" or unresolved or (other not in covered and other not in searchable):
+                if (status != "open" or unresolved or other in self.invalid or other in invalid
+                        or (other not in covered and other not in searchable)):
                     blocked = True
                     break
                 if other in covered:

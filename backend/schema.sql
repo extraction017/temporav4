@@ -59,6 +59,14 @@ CREATE INDEX IF NOT EXISTS idx_events_task_allocations
     ON events(task_id) WHERE task_id IS NOT NULL;
 
 -- Durable task identity is independent from calendar allocation.
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    deadline TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'completed'))
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -74,6 +82,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12),
     earliest_start TEXT,
     deadline TEXT,
+    project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT,
+    is_milestone INTEGER NOT NULL DEFAULT 0 CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL)),
     preferred_time TEXT,
     status TEXT NOT NULL DEFAULT 'open'
         CHECK(status IN ('open', 'completed', 'cancelled')),
@@ -84,6 +94,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status_deadline ON tasks(status, deadline);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id) WHERE project_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS task_dependencies (
     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
