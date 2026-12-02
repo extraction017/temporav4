@@ -23,6 +23,7 @@ from app import app
 from database import DB_FILE, db
 from personalization import utc_stamp
 from planning_engine import plan_tasks
+from task_recurrences import save_recurrence
 
 
 NOW = datetime(2027, 1, 11, 8)
@@ -149,6 +150,39 @@ def seed_personalized():
                          (task, json.dumps({"time_choice": choice})))
 
 
+def seed_advanced():
+    db.update_user_preferences({
+        "availability": [[["09:00", "12:00"], ["13:00", "17:00"]]] * 5 + [[], []],
+        "daily_work_minutes": 240, "transition_minutes": 10,
+        "group_context": True, "balance_workload": True,
+    })
+    with db.get_connection() as conn:
+        conn.executemany("INSERT INTO events (title, type, priority, start_time, end_time) VALUES ('Review', 'event', 'medium', ?, ?)", [
+            ((NOW + timedelta(days=index, hours=2)).isoformat(), (NOW + timedelta(days=index, hours=2, minutes=30)).isoformat())
+            for index in range(5)
+        ])
+        for index in range(3):
+            deadline = (NOW + timedelta(days=8 + index, hours=8)).isoformat()
+            project = conn.execute("INSERT INTO projects (title, deadline) VALUES (?, ?)",
+                                   (f"Project {index}", deadline)).lastrowid
+            previous = None
+            for step, minutes in enumerate((75, 180, 55, 40)):
+                task = conn.execute("""
+                    INSERT INTO tasks (title, category, duration, max_blocks, min_block_minutes, project_id, is_milestone)
+                    VALUES (?, 'Work', ?, ?, 30, ?, ?)
+                """, (f"Project {index} step {step}", minutes, 3 if step < 2 else 1, project, int(step == 3))).lastrowid
+                if previous is not None:
+                    conn.execute("INSERT INTO task_dependencies VALUES (?, ?)", (task, previous))
+                else:
+                    start = NOW.replace(hour=13) + timedelta(days=index)
+                    conn.execute("""INSERT INTO events (title, type, priority, start_time, end_time, locked, task_id)
+                                    VALUES ('Started project', 'floating', 'medium', ?, ?, 1, ?)""",
+                                 (start.isoformat(), (start + timedelta(minutes=45)).isoformat(), task))
+                previous = task
+        save_recurrence(conn, {"title": "Training", "start_date": NOW.date().isoformat(), "sessions": 2, "duration": 45})
+        save_recurrence(conn, {"title": "Planning", "start_date": NOW.date().isoformat(), "weekdays": [4], "duration": 30})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
@@ -172,6 +206,7 @@ def main():
         ("Broad 30 days, with alternative", seed_broad, 30, True),
         ("Fragmented week with split tasks", seed_split_work, 7, True),
         ("Fragmented week with 3600 observations", seed_personalized, 7, True),
+        ("Projects, dependencies, recurring work and workload limits", seed_advanced, 14, True),
     ]
     split_metrics = None
     for label, seed_case, horizon, alternatives in cases:
@@ -213,6 +248,13 @@ def main():
                             option.pop("plan_id")
                         payload = json.dumps(result, sort_keys=True).encode()
                         fingerprints.add(hashlib.sha256(payload).hexdigest()[:16])
+                    if seed_case is seed_advanced:
+                        proposal = response.get_json()
+                        applied = client.post("/planning/apply", json={key: proposal[key] for key in (
+                            "plan_id", "moves", "new_allocations",
+                        )})
+                        if applied.status_code != 200:
+                            raise RuntimeError(applied.get_data(as_text=True))
                     if args.profile_broad and seed_case is seed_broad and alternatives:
                         with cProfile.Profile() as profile:
                             response = client.post("/planning/preview", json={"horizon_days": horizon})
