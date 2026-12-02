@@ -2,34 +2,36 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'react-hot-toast';
 import './index.css';
-import App from './App.jsx';  // Updated to .jsx and named import style (optional, but matches Vite default)
+import App from './App.jsx';
 
 createRoot(document.getElementById('root')).render(
   <React.StrictMode>
     <App />
-    <Toaster 
-      position="bottom-right"
+    <Toaster
+      position="bottom-center"
       toastOptions={{
         duration: 3000,
         style: {
           background: 'var(--paper)',
           color: 'var(--ink)',
           border: '1px solid var(--line)',
-          borderRadius: '12px',
-          boxShadow: 'var(--shadow-soft)',
+          borderRadius: '8px',
+          boxShadow: 'var(--shadow)',
+          pointerEvents: 'none',
+          fontSize: '13px',
         },
         success: {
           duration: 3000,
           iconTheme: {
-            primary: '#78c9a7',
-            secondary: '#fff',
+            primary: 'var(--jade)',
+            secondary: 'var(--paper)',
           },
         },
         error: {
           duration: 4000,
           iconTheme: {
-            primary: '#f09579',
-            secondary: '#fff',
+            primary: 'var(--danger-ink)',
+            secondary: 'var(--paper)',
           },
         },
       }}

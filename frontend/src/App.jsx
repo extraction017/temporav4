@@ -3,16 +3,19 @@ import './App.css';
 import Calendar from './Calendar.jsx';
 
 function App() {
-  const [theme, setTheme] = useState(() => (
-    localStorage.getItem('tempora-theme') === 'light' ? 'light' : 'dark'
-  ));
+  const [theme, setTheme] = useState(() => {
+    const saved = localStorage.getItem('tempora-theme');
+    return saved === 'light' || saved === 'dark'
+      ? saved
+      : window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  });
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem('tempora-theme', theme);
     document.querySelector('meta[name="theme-color"]')?.setAttribute(
       'content',
-      theme === 'light' ? '#f7f6f2' : '#0f1327',
+      getComputedStyle(document.documentElement).getPropertyValue('--paper').trim(),
     );
   }, [theme]);
 

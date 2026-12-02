@@ -1,3 +1,4 @@
+import Dialog from './Dialog';
 import React, { useEffect, useState } from 'react';
 import axios from 'axios';
 import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS } from '../utils/constants';
@@ -87,19 +88,8 @@ export default function EventSearch({ onSelectEvent, onClose }) {
   );
 
   return (
-    <div className="event-search-overlay" onClick={onClose}>
-      <section
-        className="event-search-panel"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="event-search-title"
-        onClick={event => event.stopPropagation()}
-      >
-        <header className="search-header">
-          <h2 id="event-search-title">Search events</h2>
-          <button type="button" className="close-button" onClick={onClose} aria-label="Close search">×</button>
-        </header>
-
+    <Dialog title="Search events" onClose={onClose}>
+        <div className="dialog-body search-body">
         <div className="search-input-container">
           <label className="search-label" htmlFor="event-search-query">Search by title or notes</label>
           <input
@@ -109,11 +99,13 @@ export default function EventSearch({ onSelectEvent, onClose }) {
             placeholder="Search by title or notes..."
             value={searchQuery}
             onChange={event => setSearchQuery(event.target.value)}
-            autoFocus
+            data-dialog-focus
           />
           {isSearching && <span className="search-spinner" role="status">Searching…</span>}
         </div>
 
+        <details className="search-filters">
+          <summary>Filters</summary>
         <div className="filter-section">
           <h3>Categories</h3>
           <div className="filter-chips">
@@ -154,6 +146,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
           </button>
         )}
 
+        </details>
         <div className="search-results">
           <h3>Results <span>({searchResults.length})</span></h3>
           {searchError ? (
@@ -187,11 +180,13 @@ export default function EventSearch({ onSelectEvent, onClose }) {
                   <span className="result-details">
                     {event.category && <span className="result-category">{event.category}</span>}
                     <time className="result-time" dateTime={event.start}>
-                      {new Date(event.start).toLocaleString(undefined, {
+                      {new Date(`${event.start.slice(0, 19)}Z`).toLocaleString(undefined, {
+                        timeZone: 'UTC',
                         month: 'short',
                         day: 'numeric',
-                        hour: 'numeric',
+                        hour: '2-digit',
                         minute: '2-digit',
+                        hourCycle: 'h23',
                       })}
                     </time>
                   </span>
@@ -202,7 +197,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
             </div>
           )}
         </div>
-      </section>
-    </div>
+        </div>
+    </Dialog>
   );
 }

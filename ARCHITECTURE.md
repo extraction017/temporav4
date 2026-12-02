@@ -11,6 +11,8 @@ Evaluate retaining FullCalendar, a hybrid, another maintained library and a cust
 
 Decision as of 2026-11-29: replace FullCalendar v6 with the official FullCalendar v7 React package. FullCalendar remains justified for proven date primitives and interactions, but the v7 migration removes plugin fragmentation and uses Temporal-compatible rendering. Scheduling policy remains outside the UI and domain invariants remain in Python. Reassess alternatives only if custom recurrence/timezone workflows outgrow FullCalendar.
 
+The React workspace uses shared theme tokens and native dialogs. The task lane and calendar use the same task editor. A plan preview belongs to the event snapshot that produced it and is visible only during plan review. FullCalendar renders proposals as non-interactive overlays beside persisted events.
+
 ## Domain invariants
 Separate scheduling logic from rendering and persistence where justified. Define hard constraints versus soft preferences; distinguish fixed commitments from flexible work and recurrence. Preserve task identity and duration, respect locked events and availability, and expose infeasible outcomes rather than silently violating hard constraints. Define interval boundaries, timezone/DST semantics and conflict rules consistently. Favor deterministic, reproducible scheduling and a coherent constraint model over ad hoc repair chains. Handle external failures, concurrency and untrusted inputs explicitly. Avoid gratuitous abstractions and duplicate business logic.
 
@@ -30,3 +32,5 @@ Scheduling timestamps use Europe/Berlin local wall time for persistence and disp
 For local development, create a Python virtual environment, install `backend/requirements.txt`, and run `python backend/app.py` from the repository root. Start the frontend with `npm ci` and `npm run dev` in `frontend/`. Flask initializes the schema on startup and binds to `127.0.0.1:5000`. Set `TEMPORA_DB_PATH` before startup to use a disposable SQLite database, and set `VITE_API_URL` when the frontend needs a different API URL.
 
 Run `python -m pytest` from the repository root with the backend environment. The fixtures refuse to open the application database. Run `python scripts/benchmark_planning.py` to measure the preview API against disposable calendars with seeded commitments and tasks. Verify browser workflows against a disposable database.
+
+Run `npm run test:experience` in `frontend/` with Playwright Chromium installed and the backend virtual environment available. The test starts both services on loopback and uses a fresh SQLite file for each run.

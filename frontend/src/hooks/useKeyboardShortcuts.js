@@ -12,10 +12,12 @@ export const useKeyboardShortcuts = (shortcuts, enabled = true) => {
     if (!enabled) return;
 
     const handleKeyPress = (e) => {
+      if (document.querySelector('dialog[open]')) return;
       // Don't trigger if user is typing in an input/textarea
       if (
         e.target.tagName === 'INPUT' ||
         e.target.tagName === 'TEXTAREA' ||
+        e.target.tagName === 'SELECT' ||
         e.target.isContentEditable
       ) {
         // Allow Escape, Ctrl+Enter, and Ctrl+Z even in inputs

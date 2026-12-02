@@ -1,58 +1,58 @@
-/**
- * Undo Hook
- * Manages undo functionality with 5-minute window
- */
-
-import { useState, useCallback, useEffect, useRef } from 'react';
+﻿import { useState, useCallback, useEffect, useRef } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../utils/constants';
 
-export const useUndo = (onSuccess) => {
+export const useUndo = (onSuccess, events) => {
   const [isUndoing, setIsUndoing] = useState(false);
-  const [lastOperation, setLastOperation] = useState(null);
-  const latestStatus = useRef(0);
+  const [status, setStatus] = useState(null);
+  const [retry, setRetry] = useState(0);
   const pendingUndo = useRef(false);
+  const lastOperation = status?.events === events ? status.operation : null;
 
-  const checkUndoAvailable = useCallback(async () => {
-    const requestId = ++latestStatus.current;
-    try {
-      const response = await axios.get(`${API_BASE_URL}/history/undo-status`);
-      if (requestId === latestStatus.current) {
-        setLastOperation(response.data.can_undo ? response.data.last_operation : null);
+  useEffect(() => {
+    const controller = new AbortController();
+    let expiry;
+    const loadStatus = async () => {
+      try {
+        const { data } = await axios.get(`${API_BASE_URL}/history/undo-status`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        const operation = data.can_undo ? data.last_operation : null;
+        setStatus({ events, operation });
+        if (operation) {
+          expiry = setTimeout(() => {
+            setStatus(null);
+            void loadStatus();
+          }, (operation.seconds_remaining + 1) * 1000);
+        }
+      } catch {
+        if (!controller.signal.aborted) setStatus(null);
       }
-    } catch {
-      if (requestId === latestStatus.current) setLastOperation(null);
-    }
-  }, []);
+    };
+    void loadStatus();
+    return () => {
+      controller.abort();
+      clearTimeout(expiry);
+    };
+  }, [events, retry]);
 
   const performUndo = useCallback(async () => {
     if (!lastOperation || pendingUndo.current) return;
     pendingUndo.current = true;
     setIsUndoing(true);
+    setStatus(null);
     try {
-      const response = await axios.post(`${API_BASE_URL}/undo`, { operation_id: lastOperation.id });
-      toast.success(response.data.message || 'Operation undone');
+      const { data } = await axios.post(`${API_BASE_URL}/undo`, { operation_id: lastOperation.id });
+      toast.success(data.message || 'Operation undone');
       await onSuccess();
     } catch (error) {
       toast.error(error.response?.data?.message || 'Cannot undo operation');
     } finally {
-      await checkUndoAvailable();
+      setRetry(value => value + 1);
       pendingUndo.current = false;
       setIsUndoing(false);
     }
-  }, [lastOperation, onSuccess, checkUndoAvailable]);
+  }, [lastOperation, onSuccess]);
 
-  useEffect(() => {
-    if (!lastOperation) return undefined;
-    const timeout = setTimeout(checkUndoAvailable, (lastOperation.seconds_remaining + 1) * 1000);
-    return () => clearTimeout(timeout);
-  }, [lastOperation, checkUndoAvailable]);
-
-  return {
-    canUndo: lastOperation !== null,
-    isUndoing,
-    performUndo,
-    checkUndoAvailable
-  };
+  return { canUndo: lastOperation !== null, isUndoing, performUndo };
 };

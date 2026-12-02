@@ -17,11 +17,11 @@ export const PRIORITY_OPTIONS = [
 
 // Category options for event forms
 export const CATEGORY_OPTIONS = [
-  { value: 'Work', label: '💼 Work' },
-  { value: 'Meeting', label: '🤝 Meeting' },
-  { value: 'Personal', label: '👤 Personal' },
-  { value: 'Recreational', label: '🎯 Recreational' },
-  { value: 'Meal', label: '🍽️ Meal' }
+  { value: 'Work', label: 'Work' },
+  { value: 'Meeting', label: 'Meeting' },
+  { value: 'Personal', label: 'Personal' },
+  { value: 'Recreational', label: 'Recreational' },
+  { value: 'Meal', label: 'Meal' }
 ];
 
 export const SCHEDULE_TIME_ZONE = "Europe/Berlin";
@@ -82,9 +82,6 @@ export const DEFAULT_FORM_DATA = {
   duration: "",
   frequency: "",
   start_date: "",
-  preferred_time: "",
-  earliest_start: "",
-  deadline: "",
   notes: "",
 };
 

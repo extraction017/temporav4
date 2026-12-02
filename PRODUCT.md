@@ -13,6 +13,8 @@ Fresh primary checks completed on 2026-11-29: Reclaim 2.0 documents preview-and-
 
 Temporary scoring surfaces, development tools and ornamental header integrations are not core planning invariants. V4 keeps scheduling control, conflict safety and undo; it presents recommendations only when they change an actionable user decision.
 
+The workspace combines a compact week view, title-first capture, and a separate review for proposed placements and moves. These choices draw on date navigation in [Notion Calendar](https://www.notion.com/help/notion-calendar-settings), [Things Quick Entry](https://culturedcode.com/things/support/articles/2803569/), and [Sunsama’s plan review](https://help.sunsama.com/docs/usage-guides/daily-planning/).
+
 ## Product principles
 - Evaluate meaningful features as keep, improve, merge, redesign, replace, remove or add. Prefer fewer cohesive workflows and intelligent defaults. Feature removals in the local experimental branch are allowed when evidence supports them and user data is preserved.
 - Make scheduling understandable: show why tasks were placed, what cannot fit, and let users lock, override or undo consequential changes. Avoid unnecessary rescheduling and confusing hidden automation.
@@ -26,4 +28,4 @@ Weekly statistics describe scheduled time and calendar composition. Task complet
 
 The task lane owns task lifecycle: add, edit, duration/deadline changes, completion and removal. A task remains connected to the calendar instead of becoming an independent dashboard entity. Automatic movement is proposed before apply and uses existing time as a stability preference. Task splitting is deliberately not represented as an artificial separate event; a task stays one durable item and receives a single coherent work block.
 
-The task lane also supports an inbox state: capturing a valid task never fails merely because the calendar is full. Preview can propose a first allocation for an inbox task alongside movements of existing allocations, and apply remains an explicit approval boundary. Completing, cancelling and removing an allocation are distinct actions.
+The task lane has an inbox for quick capture and opens task details on demand. The planning review replaces the task list while active, and only a requested preview draws proposals on the calendar. Preview can propose a first allocation alongside movements of existing allocations. Apply remains an explicit approval boundary. Completing, cancelling and removing an allocation are distinct actions.

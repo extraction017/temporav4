@@ -35,8 +35,6 @@ const RecurringEventForm = ({
   setPreferredTimeStart,
   preferredTimeEnd,
   setPreferredTimeEnd,
-  validationResult,
-  validating,
   isSubmitting = false
 }) => {
   const handleNotesChange = (e) => {
@@ -47,11 +45,7 @@ const RecurringEventForm = ({
 
   return (
     <form onSubmit={handleSubmit} className="event-form">
-      <h3>🔁 Recurring Event</h3>
-      <p className="form-description">
-        Schedule a repeating task with customizable frequency. 
-        The system will automatically find optimal time slots for each instance.
-      </p>
+
       
       <div className="form-row three-cols">
         <FormField
@@ -151,52 +145,6 @@ const RecurringEventForm = ({
       </div>
       
       {/* Real-time Validation Warnings */}
-      {validating && !validationResult && (
-        <div className="validation-loading">
-          ⏳ Checking for schedule conflicts...
-        </div>
-      )}
-      
-      {validationResult && (validationResult.errors?.length > 0 || validationResult.warnings?.length > 0 || validationResult.suggestions?.length > 0) && (
-        <div className="validation-results">
-          {/* Errors (blocking issues) */}
-          {validationResult.errors && validationResult.errors.length > 0 && (
-            <div className="validation-section validation-errors">
-              <h4>❌ Errors</h4>
-              {validationResult.errors.map((error, idx) => (
-                <div key={idx} className="validation-item error">
-                  <strong>{error.type}:</strong> {error.message}
-                </div>
-              ))}
-            </div>
-          )}
-          
-          {/* Warnings (recommended to fix) */}
-          {validationResult.warnings && validationResult.warnings.length > 0 && (
-            <div className="validation-section validation-warnings">
-              <h4>⚠️ Warnings</h4>
-              {validationResult.warnings.map((warning, idx) => (
-                <div key={idx} className="validation-item warning">
-                  <strong>{warning.type}:</strong> {warning.message}
-                </div>
-              ))}
-            </div>
-          )}
-          
-          {/* Suggestions (helpful tips) */}
-          {validationResult.suggestions && validationResult.suggestions.length > 0 && (
-            <div className="validation-section validation-suggestions">
-              <h4>💡 Suggestions</h4>
-              {validationResult.suggestions.map((suggestion, idx) => (
-                <div key={idx} className="validation-item suggestion">
-                  <strong>{suggestion.type}:</strong> {suggestion.message}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-      
       <div className="form-buttons">
         <button type="submit" disabled={isSubmitting}>
           {isSubmitting ? 'Creating...' : 'Create Event'}

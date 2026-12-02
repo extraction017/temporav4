@@ -89,7 +89,7 @@ export const useEventForm = (createEvent, updateEvent, getEventById) => {
 
   /**
    * Open a specific form type
-   * @param {string} formType - The type of form to open ('fixed', 'recurring', 'floating')
+   * @param {string} formType - The type of form to open ('event', 'recurring')
    */
   const openForm = useCallback((formType, initialValues = {}) => {
     setActiveForm(formType);
@@ -119,9 +119,6 @@ export const useEventForm = (createEvent, updateEvent, getEventById) => {
       duration: fullEvent.duration || "",
       frequency: fullEvent.frequency || "",
       start_date: "",
-      preferred_time: "",
-      earliest_start: fullEvent.earliest_start || "",
-      deadline: fullEvent.deadline || "",
       notes: fullEvent.notes || "",
     });
     
@@ -186,9 +183,8 @@ export const useEventForm = (createEvent, updateEvent, getEventById) => {
         preferred_time: preferredTimeEnabled
           ? { enabled: true, start: preferredTimeStart, end: preferredTimeEnd }
           : null,
-        ...(activeForm === EVENT_TYPES.RECURRING
-          ? { start_date: formData.start_date, frequency: Number(formData.frequency) }
-          : { earliest_start: formData.earliest_start, deadline: formData.deadline }),
+        start_date: formData.start_date,
+        frequency: Number(formData.frequency),
       };
     }
     

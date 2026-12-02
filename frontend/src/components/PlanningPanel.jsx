@@ -1,497 +1,362 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
-import { API_BASE_URL, SCHEDULE_TIME_ZONE } from '../utils/constants';
+import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS, SCHEDULE_TIME_ZONE } from '../utils/constants';
+import { getCurrentDateTime } from '../utils/eventHelpers';
+import Dialog from './Dialog';
+import FormField from './FormField';
+import ConfirmDialog from './ConfirmDialog';
 import './PlanningPanel.css';
 
-const berlinDate = new Intl.DateTimeFormat('sv-SE', {
-  timeZone: SCHEDULE_TIME_ZONE,
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
+const wallDisplay = new Intl.DateTimeFormat(undefined, {
+  timeZone: 'UTC', weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+const berlinInput = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: SCHEDULE_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
-const defaultDeadline = () => {
-  const today = berlinDate.format(new Date());
-  const tomorrow = new Date(`${today}T12:00:00Z`);
-  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
-  return `${tomorrow.toISOString().slice(0, 10)}T18:00`;
-};
+function wallInput(value) {
+  if (!value) return '';
+  return /(?:Z|[+-]\d\d:\d\d)$/.test(value)
+    ? berlinInput.format(new Date(value)).replace(' ', 'T')
+    : value.slice(0, 16);
+}
 
-const formatDateTime = value => new Date(`${value.slice(0, 19)}Z`).toLocaleString([], {
-  timeZone: 'UTC',
-  weekday: 'short',
-  hour: 'numeric',
-  minute: '2-digit',
-});
+const formatTime = value => wallDisplay.format(new Date(`${wallInput(value)}:00Z`));
+const minutesLabel = minutes => minutes < 60 ? `${minutes} min` :
+  `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ''}`;
+const api = (path, method, data, signal) =>
+  axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
+const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
 
-export default function PlanningPanel({ events, open, onClose, onRefresh, preview, onPreviewChange }) {
-  const [title, setTitle] = useState('');
-  const [duration, setDuration] = useState(60);
-  const [deadline, setDeadline] = useState(defaultDeadline);
-  const [mutating, setMutating] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [previewError, setPreviewError] = useState(null);
-  const [refreshId, setRefreshId] = useState(0);
-  const loading = mutating || refreshing;
-  const [editingId, setEditingId] = useState(null);
-  const [editTitle, setEditTitle] = useState('');
-  const [editDuration, setEditDuration] = useState(60);
-  const [editDeadline, setEditDeadline] = useState('');
+function TaskDetails({ task, onClose, mutate, busy }) {
+  const creating = !task.id;
+  const [draft, setDraft] = useState({
+    title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
+    earliest_start: wallInput(task.earliest_start), priority: task.priority,
+    category: task.category, notes: task.notes || '',
+    preferred_time: task.preferred_time || { enabled: false, start: '09:00', end: '12:00' },
+  });
+  const [error, setError] = useState('');
+  const field = event => setDraft({ ...draft, [event.target.name]: event.target.value });
+  const preference = (key, value) => setDraft({
+    ...draft, preferred_time: { ...draft.preferred_time, [key]: value },
+  });
+  const save = async event => {
+    event.preventDefault();
+    setError('');
+    const change = {
+      ...draft, duration: Number(draft.duration),
+      deadline: draft.deadline || null, earliest_start: draft.earliest_start || null,
+    };
+    for (const key of ['deadline', 'earliest_start']) {
+      if (draft[key] === wallInput(task[key])) delete change[key];
+    }
+    if (!creating && change.duration === task.duration) delete change.duration;
+    try {
+      await mutate(creating ? '/tasks' : `/tasks/${task.id}`, creating ? 'post' : 'put', change);
+      onClose();
+      toast.success(creating ? 'Added to inbox' : 'Task updated');
+    } catch (failure) {
+      setError(failure.response?.data?.error || 'Could not save this task.');
+    }
+  };
+  return (
+    <Dialog title={creating ? 'New task' : 'Task details'} onClose={() => !busy && onClose()}>
+      <form className="work-form" onSubmit={save}>
+        <FormField label="Title" name="title" value={draft.title} onChange={field} required />
+        {task.allocation && <p className="allocation-note">Scheduled {formatTime(task.allocation.start)}{task.allocation.locked && ' · Locked'}</p>}
+        <div className="work-form-grid">
+          <FormField label="Duration (minutes)" type="number" name="duration" min={1} value={draft.duration} onChange={field} required />
+          <FormField label="Deadline" type="datetime-local" name="deadline" value={draft.deadline} onChange={field} />
+          <FormField label="Category" type="select" name="category" value={draft.category} onChange={field} options={CATEGORY_OPTIONS} />
+          <FormField label="Priority" type="select" name="priority" value={draft.priority} onChange={field} options={PRIORITY_OPTIONS} />
+        </div>
+        <details className="details-fields">
+          <summary>Scheduling options</summary>
+          <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={draft.earliest_start} onChange={field} />
+          <label className="check-label">
+            <input type="checkbox" checked={Boolean(draft.preferred_time.enabled)}
+              onChange={event => preference('enabled', event.target.checked)} />
+            Prefer a time of day
+          </label>
+          {draft.preferred_time.enabled && <div className="work-form-grid">
+            <FormField label="From" type="time" value={draft.preferred_time.start || ''} onChange={event => preference('start', event.target.value)} required />
+            <FormField label="To" type="time" value={draft.preferred_time.end || ''} onChange={event => preference('end', event.target.value)} required />
+          </div>}
+        </details>
+        <label className="work-label">Notes<textarea name="notes" rows="3" maxLength={200} value={draft.notes} onChange={field} /></label>
+        {error && <p className="work-error" role="alert">{error}</p>}
+        <footer className="dialog-actions">
+          <button type="button" className="quiet-button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>{busy ? 'Saving…' : creating ? 'Add to inbox' : 'Save task'}</button>
+        </footer>
+      </form>
+    </Dialog>
+  );
+}
+
+function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
+  const completed = task.status === 'completed';
+  const locked = Boolean(task.allocation?.locked);
+  const closeMenu = action => event => {
+    const menu = event.currentTarget.closest('details');
+    menu.open = false;
+    menu.querySelector('summary').focus();
+    action();
+  };
+  return (
+    <li className={`task-row category-${task.category.toLowerCase()}`}>
+      <button type="button" className="task-check"
+        aria-label={`${completed ? 'Reopen' : 'Complete'} ${task.title}`}
+        title={locked ? 'Unlock the time block before completing' : undefined}
+        disabled={busy || locked} onClick={() => onAction(completed ? 'reopen' : 'complete', task)}>
+        {completed ? '✓' : ''}
+      </button>
+      <div className="task-row-content">
+        <button type="button" className="task-title" onClick={() => onEdit(task.id)}>{task.title}</button>
+        <span className="task-meta">
+          {task.allocation ? formatTime(task.allocation.start) : task.deadline && !completed ? `Due ${formatTime(task.deadline)}` : minutesLabel(task.duration)}
+          {locked && ' · Locked'}
+        </span>
+      </div>
+      {(task.deadline || task.allocation) && !completed && <span className="task-duration">{minutesLabel(task.duration)}</span>}
+      {!completed && <details className="action-menu row-actions" name="workspace-actions">
+        <summary aria-label={`Actions for ${task.title}`}>···</summary>
+        <div className="menu-popover">
+          <button type="button" onClick={closeMenu(() => onEdit(task.id))}>Edit task</button>
+          {task.allocation && <>
+            <button type="button" onClick={closeMenu(() => onLocate(task.allocation.start))}>Show in calendar</button>
+            <button type="button" disabled={busy} onClick={closeMenu(() => onAction('lock', task))}>{locked ? 'Unlock block' : 'Lock block'}</button>
+            <button type="button" disabled={busy || locked} onClick={closeMenu(() => onAction('unschedule', task))}>Remove time block</button>
+          </>}
+          <button type="button" className="task-danger" disabled={busy || locked}
+            onClick={closeMenu(() => onAction('cancel', task))}>Cancel task</button>
+        </div>
+      </details>}
+    </li>
+  );
+}
+
+function ChangeGroup({ title, items, moved, onLocate }) {
+  if (!items.length) return null;
+  return (
+    <section className="plan-group">
+      <h3>{title} <span>{items.length}</span></h3>
+      <ul>
+        {items.map(item => (
+          <li key={item.id ?? item.task_id}>
+            <button type="button" onClick={() => onLocate(item.new_start)}>
+              <strong>{item.title}</strong>
+              {moved && <span className="previous-time">{formatTime(item.old_start)} – {wallInput(item.old_end).slice(11)}</span>}
+              <span>{formatTime(item.new_start)} – {wallInput(item.new_end).slice(11)}</span>
+            </button>
+            {moved && item.reason && <p>{item.reason}</p>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+export default function PlanningPanel({
+  events, pane, onClose, onTasks, onRefresh, preview, onPreviewChange, editingId, onEdit, onLocate, onUndo, canUndo,
+}) {
   const [tasks, setTasks] = useState([]);
-  const changeCount = (preview?.moves.length ?? 0) + (preview?.new_allocations?.length ?? 0);
-
-  const openTasks = useMemo(() => tasks.filter(task => task.status === 'open'), [tasks]);
-  const inboxTasks = useMemo(() => openTasks.filter(task => !task.scheduled), [openTasks]);
-  const scheduledTasks = useMemo(() => openTasks.filter(task => task.scheduled), [openTasks]);
-  const completedTasks = useMemo(() => tasks.filter(task => task.status === 'completed'), [tasks]);
-
-  const previewPlan = useCallback(() => setRefreshId(id => id + 1), []);
+  const [taskError, setTaskError] = useState('');
+  const [taskRetry, setTaskRetry] = useState(0);
+  const [taskLoading, setTaskLoading] = useState(true);
+  const [title, setTitle] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [planError, setPlanError] = useState('');
+  const [cancelTask, setCancelTask] = useState(null);
+  const mutation = useRef(false);
+  const planRequest = useRef(null);
+  const basis = useRef(events);
+  const currentPane = useRef(pane);
+  const selected = editingId === 'new' ? newTask : tasks.find(task => task.id === editingId);
+  const inbox = tasks.filter(task => task.status === 'open' && !task.allocation);
+  const scheduled = tasks.filter(task => task.status === 'open' && task.allocation);
+  const completed = tasks.filter(task => task.status === 'completed');
+  const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
 
   useEffect(() => {
-    onPreviewChange(null);
-    if (!open) return;
+    basis.current = events;
+    currentPane.current = pane;
+    planRequest.current?.abort();
+    setGenerating(false);
+    setPlanError('');
+  }, [events, pane]);
 
+  useEffect(() => {
     const controller = new AbortController();
-    const options = { signal: controller.signal };
-    setRefreshing(true);
-    setPreviewError(null);
-    const tasksRequest = axios.get(`${API_BASE_URL}/tasks`, options).then(response => {
-      if (!controller.signal.aborted) setTasks(response.data);
+    setTaskLoading(true);
+    setTaskError('');
+    api('/tasks', 'get', undefined, controller.signal).then(data => {
+      if (!controller.signal.aborted) setTasks(data);
     }).catch(() => {
-      if (!controller.signal.aborted) toast.error('Could not load tasks');
-    });
-    const previewRequest = axios.post(`${API_BASE_URL}/planning/preview`, { horizon_days: 14 }, options)
-      .then(response => {
-        if (!controller.signal.aborted) onPreviewChange(response.data);
-      }).catch(error => {
-        if (!controller.signal.aborted) {
-          setPreviewError(error.response?.data?.error || 'Could not evaluate the plan');
-        }
-      });
-    void Promise.all([tasksRequest, previewRequest]).then(() => {
-      if (!controller.signal.aborted) setRefreshing(false);
+      if (!controller.signal.aborted) setTaskError('Tasks could not be loaded.');
+    }).finally(() => {
+      if (!controller.signal.aborted) setTaskLoading(false);
     });
     return () => controller.abort();
-  }, [open, events, refreshId, onPreviewChange]);
+  }, [events, taskRetry]);
 
-  const addTask = async event => {
-    event.preventDefault();
-    if (!title.trim()) return;
-
-    setMutating(true);
+  const mutate = async (path, method, data) => {
+    if (mutation.current) throw new Error('Another change is in progress.');
+    mutation.current = true;
+    setBusy(true);
     try {
-      await axios.post(`${API_BASE_URL}/tasks`, {
-        title: title.trim(),
-        priority: 'medium',
-        category: 'Work',
-        duration,
-        earliest_start: new Date().toISOString(),
-        deadline,
-        preferred_time: { enabled: false, start: null, end: null },
-      });
+      const result = await api(path, method, data);
+      await onRefresh();
+      return result;
+    } finally {
+      mutation.current = false;
+      setBusy(false);
+    }
+  };
+  const add = async event => {
+    event.preventDefault();
+    if (busy || !title.trim()) return;
+    try {
+      await mutate('/tasks', 'post', { title: title.trim(), duration: 60, category: 'Work' });
       setTitle('');
-      await onRefresh();
-      toast.success('Task added to the plan');
+      toast.success('Added to inbox');
     } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not add task');
-    } finally {
-      setMutating(false);
+      toast.error(error.response?.data?.error || 'Could not add task.');
     }
   };
-
-  const applyPlan = async () => {
-    if (!preview || !changeCount) return;
-    setMutating(true);
+  const action = async (kind, task) => {
+    if (kind === 'cancel') {
+      setCancelTask(task);
+      return;
+    }
     try {
-      await axios.post(`${API_BASE_URL}/planning/apply`, {
-        plan_id: preview.plan_id,
-        moves: preview.moves,
-        new_allocations: preview.new_allocations || [],
+      await mutate(kind === 'lock' ? `/events/${task.allocation.id}/lock` : `/tasks/${task.id}/${kind}`, 'post', {});
+      setCancelTask(null);
+      toast.success({
+        complete: 'Task completed', reopen: 'Task reopened', unschedule: 'Time block removed',
+        lock: task.allocation?.locked ? 'Time block unlocked' : 'Time block locked',
+      }[kind]);
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not update task.');
+    }
+  };
+  const generate = async () => {
+    if (generating || busy) return;
+    const controller = new AbortController();
+    const snapshot = events;
+    planRequest.current?.abort();
+    planRequest.current = controller;
+    setGenerating(true);
+    setPlanError('');
+    onPreviewChange(null);
+    try {
+      const result = await api('/planning/preview', 'post', { horizon_days: 14 }, controller.signal);
+      if (!controller.signal.aborted && basis.current === snapshot && currentPane.current === 'plan') {
+        onPreviewChange({ events: snapshot, result });
+        const first = result.moves[0] || result.new_allocations[0];
+        if (first) onLocate(first.new_start);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setPlanError(error.response?.data?.error || 'Could not generate the plan.');
+    } finally {
+      if (!controller.signal.aborted) setGenerating(false);
+    }
+  };
+  const apply = async () => {
+    if (!changes || busy) return;
+    try {
+      const result = await mutate('/planning/apply', 'post', {
+        plan_id: preview.plan_id, moves: preview.moves, new_allocations: preview.new_allocations,
       });
-      await onRefresh();
-      toast.success('Flexible tasks rescheduled');
+      onTasks();
+      toast.success(`Applied ${result.applied} change${result.applied === 1 ? '' : 's'}`);
     } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not apply plan');
-      if (error.response?.status === 409) previewPlan();
-    } finally {
-      setMutating(false);
+      setPlanError(error.response?.data?.error || 'Could not apply the plan.');
+      if (error.response?.status === 409) onPreviewChange(null);
     }
   };
+  const renderRows = items => <ul className="task-rows">{items.map(task =>
+    <TaskRow key={task.id} task={task} busy={busy} onEdit={onEdit} onAction={action} onLocate={onLocate} />,
+  )}</ul>;
 
-  const startEditing = task => {
-    setEditingId(task.id);
-    setEditTitle(task.title);
-    setEditDuration(Number(task.duration || 60));
-    setEditDeadline(task.deadline ? task.deadline.slice(0, 16) : defaultDeadline());
-  };
+  const now = getCurrentDateTime();
+  const until = new Date(`${now}:00Z`);
+  until.setUTCDate(until.getUTCDate() + 14);
+  const limit = until.toISOString().slice(0, 16);
+  const horizon = preview ? events.filter(event => wallInput(event.end) > now && wallInput(event.start) < limit) : [];
+  const fixed = horizon.filter(event => event.type !== 'floating').length;
+  const locked = horizon.filter(event => event.type === 'floating' && event.locked).length;
+  const moved = new Set(preview?.moves.map(item => item.id));
+  const unchanged = horizon.filter(event => event.type === 'floating' && !event.locked && !moved.has(event.id)).length;
+  const closeDetails = () => onEdit(null);
 
-  const saveTask = async event => {
-    event.preventDefault();
-    setMutating(true);
-    try {
-      await axios.put(`${API_BASE_URL}/tasks/${editingId}`, {
-        title: editTitle.trim(),
-        duration: editDuration,
-        deadline: editDeadline,
-      });
-      setEditingId(null);
-      await onRefresh();
-      toast.success('Task updated');
-    } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not update task');
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const removeTask = async (task, completed = false) => {
-    setMutating(true);
-    try {
-      await axios.post(`${API_BASE_URL}/tasks/${task.id}/${completed ? 'complete' : 'cancel'}`);
-      await onRefresh();
-      toast.success(completed ? 'Task completed' : 'Task removed');
-    } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not remove task');
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const removeAllocation = async task => {
-    setMutating(true);
-    try {
-      await axios.post(`${API_BASE_URL}/tasks/${task.id}/unschedule`);
-      await onRefresh();
-      toast.success('Time block removed; task kept in inbox');
-    } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not remove time block');
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  const toggleLock = async task => {
-    setMutating(true);
-    try {
-      await axios.post(`${API_BASE_URL}/events/${task.allocation.id}/lock`);
-      await onRefresh();
-      toast.success(task.allocation.locked ? 'Time block unlocked' : 'Time block locked');
-    } catch (error) {
-      toast.error(error.response?.data?.error || 'Could not change lock state');
-    } finally {
-      setMutating(false);
-    }
-  };
-
-  if (!open) return null;
-
-  return (
-    <aside className="task-lane" aria-label="Flexible tasks and schedule plan">
-      <header className="task-lane-header">
-        <div>
-          <h2>Plan your time</h2>
-          <p>{openTasks.length === 0 ? 'Capture work even when the calendar is full.' : `${openTasks.length} open task${openTasks.length === 1 ? '' : 's'}`}</p>
-        </div>
-        <button type="button" className="lane-close" onClick={onClose} aria-label="Close task lane">
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="m4 4 8 8m0-8-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-          </svg>
-        </button>
+  return (<>
+    {pane && <aside className="task-lane" aria-label={pane === 'plan' ? 'Planning review' : 'Tasks'}>
+      <header className="lane-heading">
+        <div><h2>{pane === 'plan' ? 'Planning review' : 'Tasks'}</h2>
+          <span>{pane === 'plan' ? 'Next 14 days' : `${inbox.length + scheduled.length} open`}</span></div>
+        <button type="button" className="quiet-button square-button" onClick={onClose} aria-label="Close side panel">×</button>
       </header>
-
-      <form className="task-capture" onSubmit={addTask}>
-        <label className="visually-hidden" htmlFor="task-title">New flexible task</label>
-        <input
-          id="task-title"
-          value={title}
-          onChange={event => setTitle(event.target.value)}
-          placeholder="What needs time?"
-          autoFocus
-        />
-        <button type="submit" disabled={loading || !title.trim()} aria-label="Add task">
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
-          </svg>
-        </button>
-        <details className="task-timing">
-          <summary>Set duration and due date</summary>
-          <div className="task-timing-fields">
-            <label>
-              Duration
-              <select value={duration} onChange={event => setDuration(Number(event.target.value))}>
-                <option value={30}>30 minutes</option>
-                <option value={60}>1 hour</option>
-                <option value={90}>1.5 hours</option>
-                <option value={120}>2 hours</option>
-              </select>
-            </label>
-            <label>
-              Due
-              <input type="datetime-local" value={deadline} onChange={event => setDeadline(event.target.value)} />
-            </label>
-          </div>
-        </details>
-      </form>
-
-      <section className="task-queue" aria-label="Unfinished flexible tasks">
-        <div className="lane-section-heading">
-          <h3>Flexible work</h3>
-          <button type="button" onClick={previewPlan} disabled={loading}>
-            {loading ? 'Checking…' : 'Preview week'}
+      {pane === 'tasks' ? <>
+        <form className="quick-capture" onSubmit={add}>
+          <input aria-label="New task" placeholder="Add a task…" value={title} onChange={event => setTitle(event.target.value)} />
+          <button type="submit" className="quiet-button square-button" disabled={busy || !title.trim()} aria-label="Add task">+</button>
+        </form>
+        <div className="lane-scroll" aria-busy={taskLoading}>
+          {taskError && <p className="work-error" role="alert">{taskError} <button type="button" onClick={() => setTaskRetry(value => value + 1)}>Retry</button></p>}
+          <section className="task-group"><h3>Inbox <span>{inbox.length}</span></h3>
+            {inbox.length ? renderRows(inbox) : <p className="lane-empty">{taskLoading ? 'Loading tasks…' : 'No tasks in the inbox.'}</p>}
+          </section>
+          <section className="task-group"><h3>Scheduled <span>{scheduled.length}</span></h3>
+            {scheduled.length ? renderRows(scheduled) : !taskLoading && <p className="lane-empty">No scheduled tasks.</p>}
+          </section>
+          {completed.length > 0 && <details className="task-group completed-group">
+            <summary>Completed <span>{completed.length}</span></summary>{renderRows(completed)}
+          </details>}
+        </div>
+        {canUndo && <footer className="lane-footer"><button className="quiet-button" type="button" onClick={onUndo}>↶ Undo last change</button></footer>}
+      </> : <>
+        <div className="lane-scroll plan-scroll" aria-busy={generating}>
+          {planError && <p className="work-error" role="alert">{planError}</p>}
+          {generating && <p className="lane-empty" role="status">Finding time for your tasks…</p>}
+          {!preview && !generating && <p className="lane-empty">Generate a proposal to see where your tasks could fit.</p>}
+          {preview && <>
+            <div className="plan-summary"><strong>{changes}</strong><span>proposed {changes === 1 ? 'change' : 'changes'}</span></div>
+            <ChangeGroup title="New placements" items={preview.new_allocations} onLocate={onLocate} />
+            <ChangeGroup title="Moves" items={preview.moves} moved onLocate={onLocate} />
+            {preview.infeasible.length > 0 && <section className="plan-group infeasible-group"><h3>Could not schedule <span>{preview.infeasible.length}</span></h3>
+              <ul>{preview.infeasible.map(item => <li key={item.id}><strong>{item.title}</strong><p>{item.reason}</p></li>)}</ul>
+            </section>}
+            <dl className="plan-protected"><div><dt>Fixed & repeating commitments</dt><dd>{fixed}</dd></div>
+              <div><dt>Locked task allocations</dt><dd>{locked}</dd></div>
+              {unchanged > 0 && <div><dt>Other allocations kept</dt><dd>{unchanged}</dd></div>}</dl>
+          </>}
+        </div>
+        <footer className="lane-footer plan-footer">
+          <button type="button" className={preview ? 'quiet-button' : 'primary-button'} onClick={generate} disabled={generating || busy}>
+            {generating ? 'Planning…' : preview ? 'Refresh' : 'Generate plan'}
           </button>
-        </div>
-
-        {inboxTasks.length === 0 ? (
-          <p className="queue-empty">Your commitments stay fixed. Add a task and Tempora will look for a clear window.</p>
-        ) : (
-          <ul className="task-list">
-            {inboxTasks.map(task => (
-              <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
-                {editingId === task.id ? (
-                  <form className="task-edit" onSubmit={saveTask}>
-                    <label className="visually-hidden" htmlFor={`edit-title-${task.id}`}>Task title</label>
-                    <input
-                      id={`edit-title-${task.id}`}
-                      value={editTitle}
-                      onChange={event => setEditTitle(event.target.value)}
-                    />
-                    <div className="task-edit-fields">
-                      <label>
-                        Duration
-                        <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))}>
-                          <option value={30}>30 min</option>
-                          <option value={60}>1 hour</option>
-                          <option value={90}>1.5 hours</option>
-                          <option value={120}>2 hours</option>
-                        </select>
-                      </label>
-                      <label>
-                        Due
-                        <input
-                          type="datetime-local"
-                          value={editDeadline}
-                          onChange={event => setEditDeadline(event.target.value)}
-                        />
-                      </label>
-                    </div>
-                    <div className="task-edit-actions">
-                      <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
-                      <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="task-complete"
-                      onClick={() => removeTask(task, true)}
-                      aria-label={`Complete ${task.title}`}
-                    >
-                      <svg viewBox="0 0 18 18" aria-hidden="true">
-                        <circle cx="9" cy="9" r="6.5" />
-                        <path d="m6 9 2 2 4-4" />
-                      </svg>
-                    </button>
-                    <div className="task-item-copy">
-                      <strong>{task.title}</strong>
-                      <span>
-                        {task.duration ? `${task.duration} min` : 'Flexible'}
-                        {task.deadline && ` · Due ${new Date(task.deadline).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}`}
-                      </span>
-                    </div>
-                    <details className="task-actions-menu">
-                      <summary aria-label={`Actions for ${task.title}`}>
-                        <svg viewBox="0 0 16 16" aria-hidden="true">
-                          <circle cx="3" cy="8" r="1.2" fill="currentColor" />
-                          <circle cx="8" cy="8" r="1.2" fill="currentColor" />
-                          <circle cx="13" cy="8" r="1.2" fill="currentColor" />
-                        </svg>
-                      </summary>
-                      <div>
-                        <button type="button" onClick={() => startEditing(task)}>Edit task</button>
-                        <button type="button" onClick={() => removeTask(task)}>Remove task</button>
-                      </div>
-                    </details>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <section className="task-queue" aria-label="Scheduled tasks">
-        <div className="lane-section-heading"><h3>Scheduled</h3><span>{scheduledTasks.length}</span></div>
-        {scheduledTasks.length === 0 ? (
-          <p className="queue-empty">Tasks with a time block will appear here.</p>
-        ) : (
-          <ul className="task-list">
-            {scheduledTasks.map(task => (
-              <li className={`task-item priority-${task.priority || 'medium'}`} key={task.id}>
-                {editingId === task.id ? (
-                  <form className="task-edit" onSubmit={saveTask}>
-                    <label className="visually-hidden" htmlFor={`edit-title-${task.id}`}>Task title</label>
-                    <input
-                      id={`edit-title-${task.id}`}
-                      value={editTitle}
-                      onChange={event => setEditTitle(event.target.value)}
-                    />
-                    <div className="task-edit-fields">
-                      <label>
-                        Duration
-                        <select value={editDuration} onChange={event => setEditDuration(Number(event.target.value))}>
-                          <option value={30}>30 min</option>
-                          <option value={60}>1 hour</option>
-                          <option value={90}>1.5 hours</option>
-                          <option value={120}>2 hours</option>
-                        </select>
-                      </label>
-                      <label>
-                        Due
-                        <input type="datetime-local" value={editDeadline} onChange={event => setEditDeadline(event.target.value)} />
-                      </label>
-                    </div>
-                    <div className="task-edit-actions">
-                      <button type="submit" disabled={loading || !editTitle.trim()}>Save</button>
-                      <button type="button" onClick={() => setEditingId(null)}>Cancel</button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="task-complete"
-                      onClick={() => removeTask(task, true)}
-                      aria-label={`Complete ${task.title}`}
-                    >
-                      <svg viewBox="0 0 18 18" aria-hidden="true">
-                        <circle cx="9" cy="9" r="6.5" />
-                        <path d="m6 9 2 2 4-4" />
-                      </svg>
-                    </button>
-                    <div className="task-item-copy">
-                      <strong>{task.title}</strong>
-                      <span>
-                        {task.duration} min · {new Date(task.allocation.start).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}
-                        {task.allocation.locked ? ' · Locked' : ''}
-                      </span>
-                    </div>
-                    <details className="task-actions-menu">
-                      <summary aria-label={`Actions for ${task.title}`}>
-                        <svg viewBox="0 0 16 16" aria-hidden="true">
-                          <circle cx="3" cy="8" r="1.2" fill="currentColor" />
-                          <circle cx="8" cy="8" r="1.2" fill="currentColor" />
-                          <circle cx="13" cy="8" r="1.2" fill="currentColor" />
-                        </svg>
-                      </summary>
-                      <div>
-                        <button type="button" onClick={() => startEditing(task)}>Edit task</button>
-                        <button type="button" onClick={() => toggleLock(task)}>
-                          {task.allocation.locked ? 'Unlock block' : 'Lock block'}
-                        </button>
-                        <button type="button" onClick={() => removeAllocation(task)}>Remove block</button>
-                        <button type="button" onClick={() => removeTask(task)}>Cancel task</button>
-                      </div>
-                    </details>
-                  </>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {completedTasks.length > 0 && (
-        <details className="task-queue completed-tasks">
-          <summary>Completed ({completedTasks.length})</summary>
-          <ul className="task-list">
-            {completedTasks.map(task => (
-              <li className="task-item" key={task.id}>
-                <div className="task-item-copy"><strong>{task.title}</strong><span>Completed</span></div>
-                <button type="button" onClick={async () => {
-                  setMutating(true);
-                  try {
-                    await axios.post(`${API_BASE_URL}/tasks/${task.id}/reopen`);
-                    await onRefresh();
-                    toast.success('Task reopened');
-                  } catch (error) {
-                    toast.error(error.response?.data?.error || 'Could not reopen task');
-                  } finally {
-                    setMutating(false);
-                  }
-                }} disabled={loading}>Reopen</button>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
-
-      <section className="schedule-preview" aria-label="Suggested schedule changes" aria-live="polite">
-        <div className="lane-section-heading">
-          <h3>Schedule preview</h3>
-          {changeCount > 0 && <span>{changeCount} suggested</span>}
-        </div>
-
-        {previewError && <p role="alert">{previewError}</p>}
-        {!preview ? (
-          <>
-            <p className="preview-empty">Preview to see where work could fit.</p>
-            <button type="button" className="apply-plan" onClick={previewPlan} disabled={loading}>
-              {loading ? 'Preparing…' : 'Apply schedule'}
-            </button>
-          </>
-        ) : changeCount === 0 ? (
-          <>
-            <p className="preview-empty">
-              {preview.infeasible.length
-                ? `No clear window for ${preview.infeasible.length} task${preview.infeasible.length === 1 ? '' : 's'}.`
-                : 'Your current plan holds. No moves needed.'}
-            </p>
-            <button type="button" className="apply-plan" disabled>
-              Apply schedule
-            </button>
-          </>
-        ) : (
-          <>
-            <ul className="suggested-moves">
-              {(preview.moves || []).concat((preview.new_allocations || []).map(allocation => ({
-                ...allocation,
-                id: `new-${allocation.task_id}`,
-                old_start: null,
-                new_start: allocation.new_start,
-              }))).map(move => (
-                <li className="suggested-move" key={move.id}>
-                  <strong>{move.title}</strong>
-                  <div className="move-route">
-                    <time dateTime={move.old_start}>{move.old_start ? formatDateTime(move.old_start) : 'Inbox'}</time>
-                    <svg viewBox="0 0 18 12" aria-hidden="true">
-                      <path d="M1 6h15m-4-4 4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
-                    <time dateTime={move.new_start}>{formatDateTime(move.new_start)}</time>
-                  </div>
-                  <p>{move.reason}</p>
-                </li>
-              ))}
-            </ul>
-            <button type="button" className="apply-plan" onClick={applyPlan} disabled={loading}>
-              {loading ? 'Applying…' : `Apply ${changeCount} change${changeCount === 1 ? '' : 's'}`}
-            </button>
-          </>
-        )}
-
-        {preview?.infeasible?.length > 0 && (
-          <ul className="infeasible-tasks">
-            {preview.infeasible.map(task => (
-              <li key={task.id}>
-                <strong>{task.title}</strong>
-                <span>{task.reason || 'No available time before its deadline'}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-    </aside>
-  );
+          {preview && <button type="button" className="primary-button" disabled={!changes || busy} onClick={apply}>{busy ? 'Applying…' : 'Apply plan'}</button>}
+        </footer>
+      </>}
+    </aside>}
+    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate} />}
+    {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">
+      {taskLoading ? 'Loading task…' : taskError || 'This task is no longer available.'}
+    </p></Dialog>}
+    {cancelTask && <ConfirmDialog title="Cancel task?" confirmLabel="Cancel task" message={`“${cancelTask.title}” will leave your active tasks.`}
+      onCancel={() => !busy && setCancelTask(null)} onConfirm={async () => {
+        try {
+          await mutate(`/tasks/${cancelTask.id}/cancel`, 'post', {});
+          setCancelTask(null);
+          toast.success('Task cancelled');
+        } catch (error) {
+          toast.error(error.response?.data?.error || 'Could not cancel task.');
+        }
+      }} busy={busy} />}
+  </>);
 }

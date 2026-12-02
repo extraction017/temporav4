@@ -7,14 +7,13 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
+    "test:experience": "node --test tests/experience.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
     "@fullcalendar/react": "^7.1.5",
     "axios": "^1.21.1",
-    "chart.js": "^4.5.0",
     "react": "^19.1.1",
-    "react-chartjs-2": "^5.3.0",
     "react-dom": "^19.1.1",
     "react-hot-toast": "^2.6.0",
     "temporal-polyfill": "^1.0.9"
@@ -28,6 +27,7 @@
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.22",
     "globals": "^16.4.0",
+    "playwright": "1.65.2",
     "vite": "^7.1.7"
   }
 }
