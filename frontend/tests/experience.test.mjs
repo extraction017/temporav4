@@ -418,6 +418,16 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   assert.equal(recurringPlacement.title, 'Monthly paperwork');
   assert.equal(await task('Monthly paperwork'), undefined);
   await review.getByText('Monthly paperwork', { exact: true }).waitFor();
+  const [skippedOccurrence] = await Promise.all([post(`/task-recurrences/${recurrence.id}/skip`),
+    review.getByRole('button', { name: 'Skip occurrence', exact: true }).first().click()]);
+  assert.equal((await skippedOccurrence.json()).status, 'cancelled');
+  await lane.waitFor();
+  const reversedSkip = await page.request.post(`${origin}/api/undo`, { data: {} });
+  assert.equal((await reversedSkip.json()).operation, 'cancel');
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Plan').click();
+  await button('Generate plan', review).click();
+  await review.getByText('Monthly paperwork', { exact: true }).first().waitFor();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-recurrence-dark.png') });
   const [appliedOccurrence] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
   assert.equal(appliedOccurrence.status(), 200);

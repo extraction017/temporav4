@@ -9,7 +9,7 @@ from scheduling.core import (
 )
 from scheduling.workload import pad_intervals, validate_workload
 from task_dependencies import DependencyState, read_dependencies, replace_dependencies
-from task_recurrences import later_start
+from task_recurrences import get_recurrences, later_start, pending_occurrences
 from utils.datetime_utils import (
     allocation_endpoint, elapsed_minutes, resolve_local_datetime, schedule_now,
 )
@@ -803,3 +803,28 @@ def delete_task(task_id):
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         _record_change(conn, task_id, "delete", before, [fact_id])
         return True
+
+
+def skip_occurrence(recurrence_id, key):
+    if not isinstance(key, str) or not key.startswith(f"repeat:{recurrence_id}:") or len(key) > 80:
+        raise ValueError("Select an occurrence from the planning review")
+    with db.get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT id, status FROM tasks WHERE recurrence_id = ? AND occurrence_key = ?",
+                                (recurrence_id, key)).fetchone()
+        if existing:
+            if existing["status"] != "cancelled":
+                raise EventConflictError("This occurrence already has a task. Open it to change its status.")
+            return _task_row(conn, existing["id"])
+        rule = next((rule for rule in get_recurrences(conn) if rule["id"] == recurrence_id), None)
+        now = resolve_local_datetime(schedule_now(preserve_instant=True))
+        horizon = (now + timedelta(days=30)).astimezone(timezone.utc)
+        occurrence = pending_occurrences([rule], (), now, horizon).get(key) if rule else None
+        if occurrence is None:
+            raise EventConflictError("That recurrence window is no longer available")
+        task_id = insert_task(conn, occurrence, occurrence=occurrence)
+        conn.execute("UPDATE tasks SET status = 'cancelled' WHERE id = ?", (task_id,))
+        task = _task_row(conn, task_id, now)
+        fact_id = record_task_fact(conn, task_id, "cancel", task)
+        _record_change(conn, task_id, "cancel", {"task": None, "allocations": []}, [fact_id])
+        return task

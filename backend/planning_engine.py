@@ -363,6 +363,8 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
                                existing_kept=existing_kept or bool(dependencies.blocks[task["task_id"]]))
             if task.get("_protected_outside_availability"):
                 failure["existing_kept"] = True
+            if key := task.get("occurrence_key"):
+                failure.update(occurrence_key=key, recurrence_id=task["recurrence_id"])
             failures.append(failure)
             continue
         placement = selected.placement
@@ -393,6 +395,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
                     code, reason = preference_code, explanation
             if key := task.get("occurrence_key"):
                 details["occurrence_key"] = key
+                details["recurrence_id"] = task["recurrence_id"]
                 details["occurrence_start"] = task["earliest_start"]
             allocations.extend({
                 **details, "new_start": block.start.isoformat(), "new_end": block.end.isoformat(),

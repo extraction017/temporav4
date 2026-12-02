@@ -400,8 +400,9 @@ function Projects({ projects, tasks, onEditProject, onEditTask, error }) {
   </details>;
 }
 
-function ChangeGroup({ title, items, moved, onLocate }) {
+function ChangeGroup({ title, items, moved, onLocate, onSkip, busy }) {
   if (!items.length) return null;
+  const occurrences = new Map(items.filter(item => item.occurrence_key).map(item => [item.occurrence_key, item]));
   return (
     <section className="plan-group">
       <h3>{title} <span>{items.length}</span></h3>
@@ -414,6 +415,8 @@ function ChangeGroup({ title, items, moved, onLocate }) {
               <span>{formatTime(item.new_start)} – {wallInput(item.new_end).slice(11)}</span>
             </button>
             {item.reason && <p>{item.reason}</p>}
+            {occurrences.get(item.occurrence_key) === item && <button type="button" className="quiet-button"
+              disabled={busy} onClick={() => onSkip(item)}>Skip occurrence</button>}
           </li>
         ))}
       </ul>
@@ -626,6 +629,17 @@ export default function PlanningPanel({
       if (error.response?.status === 409) onPreviewChange(null);
     }
   };
+  const skip = async occurrence => {
+    setPlanError('');
+    try {
+      await mutate(`/task-recurrences/${occurrence.recurrence_id}/skip`, 'post', { occurrence_key: occurrence.occurrence_key });
+      onTasks();
+      toast.success('Occurrence skipped');
+    } catch (error) {
+      setPlanError(error.response?.data?.error || 'Could not skip this occurrence.');
+      if (error.response?.status === 409) onPreviewChange(null);
+    }
+  };
   const renderRows = items => <ul className="task-rows">{items.map(task =>
     <TaskRow key={task.id} task={task} busy={busy} onEdit={onEdit} onAction={action} onLocate={onLocate} />,
   )}</ul>;
@@ -686,9 +700,11 @@ export default function PlanningPanel({
                   <button type="button" className="task-title" onClick={() => onEdit(item.task_id)}>{item.title}</button>
                 )}
                 <p>{item.reason}{item.existing_kept && ' The existing block stays on the calendar.'}</p>
+                {item.occurrence_key && <button type="button" className="quiet-button"
+                  disabled={busy} onClick={() => skip(item)}>Skip occurrence</button>}
               </li>)}</ul>
             </section>}
-            <ChangeGroup title="New placements" items={preview.new_allocations} onLocate={onLocate} />
+            <ChangeGroup title="New placements" items={preview.new_allocations} onLocate={onLocate} onSkip={skip} busy={busy} />
             <ChangeGroup title="Moves" items={preview.moves} moved onLocate={onLocate} />
             {preview.metrics.kept_allocations > 0 && <p className="lane-empty">
               {preview.metrics.kept_allocations} existing {preview.metrics.kept_allocations === 1 ? 'time kept' : 'times kept'}

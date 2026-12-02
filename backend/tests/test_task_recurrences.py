@@ -82,3 +82,21 @@ def test_changing_future_pattern_keeps_completed_occurrence_and_undo_restores_ru
     assert client.get("/task-recurrences").get_json() == [rule]
     with db.get_connection() as conn:
         assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+
+
+def test_skipping_a_virtual_occurrence_is_idempotent_and_undoable(calendar):
+    client, _ = calendar
+    rule = repeat(client, sessions=2)
+    initial = client.post("/planning/preview", json={"horizon_days": 6}).get_json()
+    key = initial["new_allocations"][0]["occurrence_key"]
+    path = f"/task-recurrences/{rule['id']}/skip"
+    skipped = client.post(path, json={"occurrence_key": key}).get_json()
+    assert skipped["status"] == "cancelled" and skipped["allocations"] == []
+    assert client.post(path, json={"occurrence_key": key}).get_json()["id"] == skipped["id"]
+    assert apply(client, initial).status_code == 409
+    next_preview = client.post("/planning/preview", json={"horizon_days": 6}).get_json()
+    assert len(next_preview["new_allocations"]) == 1
+    assert next_preview["new_allocations"][0]["occurrence_key"] != key
+    assert client.post("/undo").get_json()["operation"] == "cancel"
+    assert client.get("/tasks").get_json() == []
+    assert client.post("/planning/preview", json={"horizon_days": 6}).get_json()["new_allocations"] == initial["new_allocations"]
