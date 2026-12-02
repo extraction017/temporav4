@@ -9,6 +9,36 @@ const duration = value => {
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes} min`;
 };
 
+function WorkStatistics({ work, openWork, projects }) {
+  return <>
+    <h3>Work this week</h3>
+    <dl className="stats-metrics">
+      <div><dt>Planned work</dt><dd>{duration(work.planned_minutes)}</dd></div>
+      <div><dt>Reported actual effort</dt><dd>{work.actual_minutes == null ? 'Unreported' : duration(work.actual_minutes)}</dd></div>
+      <div><dt>Tasks completed</dt><dd>{work.completed_tasks}</dd></div>
+      <div><dt>Blocks reported completed</dt><dd>{work.completed_blocks}</dd></div>
+      {work.missed_blocks > 0 && <div><dt>Blocks reported missed</dt><dd>{work.missed_blocks}</dd></div>}
+      {work.estimate_comparisons > 0 && <div><dt>Mean error from original estimate</dt>
+        <dd>{duration(work.mean_absolute_error_minutes)} · {work.estimate_comparisons} {work.estimate_comparisons === 1 ? 'report' : 'reports'}</dd></div>}
+    </dl>
+    <details className="stats-details">
+      <summary>Current work</summary>
+      <dl className="stats-metrics">
+        <div><dt>Estimated remaining effort</dt><dd>{duration(openWork.remaining_minutes)}</dd></div>
+        <div><dt>Allocated</dt><dd>{duration(openWork.allocated_minutes)}</dd></div>
+        <div><dt>Unallocated</dt><dd>{duration(openWork.unallocated_minutes)}</dd></div>
+        <div><dt>Unresolved tasks</dt><dd>{openWork.unresolved_tasks}</dd></div>
+      </dl>
+    </details>
+    {projects.length > 0 && <details className="stats-details">
+      <summary>Project progress</summary>
+      <dl className="stats-metrics">{projects.map(project => <div key={project.id}>
+        <dt>{project.title}</dt><dd>{project.completed_tasks} of {project.task_ids.length} complete · {duration(project.remaining_minutes)} remaining</dd>
+      </div>)}</dl>
+    </details>}
+  </>;
+}
+
 export default function Analytics({ statistics, onClose, onWeekChange, loading, error, onRetry }) {
   const totals = statistics?.summary;
   const values = days.map(day => statistics?.daily_breakdown?.[day]?.duration || 0);
@@ -32,6 +62,8 @@ export default function Analytics({ statistics, onClose, onWeekChange, loading, 
         </div>
         {loading && <p role="status">Loading weekly statistics…</p>}
         {error && <p className="work-error" role="alert">{error} <button type="button" onClick={onRetry}>Retry</button></p>}
+        {!loading && !error && statistics?.work && <WorkStatistics work={statistics.work}
+          openWork={statistics.open_work} projects={statistics.projects} />}
         {!loading && !error && !totals?.total_events && <p className="lane-empty">No scheduled events for this week.</p>}
         {!loading && !error && totals?.total_events > 0 && <>
           <div className="stats-totals">

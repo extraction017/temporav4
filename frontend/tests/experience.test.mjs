@@ -275,6 +275,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await settings.getByText('Work · afternoon · 3 choices').waitFor();
   await settings.getByText('Personal · Friday · 3 choices').waitFor();
   await settings.getByText('3 manually sized work blocks reported').waitFor();
+  await settings.getByText('Personal · Friday · 3 choices').scrollIntoViewIfNeeded();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-evidence-dark.png') });
   await button('Cancel', settings).click();
 
@@ -443,5 +444,17 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await review.getByText('Capacity breakdown').click();
   await review.getByText('Excluded by daily work limit').waitFor();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-workload-light.png') });
+
+  await button('Statistics', page.getByRole('navigation')).click();
+  const statistics = page.getByRole('dialog', { name: 'Weekly statistics' });
+  await statistics.getByText('Reported actual effort').waitFor();
+  await statistics.getByText('Current work', { exact: true }).click();
+  await statistics.getByText('Unresolved tasks', { exact: true }).waitFor();
+  await statistics.getByText('Project progress', { exact: true }).click();
+  await statistics.getByText('Field project', { exact: true }).scrollIntoViewIfNeeded();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-statistics-light.png') });
+  const week = await (await page.request.get(`${origin}/api/statistics`)).json();
+  assert.ok(week.work.actual_minutes >= 92);
+  assert.ok(week.projects.some(item => item.id === project.id));
   assert.deepEqual(errors, []);
 });

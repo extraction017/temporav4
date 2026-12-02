@@ -11,3 +11,8 @@
 .category-stats li { grid-template-columns: 88px minmax(0, 1fr) 68px; }
 .stats-track { height: 7px; background: var(--surface); border-radius: 2px; overflow: hidden; }
 .stats-track i { display: block; height: 100%; background: var(--category-accent, var(--cobalt)); border-radius: 2px; }
+.stats-metrics { display: grid; gap: 7px; margin: 8px 0; font-size: 13px; }
+.stats-metrics > div { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.stats-metrics dt { color: var(--muted); }
+.stats-metrics dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.stats-details { padding-block: 9px; border-bottom: 1px solid var(--line); font-size: 13px; }

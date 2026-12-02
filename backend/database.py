@@ -806,24 +806,20 @@ class DatabaseManager:
         
         return event
     
-    def get_events_in_range(self, start_date, end_date):
+    def get_events_in_range(self, start_date, end_date, *, conn=None):
         """Return events overlapping the half-open interval [start_date, end_date)."""
+        if conn is None:
+            with self.get_connection() as read_conn:
+                return self.get_events_in_range(start_date, end_date, conn=read_conn)
         start = parse_datetime(start_date)
         end = parse_datetime(end_date)
         if start is None or end is None or end <= start:
             raise ValueError("A valid date interval is required")
-        with self.get_connection() as conn:
-            events = (
-                self._row_to_dict(row)
-                for row in conn.execute("SELECT * FROM events")
-            )
-            matching = [
-                event for event in events
-                if parse_datetime(event["start"]) < end
-                and parse_datetime(event["end"]) > start
-            ]
-            return sorted((self._project_task_metadata(conn, event) for event in matching),
-                          key=lambda event: parse_datetime(event["start"]))
+        events = (self._row_to_dict(row) for row in conn.execute("SELECT * FROM events"))
+        matching = [event for event in events if parse_datetime(event["start"]) < end
+                    and parse_datetime(event["end"]) > start]
+        return sorted((self._project_task_metadata(conn, event) for event in matching),
+                      key=lambda event: parse_datetime(event["start"]))
     
     @staticmethod
     def _preferences(conn, *, versioned=False):

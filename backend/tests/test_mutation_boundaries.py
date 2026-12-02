@@ -151,7 +151,7 @@ def test_stale_undo_cannot_revert_a_newer_action_from_another_domain():
 
 
 def test_weekly_statistics_clip_events_at_berlin_week_boundaries(monkeypatch):
-    monkeypatch.setattr("routes.statistics_routes.schedule_now", lambda: datetime(2026, 12, 2, 15))
+    monkeypatch.setattr("routes.statistics_routes.schedule_now", lambda **_: datetime(2026, 12, 2, 15))
     for title, start, end in [
         ("From last week", "2026-11-29T23:30", "2026-11-30T00:30"),
         ("On Monday", "2026-11-30T09:00", "2026-11-30T10:00"),

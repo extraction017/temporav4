@@ -1,4 +1,5 @@
 from datetime import datetime
+from itertools import product
 
 import pytest
 
@@ -102,3 +103,38 @@ def test_recovery_replaces_two_missed_blocks_and_includes_an_affected_successor(
     for identity in (first, second):
         task = client.get(f"/tasks/{identity}").get_json()
         assert task["remaining_minutes"] == 60 and task["allocations"][0]["outcome"] == "missed"
+
+
+@pytest.mark.parametrize("cap, gap", [(60, 0), (75, 10), (100, 15), (120, 25)])
+def test_dependency_and_workload_placements_match_independent_small_oracle(calendar, cap, gap):
+    client, _ = calendar
+    assert client.put("/preferences", json={"availability": [[["09:00", "11:00"]]] + [[]] * 6,
+                                           "daily_work_minutes": cap, "transition_minutes": gap}).status_code == 200
+    first = create(client, "A", duration=30)
+    successor = create(client, "B", duration=45, prerequisite_ids=[first])
+    independent = create(client, "C", duration=35)
+    durations = (30, 45, 35)
+    domains = [(None, *range(0, 121 - duration, 5)) for duration in durations]
+
+    def valid(assignment):
+        lead, follow, _ = assignment
+        if follow is not None and (lead is None or lead + durations[0] + gap > follow):
+            return False
+        booked = sorted((start, start + duration) for start, duration in zip(assignment, durations) if start is not None)
+        return (sum(end - start for start, end in booked) <= cap
+                and all(left[1] + gap <= right[0] for left, right in zip(booked, booked[1:])))
+
+    def quality(assignment):
+        minutes = [duration for start, duration in zip(assignment, durations) if start is not None]
+        return len(minutes), sum(minutes)
+
+    possibilities = (option for option in product(*domains) if valid(option))
+    maximum = max(map(quality, possibilities))
+    plan = client.post("/planning/preview", json={"horizon_days": 1}).get_json()
+    start = datetime(2027, 1, 11, 9)
+    scheduled = {block["task_id"]: int((datetime.fromisoformat(block["new_start"]) - start).total_seconds() // 60)
+                 for block in plan["new_allocations"]}
+    placement = tuple(scheduled.get(identity) for identity in (first, successor, independent))
+    assert valid(placement)
+    assert quality(placement) == maximum
+    assert apply(client, plan).status_code == 200
