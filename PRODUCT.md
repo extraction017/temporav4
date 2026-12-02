@@ -15,6 +15,8 @@ Temporary scoring surfaces, development tools and ornamental header integrations
 
 The workspace combines a compact week view, title-first capture, and a separate review for proposed placements and moves. These choices draw on date navigation in [Notion Calendar](https://www.notion.com/help/notion-calendar-settings), [Things Quick Entry](https://culturedcode.com/things/support/articles/2803569/), and [Sunsama’s plan review](https://help.sunsama.com/docs/usage-guides/daily-planning/).
 
+On 2026-12-02, Reclaim documented split weekday windows and copying hours, and Motion documented duration and deadline constraints. Tempora uses one weekly profile as a hard planning limit and reports deadline shortfalls when demand exceeds it. [Reclaim scheduling hours](https://help.reclaim.ai/en/articles/3600766-set-your-working-meeting-personal-custom-hours) · [Motion scheduling inputs](https://www.usemotion.com/help/time-management/auto-scheduling/reference-auto-scheduling/what-auto-scheduling-considers)
+
 ## Product principles
 - Evaluate meaningful features as keep, improve, merge, redesign, replace, remove or add. Prefer fewer cohesive workflows and intelligent defaults. Feature removals in the local experimental branch are allowed when evidence supports them and user data is preserved.
 - Make scheduling understandable: show why tasks were placed, what cannot fit, and let users lock, override or undo consequential changes. Avoid unnecessary rescheduling and confusing hidden automation.
@@ -29,3 +31,5 @@ Weekly statistics describe scheduled time and calendar composition. Task complet
 The task lane owns task lifecycle: add, edit, duration/deadline changes, completion and removal. A task remains connected to the calendar instead of becoming an independent dashboard entity. Automatic movement is proposed before apply and uses existing time as a stability preference. Task splitting is deliberately not represented as an artificial separate event; a task stays one durable item and receives a single coherent work block.
 
 The task lane has an inbox for quick capture and opens task details on demand. The planning review replaces the task list while active, and only a requested preview draws proposals on the calendar. Preview can propose a first allocation alongside movements of existing allocations. Apply remains an explicit approval boundary. Completing, cancelling and removing an allocation are distinct actions.
+
+Weekly availability defines when flexible work can fit. Each weekday supports multiple windows or none. The review shows open time, demand and deadline pressure using the same intervals the planner evaluates. It distinguishes shortfall, fragmentation and bounded search, and offers a second plan when keeping existing times changes which work fits.

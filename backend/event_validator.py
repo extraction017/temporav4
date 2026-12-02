@@ -4,10 +4,11 @@ Provides real-time validation for event creation and editing.
 Detects conflicts, violations, and provides helpful warnings.
 """
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import List, Dict, Optional
-from scheduling.core import overlaps_sleep, within_work_hours
-from utils.datetime_utils import allocation_endpoint, parse_datetime, parse_time_string
+from scheduling.availability import WeeklyAvailability, interval_minutes
+from scheduling.core import overlaps_sleep, within_availability
+from utils.datetime_utils import allocation_endpoint, elapsed_minutes, parse_datetime, parse_time_string
 
 
 class EventValidator:
@@ -32,8 +33,7 @@ class EventValidator:
         # Extract preference values with defaults
         self.sleep_start = parse_time_string(preferences.get('sleep_start', '23:00'))
         self.sleep_end = parse_time_string(preferences.get('sleep_end', '07:00'))
-        self.work_start = parse_time_string(preferences.get('work_start', '09:00'))
-        self.work_end = parse_time_string(preferences.get('work_end', '18:00'))
+        self.availability = WeeklyAvailability(preferences)
         self.max_work_hours = preferences.get('max_work_hours_per_day', 10)
         self.min_break_interval = preferences.get('min_break_interval_minutes', 120)
     
@@ -77,7 +77,7 @@ class EventValidator:
                 'severity': self.ERROR
             })
         
-        duration_minutes = (end - start).total_seconds() / 60
+        duration_minutes = elapsed_minutes(start, end)
         
         # Check for extremely short events
         if duration_minutes < 5:
@@ -120,10 +120,10 @@ class EventValidator:
         
         if category in ['Work', 'Meeting']:
             # Check if work event is outside work hours
-            if not within_work_hours(start, end, self.preferences):
+            if not within_availability(start, end, self.preferences, include_sleep=True):
                 suggestions.append({
                     'type': 'outside_work_hours',
-                    'message': f'Work event scheduled outside typical work hours ({self.work_start.strftime("%H:%M")} - {self.work_end.strftime("%H:%M")})',
+                    'message': 'This event falls outside your weekly availability.',
                     'severity': self.INFO
                 })
             
@@ -204,10 +204,10 @@ class EventValidator:
         total_meeting_mins += duration_minutes
         
         # Calculate work hours for the day
-        work_hours = (datetime.combine(event_day, self.work_end) - 
-                     datetime.combine(event_day, self.work_start)).total_seconds() / 3600
-        
-        meeting_percentage = (total_meeting_mins / 60) / work_hours * 100
+        available = interval_minutes(self.availability.day(event_day))
+        if not available:
+            return warnings
+        meeting_percentage = total_meeting_mins / available * 100
         
         if meeting_percentage > 30:
             warnings.append({
@@ -316,10 +316,13 @@ class EventValidator:
         total_minutes += duration_minutes
         
         # Calculate available time
-        daily_work_hours = (datetime.combine(start.date(), self.work_end) -
-                          datetime.combine(start.date(), self.work_start)).total_seconds() / 3600
-        available_minutes = 7 * daily_work_hours * 60
-        
+        available_minutes = sum(
+            interval_minutes(self.availability.day(week_start.date() + timedelta(days=index)))
+            for index in range(7)
+        )
+        if not available_minutes:
+            return warnings
+
         slack_percent = ((available_minutes - total_minutes) / available_minutes) * 100
         
         if slack_percent < 5:

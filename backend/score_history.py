@@ -40,24 +40,7 @@ def record_daily_scores(date: Optional[str] = None, db_path: Optional[str] = Non
             (start_datetime, end_datetime),
         ).fetchall()
         events = [database._row_to_dict(row) for row in rows]
-        preference = conn.execute(
-            "SELECT sleep_start, sleep_end, work_start, work_end, round_to_minutes "
-            "FROM user_preferences WHERE user_id = ?",
-            (1,),
-        ).fetchone()
-        preferences = {
-            "sleep_start": preference["sleep_start"],
-            "sleep_end": preference["sleep_end"],
-            "work_start": preference["work_start"],
-            "work_end": preference["work_end"],
-            "round_to_minutes": preference["round_to_minutes"],
-        } if preference else {
-            "sleep_start": "23:00",
-            "sleep_end": "07:00",
-            "work_start": "09:00",
-            "work_end": "18:00",
-            "round_to_minutes": 5,
-        }
+        preferences = database._preferences(conn)
         
         # Calculate scores using the calculators
         health_calculator = HealthScoreCalculator(events, preferences)

@@ -8,6 +8,7 @@ Key principle: This is NOT "more work = better" but "smarter allocation + waste 
 
 from datetime import datetime, timedelta, time
 from collections import defaultdict
+from scheduling.availability import WeeklyAvailability
 
 
 class ProductivityScoreCalculator:
@@ -345,12 +346,11 @@ class ProductivityScoreCalculator:
             for e in self.work_events + self.meetings + self.personal_events + self.recreational_events
         )
         
-        # Calculate available time (work hours per day × 7 days)
-        work_start = self._parse_time_string(self.preferences.get('work_start', '09:00'))
-        work_end = self._parse_time_string(self.preferences.get('work_end', '18:00'))
-        
-        work_hours_per_day = (datetime.combine(datetime.min, work_end) - datetime.combine(datetime.min, work_start)).total_seconds() / 3600
-        available_minutes = work_hours_per_day * 60 * 7  # 7 days
+        week = WeeklyAvailability(self.preferences).week
+        available_minutes = sum(
+            (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
+            for day in week for start, end in day
+        )
         
         # Calculate utilization ratio
         if available_minutes == 0:

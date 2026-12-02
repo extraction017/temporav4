@@ -1,16 +1,18 @@
 import sqlite3
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
 from app import app
 from database import DatabaseManager, db
-from utils.datetime_utils import schedule_now
 
 
-def test_preview_preserves_the_existing_block_of_an_infeasible_task():
+def test_preview_preserves_a_valid_allocation_that_cannot_be_moved(monkeypatch):
+    now = datetime(2027, 1, 11, 8)
+    monkeypatch.setattr("planning_engine.schedule_now", lambda **_: now)
+    monkeypatch.setattr("task_service.schedule_now", lambda **_: now)
     client = app.test_client()
-    day = (schedule_now() + timedelta(days=1)).date().isoformat()
+    day = now.date().isoformat()
     start, end = f"{day}T10:00:00", f"{day}T11:00:00"
     quiet = client.post("/tasks", json={
         "title": "Already allocated", "priority": "low", "duration": 60,
@@ -28,7 +30,7 @@ def test_preview_preserves_the_existing_block_of_an_infeasible_task():
 
     preview = client.post("/planning/preview", json={"horizon_days": 3}).get_json()
     assert [item["task_id"] for item in preview["new_allocations"]] == [other["id"]]
-    assert len(preview["infeasible"]) == 2
+    assert [item["task_id"] for item in preview["infeasible"]] == [urgent["id"]]
     assert client.post("/planning/apply", json={
         key: preview[key] for key in ("plan_id", "moves", "new_allocations")
     }).status_code == 200
@@ -413,9 +415,12 @@ def test_same_second_actions_use_database_operation_order_and_preserve_task_fact
     assert not client.get("/history/undo-status").get_json()["can_undo"]
 
 
-def test_mixed_plan_undo_restores_the_original_allocation_and_inbox():
+def test_mixed_plan_undo_restores_the_original_allocation_and_inbox(monkeypatch):
+    now = datetime(2027, 1, 11, 8)
+    monkeypatch.setattr("planning_engine.schedule_now", lambda **_: now)
+    monkeypatch.setattr("task_service.schedule_now", lambda **_: now)
     client = app.test_client()
-    day = (schedule_now() + timedelta(days=1)).date().isoformat()
+    day = now.date().isoformat()
     moving = client.post("/tasks", json={
         "title": "Flexible work", "priority": "low", "duration": 60,
         "earliest_start": f"{day}T09:00:00", "deadline": f"{day}T17:00:00",
@@ -452,7 +457,7 @@ def test_mixed_plan_undo_restores_the_original_allocation_and_inbox():
 ])
 def test_repeated_hour_allocation_endpoints_cannot_be_persisted(interval):
     db.update_user_preferences({
-        "work_start": "01:00", "work_end": "05:00", "sleep_start": "19:00", "sleep_end": "00:00",
+        "availability": [[["01:00", "05:00"]]] * 7, "sleep_start": "19:00", "sleep_end": "00:00",
     })
     client = app.test_client()
     task = client.post("/tasks", json={"title": "Overnight work", "duration": 30}).get_json()

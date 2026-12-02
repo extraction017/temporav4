@@ -40,16 +40,27 @@
 .plan-scroll { padding-top: 4px; }
 .plan-summary { display: flex; align-items: baseline; gap: 7px; padding: 9px 0 13px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); }
 .plan-summary strong { color: var(--accent-ink); font-size: 26px; font-variant-numeric: tabular-nums; }
+.plan-options { display: grid; gap: 5px; border: 0; padding: 0; margin: 0 0 4px; min-width: 0; }
+.plan-options legend { margin-bottom: 5px; font-size: 12px; font-weight: 700; }
+.plan-options label { display: flex; align-items: center; gap: 8px; padding: 7px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 650; }
+.plan-options label:has(input:checked) { border-color: var(--cobalt); background: var(--cobalt-soft); }
+.plan-options input { accent-color: var(--cobalt); }
+.plan-options small { display: block; margin-top: 2px; color: var(--ink-soft); font-size: 11px; font-weight: 450; }
+.plan-capacity dl { margin: 5px 0; }
+.plan-capacity dl div { display: flex; justify-content: space-between; gap: 8px; padding-block: 4px; font-size: 12px; color: var(--ink-soft); }
+.plan-capacity dd { margin: 0; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.plan-capacity details { border-bottom: 1px solid var(--line); padding-block: 5px 9px; font-size: 12px; }
+.plan-capacity summary { cursor: pointer; color: var(--ink-soft); }
+.deadline-risk { border-inline-start: 2px solid currentColor; padding: 4px 8px; margin-block: 7px; color: var(--warning-ink); font-size: 12px; }
+.deadline-risk p { margin: 3px 0 0; color: var(--ink-soft); line-height: 1.4; }
 .plan-group { margin-block: 10px; }
 .plan-group li { border-bottom: 1px solid var(--line); padding-block: 4px; }
 .plan-group li button { display: grid; width: 100%; gap: 3px; text-align: left; padding: 6px; background: transparent; border: 0; border-radius: 4px; }
 .plan-group li button:hover { background: var(--surface); }
 .plan-group li strong { font-size: 13px; }
-.plan-group li span, .plan-group li p, .plan-protected { font-size: 11px; color: var(--muted); }
+.plan-group li span, .plan-group li p { font-size: 11px; color: var(--muted); }
 .plan-group li p { margin: 3px 6px 5px; }
 .plan-group li .previous-time { text-decoration: line-through; }
-.plan-protected > div { display: flex; justify-content: space-between; gap: 10px; padding-block: 5px; }
-.plan-protected dd { margin: 0; }
 .infeasible-group h3 { color: var(--warning-ink); }
 .work-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .work-form .form-group { margin-bottom: 10px; }

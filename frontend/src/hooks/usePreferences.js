@@ -1,11 +1,11 @@
 ﻿import { useState, useCallback, useEffect } from 'react';
 import axios from 'axios';
-import { API_BASE_URL, DEFAULT_PREFERENCES } from '../utils/constants';
+import { API_BASE_URL } from '../utils/constants';
 import { handleAPIError } from '../utils/eventHelpers';
 
 export const usePreferences = () => {
-  const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
-  const [saved, setSaved] = useState(DEFAULT_PREFERENCES);
+  const [preferences, setPreferences] = useState(null);
+  const [saved, setSaved] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 

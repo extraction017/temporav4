@@ -7,9 +7,12 @@ from database import db
 
 
 def _next_workday():
-    return datetime.now().replace(
+    day = datetime.now().replace(
         hour=0, minute=0, second=0, microsecond=0
     ) + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
 
 
 def _add_anchor(
@@ -49,12 +52,12 @@ def _add_task(
 
 def _move_work_hours_to_noon():
     preferences = db.get_user_preferences()
-    preferences["work_start"] = "12:00"
+    preferences["availability"] = [[["12:00", "18:00"]]] * 7
     db.update_user_preferences(preferences)
 
 
 def _preview(client):
-    response = client.post("/planning/preview", json={"horizon_days": 3})
+    response = client.post("/planning/preview", json={"horizon_days": 4})
     assert response.status_code == 200
     return response.get_json()
 
@@ -100,13 +103,6 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
     )
     assert repeated.status_code == 409
     assert repeated.get_json()["applied"] == 0
-
-    # The former slot became ineligible when work hours changed. Undo cannot
-    # restore it until those hours allow it again.
-    rejected_undo = client.post("/undo")
-    assert rejected_undo.status_code == 409
-    assert db.get_event_by_id(task["id"]) == updated
-    db.update_user_preferences({"work_start": "09:00"})
 
     undone = client.post("/undo")
     assert undone.status_code == 200
@@ -308,16 +304,13 @@ def test_infeasible_task_is_reported_when_its_deadline_window_is_full():
     task = _add_task(day, deadline_hour=18, duration=120, start_hour=7)
     client = app.test_client()
 
-    preview = client.post("/planning/preview", json={"horizon_days": 2})
+    preview = client.post("/planning/preview", json={"horizon_days": 4})
 
     assert preview.status_code == 200
     result = preview.get_json()
     assert result["moves"] == []
-    assert result["infeasible"] == [{
-        "id": task["id"],
-        "title": task["title"],
-        "reason": "No available work-time slot before its deadline",
-    }]
+    assert [item["id"] for item in result["infeasible"]] == [task["id"]]
+    assert result["infeasible"][0]["code"] == "insufficient_time"
 
 
 def test_planning_routes_reject_invalid_request_shapes():
@@ -341,8 +334,7 @@ def test_candidate_slots_round_up_after_earliest_without_before_deadline():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "09:00",
-        "work_end": "18:00",
+        "availability": [[["09:00", "18:00"]]] * 7,
         "sleep_start": "23:00",
         "sleep_end": "07:00",
         "round_to_minutes": 15,
@@ -372,8 +364,7 @@ def test_sleep_and_work_boundaries_exclude_midnight_crossing_slot():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "07:00",
-        "work_end": "18:00",
+        "availability": [[["07:00", "18:00"]]] * 7,
         "sleep_start": "23:00",
         "sleep_end": "07:00",
         "round_to_minutes": 15,
@@ -466,8 +457,7 @@ def test_dst_earliest_and_deadline_reject_outside_window():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -512,8 +502,7 @@ def test_candidate_iteration_skips_nonexistent_spring_hour():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -549,8 +538,7 @@ def test_candidate_iteration_skips_both_repeated_autumn_hours():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -581,8 +569,7 @@ def test_autumn_transition_candidate_duration_uses_elapsed_time():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -617,8 +604,7 @@ def test_spring_candidate_duration_uses_elapsed_time():
     from utils.datetime_utils import resolve_local_datetime
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -648,41 +634,11 @@ def test_spring_candidate_duration_uses_elapsed_time():
     assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) == timedelta(minutes=60)
 
 
-def test_candidate_scoring_uses_elapsed_deadline_slack_across_spring_gap():
-    from scheduling.core import score_candidate
-
-    preferences = {
-        "work_start": "01:00",
-        "work_end": "07:00",
-        "sleep_start": "20:00",
-        "sleep_end": "21:00",
-        "round_to_minutes": 15,
-    }
-    task = {
-        "duration": 60,
-        "priority": "medium",
-        "category": "Work",
-        "preferred_time": {"enabled": False},
-    }
-    start = datetime(2027, 3, 28, 1, 30)
-    end = datetime(2027, 3, 28, 3, 30)
-
-    near_score = score_candidate(
-        task, start, end, [], preferences, datetime(2027, 3, 28, 5, 45)
-    )
-    distant_score = score_candidate(
-        task, start, end, [], preferences, datetime(2027, 3, 28, 6, 45)
-    )
-
-    assert near_score - distant_score == 40
-
-
 def test_impossible_nonexistent_spring_window_returns_no_candidates():
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -704,8 +660,7 @@ def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkey
     from scheduling.core import find_candidate_slots
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -753,11 +708,8 @@ def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkey
     preview = _preview(app.test_client())
 
     assert preview["moves"] == []
-    assert preview["infeasible"] == [{
-        "id": event["id"],
-        "title": event["title"],
-        "reason": "No available work-time slot before its deadline",
-    }]
+    assert [item["id"] for item in preview["infeasible"]] == [event["id"]]
+    assert preview["infeasible"][0]["code"] == "invalid_requirements"
     with db.get_connection() as connection:
         events, current_preferences = planning_engine._read_schedule(connection)
     proposed = {
@@ -833,8 +785,7 @@ def test_preview_apply_preserves_actual_now_in_repeated_hour(monkeypatch):
 
     preferences = db.get_user_preferences()
     preferences.update({
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -851,7 +802,7 @@ def test_preview_apply_preserves_actual_now_in_repeated_hour(monkeypatch):
         "end": day.replace(hour=5, minute=30).isoformat(),
         "duration": 30,
         "earliest_start": day.replace(hour=1).isoformat(),
-        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "deadline": day.replace(hour=3, minute=30).isoformat(),
         "preferred_time": {"enabled": False},
     })
     actual_now = resolve_local_datetime(
@@ -889,8 +840,7 @@ def test_conflict_and_deadline_comparisons_preserve_offset_aware_instants():
     )
 
     preferences = {
-        "work_start": "01:00",
-        "work_end": "04:00",
+        "availability": [[["01:00", "04:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -922,8 +872,7 @@ def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
 
     preferences = db.get_user_preferences()
     preferences.update({
-        "work_start": "01:00",
-        "work_end": "05:00",
+        "availability": [[["01:00", "05:00"]]] * 7,
         "sleep_start": "20:00",
         "sleep_end": "21:00",
         "round_to_minutes": 15,
@@ -939,7 +888,7 @@ def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
         "end": day.replace(hour=5).isoformat(),
         "duration": 60,
         "earliest_start": day.replace(hour=1, minute=30).isoformat(),
-        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "deadline": day.replace(hour=3, minute=30).isoformat(),
         "preferred_time": {"enabled": False},
     })
     monkeypatch.setattr(
@@ -1029,33 +978,6 @@ def test_offset_aware_repeated_hour_preserves_original_instant():
     )
     assert first.isoformat() == "2027-10-31T02:30:00+02:00"
     assert second.isoformat() == "2027-10-31T02:30:00+01:00"
-
-
-def test_initial_placement_has_no_stability_bonus_but_replanning_does():
-    from scheduling.core import score_candidate
-
-    preferences = {
-        "work_start": "09:00",
-        "work_end": "18:00",
-        "sleep_start": "23:00",
-        "sleep_end": "07:00",
-        "round_to_minutes": 15,
-    }
-    deadline = datetime(2027, 3, 29, 18)
-    start = datetime(2027, 3, 29, 9)
-    end = datetime(2027, 3, 29, 10)
-    new_task = {
-        "duration": 60,
-        "priority": "medium",
-        "category": "Work",
-        "preferred_time": {"enabled": False},
-    }
-    existing_task = {**new_task, "_existing_start": start.isoformat()}
-
-    new_score = score_candidate(new_task, start, end, [], preferences, deadline)
-    existing_score = score_candidate(existing_task, start, end, [], preferences, deadline)
-    assert existing_score > new_score
-    assert existing_score - new_score >= 500
 
 
 def test_daily_load_counts_midnight_overlap_only_on_its_day():

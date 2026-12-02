@@ -30,6 +30,8 @@ db.init_db()
 
 client = app.test_client()
 date = (schedule_now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+while date.weekday() >= 5:
+    date += timedelta(days=1)
 
 
 def create_task(**data):
@@ -48,6 +50,12 @@ create_task(
     priority="high",
     earliest_start=date.isoformat(),
     deadline=(date + timedelta(hours=1)).isoformat(),
+)
+create_task(
+    title="Overloaded review",
+    duration=120,
+    earliest_start=date.replace(minute=30).isoformat(),
+    deadline=date.replace(hour=11, minute=15).isoformat(),
 )
 
 server = make_server("127.0.0.1", 0, app, threaded=True)

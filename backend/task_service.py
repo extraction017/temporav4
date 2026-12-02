@@ -2,7 +2,9 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from database import EventConflictError, LockedEventError, db
-from scheduling.core import find_candidate_slots, overlaps_events, overlaps_sleep, wall_datetime, within_work_hours
+from scheduling.core import (
+    ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
+)
 from utils.datetime_utils import (
     allocation_endpoint, resolve_local_datetime, schedule_now,
 )
@@ -66,7 +68,8 @@ def _task_row(conn, task_id):
     return task
 
 
-def _allocation_bounds(task, start, end, preferences, events, now=None, check_now=True):
+def _allocation_bounds(task, start, end, preferences, events, now=None, check_now=True,
+                       *, horizon_end=None, automatic=False, restoring=False):
     if task.get("status", "open") != "open":
         raise ValueError("Only open tasks can have an allocation")
     start_aware, start_wall = allocation_endpoint(start)
@@ -75,22 +78,23 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
     end_utc = end_aware.astimezone(timezone.utc)
     if end_utc <= start_utc:
         raise ValueError("Allocation end must be after start")
-    if end_utc - start_utc != timedelta(minutes=int(task["duration"])):
+    if (end_utc - start_utc).total_seconds() != 60 * int(task["duration"]):
         raise ValueError("Allocation duration must match task duration")
     if check_now:
         now_aware = resolve_local_datetime(now or schedule_now(preserve_instant=True))
         if start_utc < now_aware.astimezone(timezone.utc):
             raise ValueError("Allocation cannot start in the past")
-    earliest = task.get("earliest_start")
-    if earliest and start_utc < resolve_local_datetime(earliest).astimezone(timezone.utc):
+    earliest, deadline = task_time_bounds(task.get("earliest_start"), task.get("deadline"))
+    if earliest and start_utc < earliest:
         raise ValueError("Allocation starts before the earliest permissible time")
-    deadline = task.get("deadline")
-    if deadline and end_utc > resolve_local_datetime(deadline).astimezone(timezone.utc):
+    if deadline and end_utc > deadline:
         raise ValueError("Allocation ends after the deadline")
-    if not within_work_hours(start_wall, end_wall, preferences) or overlaps_sleep(
-        start_wall, end_wall, preferences
-    ):
-        raise ValueError("Allocation is outside permitted work hours")
+    if horizon_end is not None and end_utc > horizon_end:
+        raise ValueError("Allocation ends beyond the planning horizon")
+    if automatic and ceil_to_interval(start_wall, preferences["round_to_minutes"]) != start_wall:
+        raise ValueError("Allocation must start on the scheduling interval")
+    if not restoring and not within_availability(start_utc, end_utc, preferences):
+        raise ValueError("Allocation is outside scheduling availability")
     if overlaps_events(start_utc, end_utc, events):
         raise EventConflictError("Time slot is occupied")
     return start_wall, end_wall
@@ -181,7 +185,6 @@ def restore_task_operation(conn, changes, fact_ids):
         for row in conn.execute("SELECT id, start_time, end_time FROM events")
         if row["id"] not in replaced_ids
     ]
-    preferences = db.get_user_preferences()
     for before, _ in pairs:
         allocation = before["allocation"]
         if allocation:
@@ -195,7 +198,7 @@ def restore_task_operation(conn, changes, fact_ids):
                 }, partial=True)
             _allocation_bounds(
                 task or allocation, allocation["start_time"], allocation["end_time"],
-                preferences, events, check_now=False,
+                None, events, check_now=False, restoring=True,
             )
             events.append({"start": allocation["start_time"], "end": allocation["end_time"]})
 

@@ -11,6 +11,7 @@ import tempfile
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 from contextvars import ContextVar
+from scheduling.availability import normalize_availability
 from utils.datetime_utils import allocation_endpoint, elapsed_minutes, parse_datetime, parse_time_string
 from utils.scheduling_validation import positive_integer
 
@@ -43,7 +44,7 @@ def _validate_test_database_path(path):
     except ValueError:
         inside_temporary_root = False
 
-    if not inside_temporary_root or resolved_path == temporary_root:
+    if not inside_temporary_root or resolved_path in (temporary_root, os.path.realpath(DB_FILE)):
         raise RuntimeError(
             "Tests may only use an isolated database under the system temporary directory"
         )
@@ -786,38 +787,41 @@ class DatabaseManager:
             return sorted(matching, key=lambda event: parse_datetime(event["start"]))
     
     @staticmethod
-    def _preferences(conn, user_id):
-        defaults = {
-            "sleep_start": "23:00", "sleep_end": "07:00",
-            "work_start": "09:00", "work_end": "18:00",
-            "round_to_minutes": 5,
-        }
-        row = conn.execute(
-            "SELECT * FROM user_preferences WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        return {key: row[key] for key in defaults} if row else defaults
+    def _preferences(conn, *, versioned=False):
+        preferences = dict(conn.execute(
+            "SELECT availability, sleep_start, sleep_end, round_to_minutes, updated_at "
+            "FROM scheduling_preferences WHERE id = 1"
+        ).fetchone())
+        preferences["availability"] = json.loads(preferences["availability"])
+        if not versioned:
+            preferences.pop("updated_at")
+        return preferences
 
-    def get_user_preferences(self, user_id=1):
+    def get_user_preferences(self):
         with self.get_connection() as conn:
-            return self._preferences(conn, user_id)
+            return self._preferences(conn)
 
-    def update_user_preferences(self, preferences, user_id=1):
+    def update_user_preferences(self, preferences):
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            updated = self._preferences(conn, user_id)
-            updated.update((key, preferences[key]) for key in updated.keys() & preferences.keys())
-            for key in ("sleep_start", "sleep_end", "work_start", "work_end"):
+            saved = self._preferences(conn)
+            if unknown := preferences.keys() - saved.keys():
+                raise ValueError(f"Unknown preference: {min(unknown)}")
+            updated = {**saved, **preferences}
+            updated["availability"] = normalize_availability(updated["availability"])
+            for key in ("sleep_start", "sleep_end"):
                 updated[key] = parse_time_string(updated[key]).strftime("%H:%M")
-            if updated["work_start"] >= updated["work_end"]:
-                raise ValueError("Work hours must end after they start")
             rounding = updated["round_to_minutes"]
             if type(rounding) is not int or rounding not in (5, 10, 15, 30):
                 raise ValueError("round_to_minutes must be 5, 10, 15, or 30")
+            if saved == updated:
+                return saved
             conn.execute(
-                "UPDATE user_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
-                "work_start = :work_start, work_end = :work_end, "
-                "round_to_minutes = :round_to_minutes, updated_at = :updated_at WHERE user_id = :user_id",
-                {**updated, "user_id": user_id, "updated_at": datetime.now().isoformat(timespec="microseconds")},
+                "UPDATE scheduling_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
+                "availability = :availability, round_to_minutes = :round_to_minutes, "
+                "updated_at = :updated_at WHERE id = 1",
+                {**updated, "availability": json.dumps(updated["availability"]),
+                 "updated_at": datetime.now().isoformat(timespec="microseconds")},
             )
             return updated
 

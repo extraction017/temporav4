@@ -8,7 +8,6 @@ from scheduling.slot_finder import find_available_slot
 from utils.datetime_utils import (
     parse_datetime,
     parse_preferred_time,
-    parse_time_string,
     resolve_local_datetime,
     schedule_now,
 )
@@ -29,8 +28,6 @@ def handle_recurring_event(data, new_event):
 
     preferences = db.get_user_preferences()
     occupied = db.get_all_events()
-    work_start = parse_time_string(preferences.get("work_start", "09:00"))
-    work_end = parse_time_string(preferences.get("work_end", "18:00"))
     preferred_time = data.get("preferred_time") or {}
     if not isinstance(preferred_time, dict):
         raise ValueError("Preferred time must be an object")
@@ -64,10 +61,6 @@ def handle_recurring_event(data, new_event):
             search_windows = [
                 (window_start, window_end),
                 (window_start - timedelta(hours=1), window_end + timedelta(hours=1)),
-                (
-                    datetime.combine(current_date.date(), work_start),
-                    datetime.combine(current_date.date(), work_end),
-                ),
                 (
                     current_date.replace(hour=0, minute=0, second=0, microsecond=0),
                     current_date.replace(

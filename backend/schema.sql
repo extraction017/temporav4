@@ -118,32 +118,16 @@ BEGIN
     );
 END;
 
--- User preferences table for smart scheduling
-CREATE TABLE IF NOT EXISTS user_preferences (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER DEFAULT 1,  -- For future multi-user support
-    
-    -- Sleep schedule (HH:MM format)
-    sleep_start TEXT DEFAULT '23:00',  -- Bedtime
-    sleep_end TEXT DEFAULT '07:00',    -- Wake time
-    
-    -- Work hours (HH:MM format)
-    work_start TEXT DEFAULT '09:00',
-    work_end TEXT DEFAULT '18:00',
-    
-    -- Scheduling preferences
-    round_to_minutes INTEGER DEFAULT 5,  -- Round times to 5, 10, 15, or 30 minutes
-    
-    -- Score optimization priority (NEW for Phase 3)
-    optimization_priority TEXT DEFAULT 'balanced' CHECK(optimization_priority IN ('health', 'productivity', 'balanced')),
-    
-    -- Metadata
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+CREATE TABLE IF NOT EXISTS scheduling_preferences (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    availability TEXT NOT NULL DEFAULT '[[["09:00","17:00"]],[["09:00","17:00"]],[["09:00","17:00"]],[["09:00","17:00"]],[["09:00","17:00"]],[],[]]',
+    sleep_start TEXT NOT NULL DEFAULT '23:00',
+    sleep_end TEXT NOT NULL DEFAULT '07:00',
+    round_to_minutes INTEGER NOT NULL DEFAULT 5 CHECK(round_to_minutes IN (5, 10, 15, 30)),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- Insert default preferences for user 1
-INSERT OR IGNORE INTO user_preferences (id, user_id) VALUES (1, 1);
+INSERT OR IGNORE INTO scheduling_preferences (id) VALUES (1);
 
 -- Score history table for tracking trends over time
 CREATE TABLE IF NOT EXISTS score_history (
