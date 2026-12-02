@@ -5,6 +5,40 @@ import pytest
 from app import app
 
 
+def test_recovery_replaces_missed_effort_without_replanning_other_tasks(planning_day):
+    client, clock = planning_day
+    task = client.post("/tasks", json={"title": "Recover design", "duration": 120,
+                                      "min_block_minutes": 30, "max_blocks": 3}).get_json()
+    path = f"/tasks/{task['id']}"
+    for time, locked in (("09:00", False), ("14:00", True)):
+        scheduled = client.post(f"{path}/schedule", json={"start": f"2027-01-11T{time}",
+                                                          "planned_minutes": 45, "locked": locked})
+        assert scheduled.status_code == 200
+    missed, protected = scheduled.get_json()["allocations"]
+    independent = client.post("/tasks", json={"title": "Independent", "duration": 60}).get_json()
+    other_path = f"/tasks/{independent['id']}"
+    other = client.post(f"{other_path}/schedule", json={"start": "2027-01-11T10:00"}).get_json()
+    inbox = client.post("/tasks", json={"title": "Leave in inbox"}).get_json()
+    clock[0] = datetime(2027, 1, 11, 10)
+    report = client.put(f"{path}/allocations/{missed['id']}/report", json={"outcome": "missed"})
+    assert report.status_code == 200
+    preview = client.post("/planning/preview", json={"task_id": task["id"]}).get_json()
+    assert preview["task_count"] == 1 and preview["moves"] == []
+    placement, = preview["new_allocations"]
+    assert placement["task_id"] == task["id"]
+    assert placement["new_start"] == "2027-01-11T11:00:00"
+    assert placement["new_end"] == "2027-01-11T12:15:00"
+    payload = {field: preview[field] for field in ("plan_id", "moves", "new_allocations")}
+    assert client.post("/planning/apply", json=payload).status_code == 200
+    allocations = {block["id"]: block for block in client.get(path).get_json()["allocations"]}
+    assert allocations[protected["id"]] == protected
+    assert allocations[missed["id"]]["outcome"] == "missed"
+    assert client.get(other_path).get_json()["allocations"] == other["allocations"]
+    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocations"] == []
+    assert client.post("/undo").status_code == 200
+    assert client.get(path).get_json()["unallocated_minutes"] == 75
+
+
 @pytest.fixture
 def planning_day(monkeypatch):
     clock = [datetime(2027, 1, 11, 8)]

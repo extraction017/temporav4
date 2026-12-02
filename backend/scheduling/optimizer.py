@@ -30,22 +30,29 @@ class Score(NamedTuple):
 ZERO = Score()
 
 
-@dataclass(frozen=True, slots=True)
-class Option:
+class Option(NamedTuple):
     placement: Placement
     score: Score
     offset: int
     length: int
-    fragments: tuple[Placement, ...] = ()
-    fragment_mask: int = 0
 
     @property
     def mask(self):
-        return self.fragment_mask or ((1 << self.length) - 1) << self.offset
+        return ((1 << self.length) - 1) << self.offset
 
     @property
     def blocks(self):
-        return self.fragments or (self.placement,)
+        return (self.placement,)
+
+
+class GroupOption(NamedTuple):
+    blocks: tuple[Placement, ...]
+    score: Score
+    mask: int
+
+    @property
+    def placement(self):
+        return self.blocks[0]
 
 
 @dataclass(slots=True)
@@ -57,7 +64,7 @@ class TaskOptions:
     duration: int
     placements: tuple[Placement, ...] = ()
     groups: tuple[tuple[Placement, ...], ...] = ()
-    options: list[Option] = field(default_factory=list)
+    options: list[Option | GroupOption] = field(default_factory=list)
     can_keep: bool = False
     retained_mask: int = 0
     ambiguous_endpoint: bool = False
@@ -69,7 +76,8 @@ def _add(left, right):
 
 
 def _coordinates(placement, points):
-    return points[placement.start_utc], points[placement.end_utc] - points[placement.start_utc]
+    start = points[placement.start_utc]
+    return start, points[placement.end_utc] - start
 
 
 def prepare_options(tasks, horizon_end):
@@ -123,9 +131,9 @@ def prepare_options(tasks, horizon_end):
                 mask |= ((1 << length) - 1) << offset
             score = preferred if window and all(matches_preferred_time(block.start, window) for block in blocks) else base
             score = score._replace(fragments=1 - len(blocks))
-            options.append(Option(blocks[0], score, 0, 0, blocks, mask))
+            options.append(GroupOption(blocks, score, mask))
         if item.old or window or item.groups:
-            options.sort(key=lambda option: option.score, reverse=True)
+            options.sort(key=attrgetter("score"), reverse=True)
         item.options = options
         if item.old is None:
             shared[key] = options

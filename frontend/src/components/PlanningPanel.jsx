@@ -34,7 +34,7 @@ const api = (path, method, data, signal) =>
   axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
 const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
 
-function TaskWork({ task, mutate, busy, onLocate }) {
+function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
   const [report, setReport] = useState(null);
   const [start, setStart] = useState('');
   const [minutes, setMinutes] = useState('');
@@ -114,6 +114,10 @@ function TaskWork({ task, mutate, busy, onLocate }) {
         <button type="submit" className="primary-button" disabled={busy}>Schedule block</button>
       </form>
     </details>}
+    {task.status === 'open' && task.unallocated_minutes > 0 && task.allocations.length > 0 &&
+      <button type="button" className="quiet-button" disabled={busy} onClick={() => onRecover(task.id)}>
+        Plan remaining work
+      </button>}
     {task.status !== 'cancelled' && <details className="details-fields">
       <summary>{task.status === 'open' ? 'Complete with effort report' : 'Edit total effort'}</summary>
       <form onSubmit={event => {
@@ -134,7 +138,7 @@ function TaskWork({ task, mutate, busy, onLocate }) {
   </section>;
 }
 
-function TaskDetails({ task, onClose, mutate, busy, onLocate }) {
+function TaskDetails({ task, onClose, mutate, busy, onLocate, onRecover }) {
   const creating = !task.id;
   const [draft, setDraft] = useState({
     title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
@@ -237,7 +241,7 @@ function TaskDetails({ task, onClose, mutate, busy, onLocate }) {
           <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>{busy ? 'Saving…' : creating ? 'Add to inbox' : 'Save task'}</button>
         </footer>
       </form>
-      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} />}
+      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} onRecover={onRecover} />}
     </Dialog>
   );
 }
@@ -372,7 +376,7 @@ function PlanOptions({ proposal, preview, onSelect, busy }) {
 
 export default function PlanningPanel({
   events, pane, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
-  editingId, onEdit, onLocate, onUndo, canUndo,
+  editingId, onEdit, onLocate, onUndo, canUndo, recoveryId, onRecover,
 }) {
   const [tasks, setTasks] = useState([]);
   const [taskError, setTaskError] = useState('');
@@ -399,7 +403,7 @@ export default function PlanningPanel({
     planRequest.current?.abort();
     setGenerating(false);
     setPlanError('');
-  }, [events, pane]);
+  }, [events, pane, recoveryId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -466,7 +470,8 @@ export default function PlanningPanel({
     setPlanError('');
     onPreviewChange(null);
     try {
-      const result = await api('/planning/preview', 'post', { horizon_days: 14 }, controller.signal);
+      const request = recoveryId ? { horizon_days: 14, task_id: recoveryId } : { horizon_days: 14 };
+      const result = await api('/planning/preview', 'post', request, controller.signal);
       if (!controller.signal.aborted && basis.current === snapshot && currentPane.current === 'plan') {
         onPreviewChange({ events: snapshot, result });
         const first = result.moves[0] || result.new_allocations[0];
@@ -502,7 +507,9 @@ export default function PlanningPanel({
     {pane && <aside className="task-lane" aria-label={pane === 'plan' ? 'Planning review' : 'Tasks'}>
       <header className="lane-heading">
         <div><h2>{pane === 'plan' ? 'Planning review' : 'Tasks'}</h2>
-          <span>{pane === 'plan' ? 'Next 14 days' : `${inbox.length + scheduled.length} open`}</span></div>
+          <span>{pane === 'plan'
+            ? tasks.find(task => task.id === recoveryId)?.title || 'Next 14 days'
+            : `${inbox.length + scheduled.length} open`}</span></div>
         <button type="button" className="quiet-button square-button" onClick={onClose} aria-label="Close side panel">×</button>
       </header>
       {pane === 'tasks' ? <>
@@ -562,7 +569,8 @@ export default function PlanningPanel({
         </footer>
       </>}
     </aside>}
-    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate} onLocate={onLocate} />}
+    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate}
+      onLocate={onLocate} onRecover={onRecover} />}
     {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">
       {taskLoading ? 'Loading task…' : taskError || 'This task is no longer available.'}
     </p></Dialog>}

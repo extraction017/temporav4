@@ -14,7 +14,13 @@ def preview_plan():
     if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
         return jsonify({"error": "horizon_days must be an integer"}), 400
     horizon_days = max(1, min(30, horizon_days))
-    result = plan_tasks(horizon_days)
+    recovery_id = data.get("task_id")
+    if recovery_id is not None and (type(recovery_id) is not int or recovery_id < 1):
+        return jsonify({"error": "task_id must be a positive integer"}), 400
+    try:
+        result = plan_tasks(horizon_days, recovery_id=recovery_id)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
     return jsonify(result), 200
 
 
@@ -63,5 +69,5 @@ def apply_plan():
         "success": True,
         "applied": applied,
         "rejected": [],
-        "message": f"Rescheduled {applied} flexible task{'s' if applied != 1 else ''}",
+        "message": f"Applied {applied} calendar change{'s' if applied != 1 else ''}",
     }), 200

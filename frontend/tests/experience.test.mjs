@@ -306,6 +306,13 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   assert.equal(effortReport.status(), 200);
   await button('Save total effort', taskDialog).waitFor();
   assert.equal((await task('Follow-up design')).actual_duration, 94);
+  await taskDialog.getByLabel('Total actual minutes').fill('92');
+  const [corrected] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'PUT' &&
+      response.url() === `${origin}/api/tasks/${followupId}/actual-effort`),
+    button('Save total effort', taskDialog).click(),
+  ]);
+  assert.equal(corrected.status(), 200);
   await button('Cancel', taskDialog).click();
   await button('Preferences').click();
   await button('Light', settings).click();
@@ -315,6 +322,29 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await settings.getByText('0 effort reports · 0 time choices').waitFor();
   await personalization.uncheck();
   await button('Cancel', settings).click();
-  assert.equal((await task('Follow-up design')).actual_duration, 94);
+  assert.equal((await task('Follow-up design')).actual_duration, 92);
+
+  const recover = await page.request.post(`${origin}/api/tasks`, { data: {
+    title: 'Recovery exercise', duration: 120, max_blocks: 3, min_block_minutes: 30,
+  } });
+  const recoverId = (await recover.json()).id;
+  const reservedBlock = await page.request.post(`${origin}/api/tasks/${recoverId}/schedule`, { data: {
+    start: `${personalizedDay}T09:00`, planned_minutes: 45, locked: true,
+  } });
+  assert.equal(reservedBlock.status(), 200);
+  const locked = (await reservedBlock.json()).allocations[0];
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Recovery exercise', lane).click();
+  await button('Plan remaining work', taskDialog).click();
+  await review.getByText('Recovery exercise', { exact: true }).waitFor();
+  const [recovery] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const recoveryPlan = await recovery.json();
+  assert.deepEqual(recoveryPlan.moves, []);
+  assert.deepEqual(recoveryPlan.new_allocations.map(block => block.task_id), [recoverId]);
+  const [recovered] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
+  assert.equal(recovered.status(), 200);
+  const restored = await task('Recovery exercise');
+  assert.equal(restored.unallocated_minutes, 0);
+  assert.deepEqual(restored.allocations.find(block => block.id === locked.id), locked);
   assert.deepEqual(errors, []);
 });

@@ -117,7 +117,7 @@ def _allocation_timestamp(value):
 
 
 
-def _planning_inputs(events, preferences, now, horizon_end):
+def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None):
     now_utc = _schedule_instant(now)
     availability = WeeklyAvailability(preferences)
     active = defaultdict(list)
@@ -140,6 +140,10 @@ def _planning_inputs(events, preferences, now, horizon_end):
     anchors = []
     tasks = []
     for event in events:
+        if recovery_id is not None and event.get("task_id") != recovery_id:
+            if not event.get("_unscheduled"):
+                anchors.append(event)
+            continue
         if event.get("_unscheduled") and "max_blocks" in event:
             task_id = event["task_id"]
             lengths = active.get(task_id, ())
@@ -313,7 +317,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
         }
         if task.get("_unscheduled"):
             code, reason = None, None
-            if selected.fragments:
+            if len(selected.blocks) > 1:
                 code, reason = "split_work", f"Fits the remaining effort in {len(selected.blocks)} work blocks."
             elif len(item.options) == 1:
                 code, reason = "unique_start", "Only one start fits this task's time window."
@@ -406,10 +410,10 @@ def _prefer_learned_times(tasks, chosen, periods):
 
 
 def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True,
-                *, preferred_periods=None):
+                *, preferred_periods=None, recovery_id=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
-    tasks, capacity = _planning_inputs(events, preferences, now, horizon_end)
+    tasks, capacity = _planning_inputs(events, preferences, now, horizon_end, recovery_id=recovery_id)
     prepare_options(tasks, horizon_end)
     risks = deadline_capacity(tasks, capacity, horizon_end)
     chosen, exhausted = optimize(tasks, limit=search_limit)
@@ -446,22 +450,26 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
                 )
                 alternatives.append({**alternative, "label": "Keep current calendar"})
     return {
-        **result, "label": "Prioritize task fit", "alternatives": alternatives,
+        **result, "label": "Plan remaining work" if recovery_id is not None else "Prioritize task fit",
+        "alternatives": alternatives,
         "task_count": len(tasks), "horizon_days": horizon_days,
         "horizon_end": horizon_end.isoformat(), "deadline_risks": risks,
     }
 
 
-def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True):
+def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery_id=None):
     now = now or schedule_now(preserve_instant=True)
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn)
         observations = read_observations(conn)
+    if recovery_id is not None and not any(event.get("_unscheduled") and event.get("task_id") == recovery_id
+                                           for event in events):
+        raise ValueError("Select an open task to plan its remaining work")
     profile = derive_profile(observations, now)
     preferred_periods = profile["preferred_periods"]
     result = _build_plan(events, preferences, horizon_days, now, include_alternatives=include_alternatives,
-                         preferred_periods=preferred_periods)
+                         preferred_periods=preferred_periods, recovery_id=recovery_id)
     snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods)
     horizon_end = result["horizon_end"]
     pending = []

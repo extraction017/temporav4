@@ -24,7 +24,7 @@ On 2026-12-02, Reclaim documented split weekday windows and copying hours, and M
 - Design for a modern, distinctive calendar-first experience: clear typography, restrained color, sensible density, keyboard accessibility, responsive layouts, meaningful states and direct manipulation. Avoid generic AI dashboards, excessive cards, badges, gradients and explanatory text.
 
 ## Current target decisions
-V4 is a calendar-first planning workspace with a persistent task lane. Fixed commitments and locked events are hard anchors; floating tasks are the only adaptive layer. Bulk automation produces a preview with infeasible reasons and explicit apply/undo control. Health and productivity are treated as limited scheduling signals—work-hour fit, deadline urgency, workload concentration and buffer spacing—not as visible false-precision scores.
+V4 is a calendar-first planning workspace with a persistent task lane. Fixed commitments and locked time are hard anchors. A task may reserve multiple work blocks when splitting is enabled. Task details show how much work remains and let the user report, correct, or plan that work. The planning review shows proposed blocks and unresolved work before the user applies anything. Optional personalization suggests estimates from reported effort and uses recurring time choices to rank equally suitable placements. Scheduling feedback focuses on capacity, deadlines and available time.
 
 Weekly statistics describe scheduled time and calendar composition. Task completion remains an explicit lifecycle action.
 
