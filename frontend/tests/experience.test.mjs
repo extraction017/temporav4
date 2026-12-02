@@ -120,7 +120,8 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   assert.equal(preview.status(), 200);
   await review.getByRole('heading', { name: /New placements/ }).waitFor();
   await review.getByRole('heading', { name: /Moves/ }).waitFor();
-  await review.getByRole('region', { name: 'Planning capacity' }).getByText('Available for tasks').waitFor();
+  await review.getByRole('region', { name: 'Planning capacity' }).getByText('Available in this option').waitFor();
+  await review.getByText('Estimate assumes flexible blocks can move.').waitFor();
   await review.getByText('Deadline pressure').waitFor();
   await review.getByText(/at least .* more/).waitFor();
   await review.getByText('Urgent handoff uses part of the previous time in this proposal.').waitFor();
@@ -187,6 +188,27 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   const [undone] = await Promise.all([post('/undo'), undo.click()]);
   assert.equal(undone.status(), 200);
   assert.equal((await undone.json()).operation, 'optimize');
+  assert.equal((await task('Flexible review')).allocation.start, original);
+  assert.equal((await task('Urgent handoff')).allocation, null);
+
+  const note = await task('Quick note');
+  assert.equal((await page.request.post(`${origin}/api/tasks/${note.id}/cancel`, { data: {} })).status(), 200);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Flexible review', lane).waitFor();
+  await button('Plan').click();
+  await button('Generate plan', review).click();
+  const current = review.getByRole('radio', { name: 'Keep current calendar' });
+  await current.check();
+  await review.getByRole('heading', { name: /Left unresolved/ }).waitFor();
+  await button('Done', review).waitFor();
+  assert.equal(await button('Apply plan', review).count(), 0);
+  await page.locator('.event-proposed').first().waitFor({ state: 'hidden' });
+  await button('Preferences').click();
+  await button('Light', settings).click();
+  await button('Cancel', settings).click();
+  await page.locator('.App[data-theme="light"]').waitFor();
+  assert.equal(await current.isChecked(), true);
+  await button('Done', review).click();
   assert.equal((await task('Flexible review')).allocation.start, original);
   assert.equal((await task('Urgent handoff')).allocation, null);
   assert.deepEqual(errors, []);

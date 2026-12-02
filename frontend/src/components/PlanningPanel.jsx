@@ -171,8 +171,9 @@ function CapacitySummary({ capacity, risks }) {
   return (
     <section className="plan-capacity" aria-label="Planning capacity">
       <dl>
-        <div><dt>Available for tasks</dt><dd>{duration(capacity.free_minutes)}</dd></div>
-        <div><dt>Task demand</dt><dd>{duration(capacity.demand_minutes)}</dd></div>
+        <div><dt>Time if flexible blocks move</dt><dd>{duration(capacity.rearrangeable_minutes)}</dd></div>
+        <div><dt>Available in this option</dt><dd>{duration(capacity.free_minutes)}</dd></div>
+        <div><dt>Task demand in this option</dt><dd>{duration(capacity.demand_minutes)}</dd></div>
         <div><dt>Free after this plan</dt><dd>{duration(capacity.remaining_minutes)}</dd></div>
       </dl>
       {mostConstrained && <div className="deadline-risk">
@@ -180,6 +181,7 @@ function CapacitySummary({ capacity, risks }) {
         <p>{mostConstrained.headroom_minutes < 0
           ? `${affected} ${affected === 1 ? 'task needs' : 'tasks need'} ${mostConstrained.additional_minutes_lower_bound < 1 ? 'more time' : `at least ${minutesLabel(Math.floor(mostConstrained.additional_minutes_lower_bound))} more`} within ${formatWindow(mostConstrained.start, mostConstrained.end)}.`
           : `${duration(mostConstrained.headroom_minutes)} spare in the window ending ${formatTime(mostConstrained.end)}.`}</p>
+        <p>Estimate assumes flexible blocks can move.</p>
       </div>}
       <details>
         <summary>Capacity breakdown</summary>
@@ -188,6 +190,10 @@ function CapacitySummary({ capacity, risks }) {
           {capacity.sleep_minutes > 0 && <div><dt>Protected sleep</dt><dd>{duration(capacity.sleep_minutes)}</dd></div>}
           <div><dt>Fixed and repeating events</dt><dd>{duration(capacity.commitment_minutes)}</dd></div>
           <div><dt>Protected task time</dt><dd>{duration(capacity.protected_minutes)}</dd></div>
+          {capacity.retained_task_demand_minutes > 0 && <>
+            <div><dt>Unresolved work left on calendar</dt><dd>{duration(capacity.retained_task_demand_minutes)}</dd></div>
+            <div><dt>Availability used by those blocks</dt><dd>{duration(capacity.retained_minutes)}</dd></div>
+          </>}
           <div><dt>Rearrangeable scheduled time</dt><dd>{duration(capacity.flexible_minutes)}</dd></div>
           <div><dt>Free in gaps shorter than any task</dt><dd>{duration(capacity.fragmented_minutes)}</dd></div>
           {capacity.weeks.map(week => <div key={week.week_start}>
@@ -384,7 +390,8 @@ export default function PlanningPanel({
             <CapacitySummary capacity={preview.capacity} risks={proposal.deadline_risks} />
             {preview.search_budget_exhausted && preview.infeasible.length > 0 &&
               <p className="lane-empty">The planning search reached its limit. Other placements may still fit.</p>}
-            {preview.infeasible.length > 0 && <section className="plan-group infeasible-group"><h3>Could not schedule <span>{preview.infeasible.length}</span></h3>
+            {preview.infeasible.length > 0 && <section className="plan-group infeasible-group">
+              <h3>{preview.comparison_only ? 'Left unresolved' : 'Could not schedule'} <span>{preview.infeasible.length}</span></h3>
               <ul>{preview.infeasible.map(item => <li key={item.id}>
                 {item.task_id == null ? <strong>{item.title}</strong> : (
                   <button type="button" className="task-title" onClick={() => onEdit(item.task_id)}>{item.title}</button>
@@ -403,7 +410,9 @@ export default function PlanningPanel({
           <button type="button" className={preview ? 'quiet-button' : 'primary-button'} onClick={generate} disabled={generating || busy}>
             {generating ? 'Planning…' : preview ? 'Refresh' : 'Generate plan'}
           </button>
-          {preview && <button type="button" className="primary-button" disabled={!changes || busy} onClick={apply}>{busy ? 'Applying…' : 'Apply plan'}</button>}
+          {preview?.comparison_only
+            ? <button type="button" className="primary-button" onClick={onClose}>Done</button>
+            : preview && <button type="button" className="primary-button" disabled={!changes || busy} onClick={apply}>{busy ? 'Applying…' : 'Apply plan'}</button>}
         </footer>
       </>}
     </aside>}
