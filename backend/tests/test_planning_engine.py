@@ -104,13 +104,6 @@ def test_preview_apply_and_repeated_apply_are_stale_safe():
     assert repeated.status_code == 409
     assert repeated.get_json()["applied"] == 0
 
-    # The former slot became ineligible when work hours changed. Undo cannot
-    # restore it until those hours allow it again.
-    rejected_undo = client.post("/undo")
-    assert rejected_undo.status_code == 409
-    assert db.get_event_by_id(task["id"]) == updated
-    db.update_user_preferences({"availability": [[["09:00", "18:00"]]] * 7})
-
     undone = client.post("/undo")
     assert undone.status_code == 200
     assert undone.get_json()["operation"] == "optimize"
@@ -641,34 +634,6 @@ def test_spring_candidate_duration_uses_elapsed_time():
     assert (end.astimezone(timezone.utc) - start.astimezone(timezone.utc)) == timedelta(minutes=60)
 
 
-def test_candidate_scoring_uses_elapsed_deadline_slack_across_spring_gap():
-    from scheduling.core import score_candidate
-
-    preferences = {
-        "availability": [[["01:00", "07:00"]]] * 7,
-        "sleep_start": "20:00",
-        "sleep_end": "21:00",
-        "round_to_minutes": 15,
-    }
-    task = {
-        "duration": 60,
-        "priority": "medium",
-        "category": "Work",
-        "preferred_time": {"enabled": False},
-    }
-    start = datetime(2027, 3, 28, 1, 30)
-    end = datetime(2027, 3, 28, 3, 30)
-
-    near_score = score_candidate(
-        task, start, end, [], preferences, datetime(2027, 3, 28, 5, 45)
-    )
-    distant_score = score_candidate(
-        task, start, end, [], preferences, datetime(2027, 3, 28, 6, 45)
-    )
-
-    assert near_score - distant_score == 40
-
-
 def test_impossible_nonexistent_spring_window_returns_no_candidates():
     from scheduling.core import find_candidate_slots
 
@@ -1013,32 +978,6 @@ def test_offset_aware_repeated_hour_preserves_original_instant():
     )
     assert first.isoformat() == "2027-10-31T02:30:00+02:00"
     assert second.isoformat() == "2027-10-31T02:30:00+01:00"
-
-
-def test_initial_placement_has_no_stability_bonus_but_replanning_does():
-    from scheduling.core import score_candidate
-
-    preferences = {
-        "availability": [[["09:00", "18:00"]]] * 7,
-        "sleep_start": "23:00",
-        "sleep_end": "07:00",
-        "round_to_minutes": 15,
-    }
-    deadline = datetime(2027, 3, 29, 18)
-    start = datetime(2027, 3, 29, 9)
-    end = datetime(2027, 3, 29, 10)
-    new_task = {
-        "duration": 60,
-        "priority": "medium",
-        "category": "Work",
-        "preferred_time": {"enabled": False},
-    }
-    existing_task = {**new_task, "_existing_start": start.isoformat()}
-
-    new_score = score_candidate(new_task, start, end, [], preferences, deadline)
-    existing_score = score_candidate(existing_task, start, end, [], preferences, deadline)
-    assert existing_score > new_score
-    assert existing_score - new_score >= 500
 
 
 def test_daily_load_counts_midnight_overlap_only_on_its_day():

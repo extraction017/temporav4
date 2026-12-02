@@ -6,7 +6,7 @@ Tests conflict detection, locked events, work hour restrictions, scoring algorit
 import pytest
 from datetime import datetime, timedelta
 from scheduling.slot_finder import find_available_slot
-from scheduling.core import find_candidate_slots, score_candidate
+from scheduling.core import find_candidate_slots
 import sys
 import os
 
@@ -209,16 +209,13 @@ class TestSlotFinder:
 
         assert candidates[0][1] == start + timedelta(minutes=15)
 
-    def test_scores_penalize_heavier_days(self, default_preferences):
+    def test_local_placement_prefers_the_lighter_day(self, default_preferences):
         commitment = [{"start": "2026-01-13T09:00:00", "end": "2026-01-13T13:00:00"}]
-        busy = datetime(2026, 1, 13, 16)
-        light = busy + timedelta(days=1)
-        duration = timedelta(hours=1)
-        deadline = datetime(2026, 1, 14, 18)
-        busy_score = score_candidate({}, busy, busy + duration, commitment, default_preferences, deadline)
-        light_score = score_candidate({}, light, light + duration, commitment, default_preferences, deadline)
+        start = datetime(2026, 1, 13, 9)
+        deadline = datetime(2026, 1, 14, 17)
+        candidates = find_candidate_slots({"duration": 60}, commitment, default_preferences, start, deadline, start)
 
-        assert light_score > busy_score
+        assert candidates[0][1] == datetime(2026, 1, 14, 9)
 
     def test_preferred_time_improves_candidate_ranking(self, default_preferences):
         start = datetime(2026, 1, 13, 9)

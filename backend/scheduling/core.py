@@ -1,5 +1,4 @@
 from bisect import bisect_left, bisect_right
-from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 from typing import NamedTuple
 
@@ -64,13 +63,6 @@ def overlaps_sleep(start, end, preferences):
     return False
 
 
-def _bound(value):
-    if value is None:
-        return None, None
-    aware = resolve_local_datetime(value)
-    return aware.replace(tzinfo=None), aware.astimezone(timezone.utc)
-
-
 def task_time_bounds(earliest, deadline, *, now=None, horizon_end=None):
     first = max((_instant(value) for value in (earliest, now) if value not in (None, "")), default=None)
     last = min((_instant(value) for value in (deadline, horizon_end) if value not in (None, "")), default=None)
@@ -108,29 +100,24 @@ def _preferred_window(preferred):
         return None
 
 
-def preferred_time_score(slot_start, window):
+def matches_preferred_time(slot_start, window):
     if window is None:
-        return 0
+        return False
     preferred_start, preferred_end = window
     slot_time = slot_start.time()
     if preferred_start <= preferred_end:
-        return 30 if preferred_start <= slot_time < preferred_end else 0
-    return 30 if slot_time >= preferred_start or slot_time < preferred_end else 0
+        return preferred_start <= slot_time < preferred_end
+    return slot_time >= preferred_start or slot_time < preferred_end
 
 
 class ScheduleIntervals:
     def __init__(self, events):
         intervals = []
-        self.categories = Counter()
         self.invalid = False
         for event in events:
             start, end = event.get("start"), event.get("end")
             try:
-                local_start, first = _bound(start)
-                last = _instant(end)
-                if local_start is None:
-                    raise ValueError("Missing interval start")
-                self.categories[local_start.date(), event.get("category")] += 1
+                first, last = _instant(start), _instant(end)
                 if last <= first:
                     self.invalid = True
                 intervals.append((first, last))
@@ -153,7 +140,7 @@ class ScheduleIntervals:
         index = bisect_left(self.starts, end) - 1
         return self.invalid or (index >= 0 and self.max_ends[index] > start)
 
-    def buffer_score(self, start, end):
+    def has_spacing(self, start, end):
         before = bisect_right(self.ends, start) - 1
         after = bisect_left(self.starts, end)
         gaps = []
@@ -161,9 +148,7 @@ class ScheduleIntervals:
             gaps.append(start - self.ends[before])
         if after < len(self.starts):
             gaps.append(self.starts[after] - end)
-        if not gaps:
-            return 5
-        return -20 if min(gaps) < timedelta(minutes=15) else 10
+        return all(gap >= timedelta(minutes=15) for gap in gaps)
 
     def daily_load(self, day):
         if day not in self.loads:
@@ -180,54 +165,6 @@ def daily_load(events, day):
     return ScheduleIntervals(events).daily_load(day)
 
 
-def score_candidate(task, start, end, schedule, preferences, deadline):
-    return _score_candidate(
-        task, start, _instant(start), _instant(end), ScheduleIntervals(schedule),
-        _instant(deadline), _existing_slot(task), _preferred_window(task.get("preferred_time")),
-    )
-
-
-def _existing_slot(task):
-    try:
-        return _bound(task.get("_existing_start") or None)
-    except (TypeError, ValueError):
-        return None, None
-
-
-def _score_candidate(task, start, start_utc, end_utc, schedule, deadline, existing, window):
-    preferred = preferred_time_score(start, window)
-    slack_minutes = max(
-        0, int((deadline - start_utc).total_seconds() / 60)
-    )
-    urgency_score = (
-        140 if slack_minutes <= 4 * 60
-        else 100 if slack_minutes <= 24 * 60
-        else max(0, 60 - slack_minutes / (24 * 60))
-    )
-    priority_score = {"high": 40, "medium": 20, "low": 8}.get(
-        task.get("priority"), 20
-    )
-    load_score = max(0, 50 - schedule.daily_load(start.date()) / 12)
-    buffer_score = schedule.buffer_score(start_utc, end_utc)
-    category_score = 4 * schedule.categories[start.date(), task.get("category")]
-    current_start, current_start_utc = existing
-    stability_score = 0
-    if current_start:
-        stability_score = max(0, 20 - abs((start.date() - current_start.date()).days) * 5)
-        if start_utc == current_start_utc:
-            stability_score += 500
-
-    return (
-        preferred
-        + urgency_score
-        + priority_score
-        + load_score
-        + category_score
-        + buffer_score
-        + stability_score
-    )
-
-
 class Placement(NamedTuple):
     start: datetime
     end: datetime
@@ -236,7 +173,7 @@ class Placement(NamedTuple):
 
 
 def candidate_placements(task, schedule, availability, interval, earliest, deadline, now,
-                         horizon_end=None):
+                         horizon_end=None, *, diagnostics=None):
     try:
         lower_bound, deadline_utc = task_time_bounds(
             earliest, deadline, now=now or schedule_now(preserve_instant=True), horizon_end=horizon_end,
@@ -275,7 +212,8 @@ def candidate_placements(task, schedule, availability, interval, earliest, deadl
                             resolve_local_datetime(cursor)
                             resolve_local_datetime(slot_end)
                     except ValueError:
-                        pass
+                        if diagnostics is not None:
+                            diagnostics.add("ambiguous_endpoint")
                     else:
                         candidates.append(Placement(cursor, slot_end, start_utc, end_utc))
                     start_utc += step
@@ -294,14 +232,11 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
         task, schedule, WeeklyAvailability(preferences), preferences.get("round_to_minutes", 15),
         earliest, deadline, now, horizon_end,
     )
-    if not placements:
-        return []
-    _, latest = task_time_bounds(None, deadline, horizon_end=horizon_end)
-    existing = _existing_slot(task)
     window = _preferred_window(task.get("preferred_time"))
     candidates = [
-        (_score_candidate(task, start, first, last, schedule, latest, existing, window), start, end, first)
+        ((matches_preferred_time(start, window), schedule.has_spacing(first, last), -schedule.daily_load(start.date())),
+         start, end)
         for start, end, first, last in placements
     ]
-    candidates.sort(key=lambda candidate: (-candidate[0], candidate[3]))
-    return [(score, start, end) for score, start, end, _ in candidates]
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    return candidates

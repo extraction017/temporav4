@@ -1,16 +1,19 @@
 """Time the preview route using deterministic schedules in disposable databases."""
 
 import argparse
+import cProfile
 from datetime import datetime, timedelta
 from functools import partial
 import hashlib
 import json
 import os
 from pathlib import Path
+from pstats import Stats
 from statistics import median
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
+import tracemalloc
 from unittest.mock import patch
 
 os.environ["TEMPORA_TESTING"] = "1"
@@ -91,10 +94,37 @@ def seed_off_grid():
         )
 
 
+def seed_broad():
+    db.update_user_preferences({
+        "availability": [[["07:00", "23:00"]]] * 7, "round_to_minutes": 5,
+    })
+    with db.get_connection() as conn:
+        for index in range(120):
+            duration = (30, 45, 55, 60)[index % 4]
+            task = conn.execute(
+                "INSERT INTO tasks (title, duration, priority) VALUES (?, ?, ?)",
+                (f"Broad task {index}", duration, ("high", "medium", "low")[index % 3]),
+            ).lastrowid
+            if index < 40:
+                date, slot = divmod(index, 2)
+                start = NOW.replace(hour=9 + 4 * slot) + timedelta(days=date)
+                conn.execute(
+                    "INSERT INTO events (title, type, priority, start_time, end_time, task_id) "
+                    "VALUES (?, 'floating', 'medium', ?, ?, ?)",
+                    (f"Broad task {index}", start.isoformat(),
+                     (start + timedelta(minutes=duration)).isoformat(), task),
+                )
+        conn.execute(
+            "INSERT INTO tasks (title, priority, duration, earliest_start, deadline) "
+            "VALUES ('Urgent overlap', 'high', 30, '2027-01-11T09:00', '2027-01-11T09:30')"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--weekday-defaults", action="store_true", help="Use the current first-user availability")
+    parser.add_argument("--profile-broad", action="store_true", help="Profile a separate broad preview after timing")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -109,6 +139,8 @@ def main():
         ("Move trade-off, primary only", seed_tradeoff, 14, False),
         ("Move trade-off, with alternative", seed_tradeoff, 14, True),
         ("168 commitments, 125 tasks", partial(seed, 168, 125), 30, True),
+        ("Broad 30 days, primary only", seed_broad, 30, False),
+        ("Broad 30 days, with alternative", seed_broad, 30, True),
     ]
     for label, seed_case, horizon, alternatives in cases:
         with TemporaryDirectory() as directory:
@@ -139,6 +171,22 @@ def main():
                             option.pop("plan_id")
                         payload = json.dumps(result, sort_keys=True).encode()
                         fingerprints.add(hashlib.sha256(payload).hexdigest()[:16])
+                    if args.profile_broad and seed_case is seed_broad and alternatives:
+                        with cProfile.Profile() as profile:
+                            response = client.post("/planning/preview", json={"horizon_days": horizon})
+                        response.get_json()
+                        Stats(profile).sort_stats("cumulative").print_stats(
+                            "candidate_placements|prepare_options|deadline_capacity|optimizer.py.*optimize"
+                        )
+                        tracemalloc.start()
+                        try:
+                            response = client.post("/planning/preview", json={"horizon_days": horizon})
+                            if response.status_code != 200:
+                                raise RuntimeError(response.get_data(as_text=True))
+                            print(f"Broad preview peak traced memory: {tracemalloc.get_traced_memory()[1] / 2**20:.1f} MiB",
+                                  flush=True)
+                        finally:
+                            tracemalloc.stop()
                 if len(fingerprints) != 1:
                     raise RuntimeError("The same schedule produced different previews")
                 fingerprint = fingerprints.pop()

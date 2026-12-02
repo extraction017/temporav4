@@ -42,6 +42,9 @@ class PlanningCapacity:
         return [(max(first, start), min(last, end)) for first, last in self.free
                 if last > start and first < end] if start < end else []
 
+    def has_availability(self, start, end):
+        return any(first < end and start < last for _, _, windows in self.days for first, last in windows)
+
     def minutes_between(self, start, end):
         def seconds_before(time):
             index = bisect_right(self.starts, time) - 1
@@ -52,8 +55,9 @@ class PlanningCapacity:
 
         return (seconds_before(end) - seconds_before(start)) / 60
 
-    def summarize(self, flexible, shortest_duration, placements=()):
+    def summarize(self, flexible, shortest_duration, placements=(), retained=()):
         flexible_intervals = ScheduleIntervals(flexible).occupied
+        retained_intervals = ScheduleIntervals(retained).occupied
         proposed = merge_intervals((p.start_utc, p.end_utc) for p in placements)
         daily = []
         weeks = defaultdict(list)
@@ -61,16 +65,20 @@ class PlanningCapacity:
             if not self.valid:
                 break
             after_fixed = subtract_intervals(windows, self.fixed)
-            free = subtract_intervals(after_fixed, self.occupied)
+            rearrangeable = subtract_intervals(after_fixed, self.occupied)
+            free = subtract_intervals(rearrangeable, retained_intervals)
             after_flexible = subtract_intervals(free, flexible_intervals)
             available_minutes = interval_minutes(windows)
             after_fixed_minutes = interval_minutes(after_fixed)
+            rearrangeable_minutes = interval_minutes(rearrangeable)
             free_minutes = interval_minutes(free)
             row = {
                 "configured_minutes": interval_minutes(configured),
                 "sleep_minutes": interval_minutes(configured) - available_minutes,
                 "commitment_minutes": available_minutes - after_fixed_minutes,
-                "protected_minutes": after_fixed_minutes - free_minutes,
+                "protected_minutes": after_fixed_minutes - rearrangeable_minutes,
+                "rearrangeable_minutes": rearrangeable_minutes,
+                "retained_minutes": rearrangeable_minutes - free_minutes,
                 "free_minutes": free_minutes,
                 "flexible_minutes": free_minutes - interval_minutes(after_flexible),
                 "remaining_minutes": interval_minutes(subtract_intervals(free, proposed)),

@@ -69,7 +69,7 @@ def _task_row(conn, task_id):
 
 
 def _allocation_bounds(task, start, end, preferences, events, now=None, check_now=True,
-                       *, horizon_end=None, automatic=False):
+                       *, horizon_end=None, automatic=False, restoring=False):
     if task.get("status", "open") != "open":
         raise ValueError("Only open tasks can have an allocation")
     start_aware, start_wall = allocation_endpoint(start)
@@ -93,7 +93,7 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
         raise ValueError("Allocation ends beyond the planning horizon")
     if automatic and ceil_to_interval(start_wall, preferences["round_to_minutes"]) != start_wall:
         raise ValueError("Allocation must start on the scheduling interval")
-    if not within_availability(start_utc, end_utc, preferences):
+    if not restoring and not within_availability(start_utc, end_utc, preferences):
         raise ValueError("Allocation is outside scheduling availability")
     if overlaps_events(start_utc, end_utc, events):
         raise EventConflictError("Time slot is occupied")
@@ -185,7 +185,6 @@ def restore_task_operation(conn, changes, fact_ids):
         for row in conn.execute("SELECT id, start_time, end_time FROM events")
         if row["id"] not in replaced_ids
     ]
-    preferences = db.get_user_preferences()
     for before, _ in pairs:
         allocation = before["allocation"]
         if allocation:
@@ -199,7 +198,7 @@ def restore_task_operation(conn, changes, fact_ids):
                 }, partial=True)
             _allocation_bounds(
                 task or allocation, allocation["start_time"], allocation["end_time"],
-                preferences, events, check_now=False,
+                None, events, check_now=False, restoring=True,
             )
             events.append({"start": allocation["start_time"], "end": allocation["end_time"]})
 

@@ -140,12 +140,20 @@ def _planning_inputs(events, preferences, now, horizon_end):
 
     capacity = PlanningCapacity(preferences, anchors, now, horizon_end)
     occupied = ScheduleIntervals(anchors)
+    geometry = {}
     for item in tasks:
         task = item.task
-        item.placements = candidate_placements(
-            task, occupied, capacity.availability, preferences["round_to_minutes"],
-            task.get("earliest_start") or now, task.get("deadline"), now, horizon_end,
-        )
+        if item.earliest is not None:
+            latest = min(item.deadline or horizon_end, horizon_end)
+            key = (item.duration, item.earliest, latest)
+            if key not in geometry:
+                excluded = set()
+                placements = candidate_placements(
+                    {"duration": item.duration}, occupied, capacity.availability,
+                    preferences["round_to_minutes"], item.earliest, latest, now, diagnostics=excluded,
+                )
+                geometry[key] = (tuple(placements), bool(excluded))
+            item.placements, item.ambiguous_endpoint = geometry[key]
         old = item.old
         if old and old.end_utc <= horizon_end and old not in item.placements:
             # Previously accepted manual allocations can be off-grid.
@@ -157,11 +165,11 @@ def _planning_inputs(events, preferences, now, horizon_end):
             except ValueError:
                 continue
             if not occupied.overlaps(old.start_utc, old.end_utc):
-                item.placements.insert(0, old)
-    return tasks, anchors, capacity
+                item.placements = (old, *item.placements)
+    return tasks, capacity
 
 
-def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existing_kept, held):
+def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existing_kept, held, comparison_only):
     latest = min(item.deadline or horizon_end, horizon_end)
     windows = capacity.free_between(item.earliest, latest) if item.earliest is not None else []
     free = interval_minutes(windows)
@@ -172,14 +180,20 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
         code, reason = "invalid_requirements", "Check the task's start time, deadline or duration."
     elif item.earliest >= latest:
         code, reason = "time_bounds", "No time remains between the earliest start and the deadline or planning limit."
+    elif not item.options and not free and not capacity.has_availability(item.earliest, latest):
+        code, reason = "outside_availability", "Weekly availability and protected sleep leave no time in this task's window."
     elif not item.options and free < item.duration:
         code, reason = "insufficient_time", f"Only {int(free)} full minutes free in the task's time window."
     elif not item.options and longest < item.duration:
         code, reason = "fragmented", f"No uninterrupted {item.duration}-minute block in the task's time window."
+    elif not item.options and item.ambiguous_endpoint:
+        code, reason = "ambiguous_endpoint", "A repeated local hour makes the start or end ambiguous."
     elif not item.options:
-        code, reason = "start_grid", "No valid grid start fits this task's time window."
+        code, reason = "start_grid", "No start on the scheduling interval fits this task's time window."
     elif held:
         code, reason = "kept_time_conflict", f"{held} keeps its existing time in this option."
+    elif comparison_only:
+        code, reason = "unchanged_calendar", "This option leaves the task at its current status."
     elif item.task["id"] in short_tasks:
         code, reason = "deadline_capacity", "Work competing for this time window exceeds its available capacity."
     elif exhausted:
@@ -194,8 +208,8 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
     }
 
 
-def _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preferences, now, horizon_end,
-                  *, pinned=False):
+def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
+                  *, pinned=False, comparison_only=False):
     now_utc = _schedule_instant(now)
     short_tasks = {
         task_id for risk in risks if risk["additional_minutes_lower_bound"] > 0
@@ -206,7 +220,7 @@ def _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preference
         (item.task["title"], item.retained_mask) for item in tasks if item.can_keep
         and (option := chosen.get(item.task["id"])) and option.placement == item.old
     ] if pinned else []
-    scheduled_minutes = movement_seconds = kept = deadlines = high_deadlines = 0
+    scheduled_minutes = movement_seconds = kept = deadlines = high_deadlines = retained_demand = 0
     preference_count = preference_matches = 0
     for item in tasks:
         task = item.task
@@ -215,9 +229,12 @@ def _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preference
             existing_kept = bool(item.old and item.old.end_utc > now_utc)
             if existing_kept:
                 retained.append(task)
+                retained_demand += item.duration
             held = next((title for title, mask in pinned_times
                          if item.options and all(option.mask & mask for option in item.options)), None)
-            failures.append(_explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existing_kept, held))
+            failures.append(_explain_failure(
+                item, capacity, horizon_end, short_tasks, exhausted, existing_kept, held, comparison_only,
+            ))
             continue
         placement = selected.placement
         scheduled_minutes += item.duration
@@ -259,22 +276,23 @@ def _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preference
             "code": code, "reason": reason,
         })
 
-    if retained:
-        capacity = PlanningCapacity(preferences, [*anchors, *retained], now, horizon_end)
-    durations = [item.duration for item in tasks]
+    retained_ids = {task["id"] for task in retained}
+    demand = [item for item in tasks if item.task["id"] not in retained_ids]
+    durations = [item.duration for item in demand]
     # Longer tasks cannot use even a gap spanning the complete horizon.
     max_duration = int((horizon_end - now_utc).total_seconds() // 60) + 1
     summary = capacity.summarize(
         flexible, timedelta(minutes=min(min(durations, default=0), max_duration)),
-        (option.placement for option in chosen.values()),
+        (option.placement for option in chosen.values()), retained,
     )
     summary["demand_minutes"] = sum(durations)
+    summary["retained_task_demand_minutes"] = retained_demand
     summary["deadline_demand_minutes"] = sum(
-        item.duration for item in tasks if item.deadline is not None and item.deadline <= horizon_end
+        item.duration for item in demand if item.deadline is not None and item.deadline <= horizon_end
     )
     return {
         "moves": moves, "new_allocations": allocations, "infeasible": failures,
-        "capacity": summary, "search_budget_exhausted": exhausted,
+        "capacity": summary, "search_budget_exhausted": exhausted, "comparison_only": comparison_only,
         "metrics": {
             "scheduled_tasks": len(chosen), "unscheduled_tasks": len(failures),
             "scheduled_minutes": scheduled_minutes, "deadlines_met": deadlines,
@@ -288,27 +306,39 @@ def _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preference
 def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
-    tasks, anchors, capacity = _planning_inputs(events, preferences, now, horizon_end)
+    tasks, capacity = _planning_inputs(events, preferences, now, horizon_end)
     prepare_options(tasks, horizon_end)
     risks = deadline_capacity(tasks, capacity, horizon_end)
     chosen, exhausted = optimize(tasks, limit=search_limit)
-    result = _plan_details(tasks, anchors, capacity, risks, chosen, exhausted, preferences, now, horizon_end)
+    result = _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end)
     alternatives = []
-    if include_alternatives and any(move["code"] == "previous_time_used" for move in result["moves"]):
-        pinned = [
-            replace(item, options=[option for option in item.options if option.placement == item.old])
-            if item.can_keep else item
-            for item in tasks
-        ]
-        other, limited = optimize(pinned, limit=search_limit // 2)
-        if other.keys() != chosen.keys():
-            alternative = _plan_details(
-                tasks, anchors, capacity, risks, other, limited, preferences, now, horizon_end, pinned=True,
-            )
-            if (alternative["moves"] or alternative["new_allocations"]) and (
-                alternative["metrics"]["changed_allocations"] < result["metrics"]["changed_allocations"]
+    if include_alternatives and result["moves"]:
+        has_valid_move = any(item.can_keep and (option := chosen.get(item.task["id"]))
+                             and option.placement != item.old for item in tasks)
+        if has_valid_move:
+            pinned = [
+                replace(item, options=[option for option in item.options if option.placement == item.old])
+                if item.can_keep else item for item in tasks
+            ]
+            other, limited = optimize(pinned, limit=search_limit // 2)
+            if other.keys() != chosen.keys() and any(
+                item.task["id"] in other and other[item.task["id"]].placement != item.old for item in tasks
             ):
-                alternatives.append({**alternative, "label": "Fewer moves"})
+                alternative = _plan_details(tasks, capacity, risks, other, limited, now, horizon_end, pinned=True)
+                if alternative["metrics"]["changed_allocations"] < result["metrics"]["changed_allocations"]:
+                    alternatives.append({**alternative, "label": "Fewer moves"})
+        if not alternatives:
+            current = {
+                item.task["id"]: next(option for option in item.options if option.placement == item.old)
+                for item in tasks if item.can_keep
+                and not any(item.retained_mask & other.retained_mask for other in tasks if other is not item)
+            }
+            if current.keys() != chosen.keys():
+                alternative = _plan_details(
+                    tasks, capacity, risks, current, False, now, horizon_end,
+                    pinned=True, comparison_only=True,
+                )
+                alternatives.append({**alternative, "label": "Keep current calendar"})
     return {
         **result, "label": "Prioritize task fit", "alternatives": alternatives,
         "task_count": len(tasks), "horizon_days": horizon_days,

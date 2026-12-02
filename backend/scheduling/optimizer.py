@@ -1,9 +1,12 @@
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
+from operator import attrgetter
 from typing import NamedTuple
 
-from scheduling.core import Placement, _preferred_window, preferred_time_score
+from scheduling.core import Placement, _preferred_window, matches_preferred_time
+from utils.datetime_utils import get_schedule_timezone
 
 
 SEARCH_LIMIT = 20_000
@@ -11,15 +14,15 @@ PRIORITY = {"high": 0, "medium": 1, "low": 2}
 
 
 class Score(NamedTuple):
+    due_days: int = 0
+    tasks: int = 0
     high: int = 0
     medium: int = 0
-    low: int = 0
-    high_deadline: int = 0
-    medium_deadline: int = 0
-    low_deadline: int = 0
     day_changes: int = 0
     moves: int = 0
     movement_seconds: float = 0
+    deadline_rank: int = 0
+    minutes: int = 0
     preferred: int = 0
 
 
@@ -45,10 +48,12 @@ class TaskOptions:
     earliest: datetime | None
     deadline: datetime | None
     duration: int
-    placements: list[Placement] = field(default_factory=list)
+    placements: tuple[Placement, ...] = ()
     options: list[Option] = field(default_factory=list)
     can_keep: bool = False
     retained_mask: int = 0
+    ambiguous_endpoint: bool = False
+    chronological: bool = False
 
 
 def _add(left, right):
@@ -60,30 +65,52 @@ def _coordinates(placement, points):
 
 
 def prepare_options(tasks, horizon_end):
+    shapes = {id(item.placements): item.placements for item in tasks}
     endpoints = sorted({
-        instant for task in tasks for placement in chain(task.placements, (task.old,))
+        instant for placement in chain(chain.from_iterable(shapes.values()), (item.old for item in tasks))
         if placement for instant in (placement.start_utc, placement.end_utc)
     })
     points = {instant: index for index, instant in enumerate(endpoints)}
     deadlines = sorted({task.deadline for task in tasks if task.deadline and task.deadline <= horizon_end})
     deadline_points = {deadline: len(deadlines) - index for index, deadline in enumerate(deadlines)}
+    zone = get_schedule_timezone()
+    dates = sorted({deadline.astimezone(zone).date() for deadline in deadlines})
+    # Each day has two carry-free counters, for high-priority and total due work.
+    width = max(1, len(tasks).bit_length())
+    day_shifts = {day: 2 * width * (len(dates) - index - 1) for index, day in enumerate(dates)}
+    shared = {}
     for item in tasks:
-        priority = PRIORITY[item.task["priority"]]
-        coverage = tuple(int(index == priority) for index in range(3))
-        priority_deadlines = tuple(flag * deadline_points.get(item.deadline, 0) for flag in coverage)
+        priority = item.task["priority"]
+        high = int(priority == "high")
+        rank = deadline_points.get(item.deadline, 0)
+        due_days = ((high << width) + 1) << day_shifts[item.deadline.astimezone(zone).date()] if rank else 0
+        base = Score(due_days, 1, high, int(priority == "medium"), deadline_rank=rank, minutes=item.duration)
+        preferred = base._replace(preferred=1)
         window = _preferred_window(item.task.get("preferred_time"))
+        item.chronological = item.old is None and window is None
+        key = (id(item.placements), base, window)
+        if item.old is None and key in shared:
+            item.options = shared[key]
+            item.placements = ()
+            continue
         options = []
         for placement in item.placements:
             move = item.old is not None and placement != item.old
-            days = abs((placement.start.date() - item.old.start.date()).days) if move else 0
-            distance = abs((placement.start_utc - item.old.start_utc).total_seconds()) if move else 0
-            preferred = bool(preferred_time_score(placement.start, window))
-            score = Score(*coverage, *priority_deadlines, -days, -int(move), -distance, int(preferred))
+            score = preferred if window and matches_preferred_time(placement.start, window) else base
+            if move:
+                score = Score(
+                    due_days, 1, high, base.medium, -int(placement.start.date() != item.old.start.date()), -1,
+                    -abs((placement.start_utc - item.old.start_utc).total_seconds()),
+                    rank, item.duration, score.preferred,
+                )
             options.append(Option(placement, score, *_coordinates(placement, points)))
-        options.sort(key=lambda option: option.score, reverse=True)
+        if item.old or window:
+            options.sort(key=lambda option: option.score, reverse=True)
         item.options = options
+        if item.old is None:
+            shared[key] = options
         item.can_keep = item.old is not None and item.old in item.placements
-        item.placements.clear()
+        item.placements = ()
         if item.old:
             offset, length = _coordinates(item.old, points)
             item.retained_mask = ((1 << length) - 1) << offset
@@ -93,15 +120,37 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     """Find a feasible incumbent, then improve it within a deterministic evaluation budget."""
     scarce_first = sorted(tasks, key=lambda item: (len(item.options), PRIORITY[item.task["priority"]]))
     priority_first = sorted(scarce_first, key=lambda item: PRIORITY[item.task["priority"]])
+    due_first = sorted(scarce_first, key=lambda item: -item.options[0].score.due_days if item.options else 0)
     existing_first = sorted(scarce_first, key=lambda item: item.old is None)
+    held = [item for item in existing_first if item.retained_mask]
+    reserved = {}
+    reservation_mask = 0
+    blockers = set()
+    for item in due_first:
+        if item.old or len(item.options) != 1 or not item.options[0].score.due_days:
+            continue
+        mask = item.options[0].mask
+        if mask & reservation_mask:
+            continue
+        covering = [other for other in held if other.retained_mask & mask]
+        if covering and all(other.can_keep and len(other.options) > 1 for other in covering):
+            reserved[item.task["id"]] = mask
+            reservation_mask |= mask
+            blockers.update(other.task["id"] for other in covering)
+    # Let flexible blockers try another time before committing the only available slot.
+    due_first.sort(key=lambda item: item.task["id"] not in blockers)
+    option_offset = attrgetter("offset")
 
     best = {}
     best_score = ZERO
     remaining = limit
     seen_orders = set()
-    # Give priority-first the largest seed share and leave at least a quarter for search.
-    for ordered, quota in ((priority_first, limit // 2), (scarce_first, limit // 8), (existing_first, limit // 8)):
-        order = tuple(item.task["id"] for item in ordered)
+    # Leave at least a quarter of the budget for revisiting seed decisions.
+    for ordered, quota, reservations in (
+        (due_first, limit // 2, reservation_mask), (priority_first, limit // 8, 0),
+        (scarce_first, limit // 16, 0), (existing_first, limit // 16, 0),
+    ):
+        order = (reservations, tuple(item.task["id"] for item in ordered))
         if order in seen_orders:
             continue
         seen_orders.add(order)
@@ -115,16 +164,24 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
             if not quota:
                 break
             unavailable = occupied | suffix[index + 1]
+            if reservations:
+                unavailable |= reservations ^ reserved.get(item.task["id"], 0)
             accepted = False
-            for option in item.options:
-                if not quota:
-                    break
+            cursor = 0
+            while quota and cursor < len(item.options):
+                option = item.options[cursor]
                 quota -= 1
                 remaining -= 1
-                if option.mask & unavailable:
+                mask = option.mask
+                if blocked := mask & unavailable:
+                    cursor += 1
+                    if item.chronological:
+                        # Every later equal-length interval starting before this conflict also covers it.
+                        cursor = bisect_right(item.options, blocked.bit_length() - 1,
+                                              lo=cursor, key=option_offset)
                     continue
                 selected[item.task["id"]] = option
-                occupied |= option.mask
+                occupied |= mask
                 score = _add(score, option.score)
                 accepted = True
                 break
@@ -137,7 +194,10 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     bounds = [ZERO] * (len(ordered) + 1)
     for index in range(len(ordered) - 1, -1, -1):
         options = ordered[index].options
-        upper = Score(*options[0].score[:6], preferred=max(option.score.preferred for option in options)) if options else ZERO
+        upper = options[0].score._replace(
+            day_changes=0, moves=0, movement_seconds=0,
+            preferred=max(option.score.preferred for option in options),
+        ) if options else ZERO
         bounds[index] = _add(bounds[index + 1], upper)
     selected = {}
     stack = []
