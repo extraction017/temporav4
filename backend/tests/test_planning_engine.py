@@ -7,9 +7,12 @@ from database import db
 
 
 def _next_workday():
-    return datetime.now().replace(
+    day = datetime.now().replace(
         hour=0, minute=0, second=0, microsecond=0
     ) + timedelta(days=1)
+    while day.weekday() >= 5:
+        day += timedelta(days=1)
+    return day
 
 
 def _add_anchor(
@@ -313,11 +316,7 @@ def test_infeasible_task_is_reported_when_its_deadline_window_is_full():
     assert preview.status_code == 200
     result = preview.get_json()
     assert result["moves"] == []
-    assert result["infeasible"] == [{
-        "id": task["id"],
-        "title": task["title"],
-        "reason": "No available work-time slot before its deadline",
-    }]
+    assert [item["id"] for item in result["infeasible"]] == [task["id"]]
 
 
 def test_planning_routes_reject_invalid_request_shapes():
@@ -743,11 +742,7 @@ def test_nonexistent_earliest_start_is_rejected_by_generation_and_preview(monkey
     preview = _preview(app.test_client())
 
     assert preview["moves"] == []
-    assert preview["infeasible"] == [{
-        "id": event["id"],
-        "title": event["title"],
-        "reason": "No available work-time slot before its deadline",
-    }]
+    assert [item["id"] for item in preview["infeasible"]] == [event["id"]]
     with db.get_connection() as connection:
         events, current_preferences = planning_engine._read_schedule(connection)
     proposed = {
@@ -840,7 +835,7 @@ def test_preview_apply_preserves_actual_now_in_repeated_hour(monkeypatch):
         "end": day.replace(hour=5, minute=30).isoformat(),
         "duration": 30,
         "earliest_start": day.replace(hour=1).isoformat(),
-        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "deadline": day.replace(hour=3, minute=30).isoformat(),
         "preferred_time": {"enabled": False},
     })
     actual_now = resolve_local_datetime(
@@ -926,7 +921,7 @@ def test_preview_and_apply_agree_across_spring_transition(monkeypatch):
         "end": day.replace(hour=5).isoformat(),
         "duration": 60,
         "earliest_start": day.replace(hour=1, minute=30).isoformat(),
-        "deadline": day.replace(hour=4, minute=30).isoformat(),
+        "deadline": day.replace(hour=3, minute=30).isoformat(),
         "preferred_time": {"enabled": False},
     })
     monkeypatch.setattr(

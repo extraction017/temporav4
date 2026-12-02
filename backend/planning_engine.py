@@ -6,12 +6,12 @@ from database import EventConflictError, db
 from utils.datetime_utils import (
     allocation_endpoint,
     get_schedule_timezone,
-    parse_datetime,
     resolve_local_datetime,
     schedule_now,
 )
 from scheduling.capacity import PlanningCapacity
-from scheduling.core import find_candidate_slots
+from scheduling.core import Placement, ScheduleIntervals, candidate_placements
+from scheduling.optimizer import TaskOptions, optimize, prepare_options
 from task_service import _allocation_bounds, record_task_fact, record_task_operation, task_state
 
 
@@ -80,12 +80,13 @@ def _move_signature(moves):
     return [{field: move[field] for field in fields} for move in moves]
 
 
-def _preview_id(snapshot_id, moves, new_allocations=None):
+def _preview_id(snapshot_id, moves, new_allocations, horizon_end):
     preview = json.dumps(
         {
             "snapshot_id": snapshot_id,
             "moves": _move_signature(moves),
             "new_allocations": new_allocations or [],
+            "horizon_end": horizon_end,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -110,149 +111,122 @@ def _allocation_timestamp(value):
 
 
 
-def _candidate_slots(task, schedule, preferences, horizon_end, now):
-    earliest = task.get("earliest_start") or task.get("start") or now
-    deadline = task.get("deadline") or horizon_end
-    return find_candidate_slots(
-        task,
-        schedule,
-        preferences,
-        earliest,
-        deadline,
-        now,
-        horizon_end,
-    )
+def _planning_inputs(events, preferences, now, horizon_end):
+    now_utc = _schedule_instant(now)
+    anchors = []
+    tasks = []
+    for event in events:
+        old = None
+        if not event.get("_unscheduled"):
+            try:
+                first, start = _allocation_timestamp(event["start"])
+                last, end = _allocation_timestamp(event["end"])
+                if last <= first:
+                    raise ValueError("Invalid persisted interval")
+                old = Placement(start, end, first, last)
+            except (TypeError, ValueError):
+                anchors.append(event)
+                continue
+        if (
+            event["type"] != "floating" or event.get("locked")
+            or event.get("task_status", "open") != "open"
+            or old and (old.start_utc <= now_utc < old.end_utc or old.start_utc >= horizon_end)
+        ):
+            anchors.append(event)
+            continue
+        try:
+            earliest = _schedule_instant(event["earliest_start"]) if event.get("earliest_start") else now_utc
+            deadline = _schedule_instant(event["deadline"]) if event.get("deadline") else None
+        except ValueError:
+            earliest, deadline = now_utc, None
+        if earliest >= horizon_end and not old:
+            continue
+        tasks.append(TaskOptions(event, old, deadline, []))
 
-
-def _move_reason(task, score, now):
-    deadline = task.get("deadline")
-    if deadline and (
-        _schedule_instant(deadline) - _schedule_instant(now)
-    ).total_seconds() <= 24 * 60 * 60:
-        return "Moved to protect an urgent deadline"
-    if score >= 180:
-        return "Placed in a protected, low-load work window"
-    return "Moved to reduce conflicts and balance workload"
-
-
-def _build_plan(events, preferences, horizon_days, now):
-    now_wall = (
-        now.astimezone(get_schedule_timezone()).replace(tzinfo=None)
-        if now.tzinfo is not None else now
-    )
-    horizon_end = now_wall + timedelta(days=horizon_days)
-    anchors = [
-        event for event in events
-        if (event["type"] != "floating" or event.get("locked")
-            or event.get("task_status", "open") != "open")
-        and (parse_datetime(event.get("end")) or now_wall) >= now_wall
-    ]
-    tasks = [
-        dict(event) for event in events
-        if event["type"] == "floating" and not event.get("locked")
-        and event.get("task_status", "open") == "open"
-    ]
-
-    priority_grace = {"high": 48 * 60, "medium": 24 * 60, "low": 12 * 60}
-
-    def effective_deadline(task):
-        deadline = parse_datetime(task.get("deadline")) or horizon_end
-        grace = priority_grace.get(task.get("priority"), 24 * 60)
-        return deadline - timedelta(minutes=grace)
-
-    tasks.sort(key=lambda task: (
-        effective_deadline(task),
-        parse_datetime(task.get("deadline")) or horizon_end,
-        str(task["id"]),
-    ))
-
-    retained = set()
-    while True:
-        moves, allocations, failures = _simulate_plan(
-            tasks, anchors, retained, preferences, horizon_end, now
+    capacity = PlanningCapacity(preferences, anchors, now, horizon_end)
+    occupied = ScheduleIntervals(anchors)
+    for item in tasks:
+        task = item.task
+        item.options = candidate_placements(
+            task, occupied, capacity.availability, preferences["round_to_minutes"],
+            task.get("earliest_start") or now, task.get("deadline"), now, horizon_end,
         )
-        newly_retained = {
-            task["id"] for task in failures
-            if not task.get("_unscheduled") and _schedule_instant(task["end"]) > _schedule_instant(now)
-        } - retained
-        if not newly_retained:
-            break
-        retained.update(newly_retained)
+        old = item.old
+        if old and old.end_utc <= horizon_end and old not in item.options:
+            # Previously accepted manual allocations can be off-grid.
+            try:
+                _allocation_bounds(
+                    {**task, "duration": task.get("duration") or _minutes(old.start_utc, old.end_utc)},
+                    old.start, old.end, preferences, (), now,
+                )
+            except ValueError:
+                continue
+            if not occupied.overlaps(old.start_utc, old.end_utc):
+                item.options.insert(0, old)
+    return tasks, anchors, capacity
 
-    protected = [*anchors, *(task for task in tasks if task["id"] in retained)]
-    capacity = PlanningCapacity(preferences, protected, now, horizon_end)
-    demand = [task["duration"] for task in tasks if task.get("duration")]
+
+def _build_plan(events, preferences, horizon_days, now, search_limit=None):
+    local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
+    horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
+    tasks, anchors, capacity = _planning_inputs(events, preferences, now, horizon_end)
+    prepare_options(tasks, horizon_end)
+    chosen, exhausted = optimize(tasks) if search_limit is None else optimize(tasks, limit=search_limit)
+    moves, allocations, failures = [], [], []
+    for item in tasks:
+        task = item.task
+        selected = chosen.get(task["id"])
+        if selected is None:
+            failures.append({
+                "id": task["id"], "task_id": task.get("task_id"), "title": task["title"],
+                "reason": (
+                    "No uninterrupted window fits this task within its scheduling bounds"
+                    if not item.options else "The planner found no placement in this plan"
+                ),
+            })
+            continue
+        placement = selected.placement
+        details = {
+            "title": task["title"], "new_start": placement.start.isoformat(),
+            "new_end": placement.end.isoformat(),
+        }
+        if task.get("_unscheduled"):
+            allocations.append({
+                **details, "task_id": task["task_id"],
+                "reason": "Fits within availability and the task?s time constraints",
+            })
+        elif placement != item.old:
+            moves.append({
+                **details, "id": task["id"], "old_start": task["start"], "old_end": task["end"],
+                "reason": (
+                    "The existing time conflicts with current scheduling constraints"
+                    if all(option.placement != item.old for option in item.options)
+                    else "Moved to accommodate the selected schedule"
+                ),
+            })
+
+    retained = [
+        item.task for item in tasks
+        if item.old and item.task["id"] not in chosen and item.old.end_utc > _schedule_instant(now)
+    ]
+    if retained:
+        capacity = PlanningCapacity(preferences, [*anchors, *retained], now, horizon_end)
+    demand = [item.task["duration"] for item in tasks if item.task.get("duration")]
     capacity_summary = capacity.summarize(
-        [task for task in tasks if not task.get("_unscheduled") and task["id"] not in retained],
-        timedelta(minutes=min(demand, default=0)),
+        [item.task for item in tasks if item.old and item.task["id"] in chosen],
+        timedelta(minutes=min(min(demand, default=0), horizon_days * 24 * 60 + 60)),
     )
     capacity_summary["demand_minutes"] = sum(demand)
     return {
         "moves": moves,
         "new_allocations": allocations,
-        "infeasible": [{
-            "id": task["id"], "title": task["title"],
-            "reason": "No available work-time slot before its deadline",
-        } for task in failures],
+        "infeasible": failures,
         "task_count": len(tasks),
         "horizon_days": horizon_days,
+        "horizon_end": horizon_end.isoformat(),
         "capacity": capacity_summary,
+        "search_budget_exhausted": exhausted,
     }
-
-
-def _simulate_plan(tasks, anchors, retained, preferences, horizon_end, now):
-    planned_moves = []
-    new_allocations = []
-    infeasible = []
-    simulation = [*anchors, *(task for task in tasks if task["id"] in retained)]
-    for task in tasks:
-        if task["id"] in retained:
-            infeasible.append(task)
-            continue
-        task["_existing_start"] = task.get("start")
-        candidates = _candidate_slots(task, simulation, preferences, horizon_end, now)
-        if not candidates:
-            infeasible.append(task)
-            continue
-
-        score, start, end = candidates[0]
-        old_start = parse_datetime(task.get("start"))
-        old_end = parse_datetime(task.get("end"))
-        if task.get("_unscheduled"):
-            new_allocations.append({
-                "task_id": task.get("task_id", task["id"]),
-                "title": task["title"],
-                "new_start": start.isoformat(),
-                "new_end": end.isoformat(),
-                "reason": "Placed in the first feasible work window",
-            })
-            simulation.append({
-                "id": task["id"], "title": task["title"],
-                "category": task["category"], "priority": task["priority"],
-                "start": start.isoformat(), "end": end.isoformat(),
-            })
-            continue
-        if old_start != start or old_end != end:
-            planned_moves.append({
-                "id": task["id"],
-                "title": task["title"],
-                "old_start": task["start"],
-                "old_end": task["end"],
-                "new_start": start.isoformat(),
-                "new_end": end.isoformat(),
-                "reason": _move_reason(task, score, now),
-            })
-
-        simulation.append({
-            "id": task["id"],
-            "title": task["title"],
-            "category": task["category"],
-            "priority": task["priority"],
-            "start": start.isoformat(),
-            "end": end.isoformat(),
-        })
-
-    return planned_moves, new_allocations, infeasible
 
 
 def plan_tasks(horizon_days=14, now=None):
@@ -263,7 +237,7 @@ def plan_tasks(horizon_days=14, now=None):
     result = _build_plan(events, preferences, horizon_days, now)
     snapshot_id = _plan_id(events, preferences)
     plan_id = _preview_id(
-        snapshot_id, result["moves"], result.get("new_allocations")
+        snapshot_id, result["moves"], result["new_allocations"], result["horizon_end"]
     )
     if result["moves"] or result.get("new_allocations"):
         with db.get_connection() as conn:
@@ -283,6 +257,7 @@ def plan_tasks(horizon_days=14, now=None):
                         json.dumps({
                             "moves": _move_signature(result["moves"]),
                             "new_allocations": result.get("new_allocations", []),
+                            "horizon_end": result["horizon_end"],
                         }, sort_keys=True),
                     ),
                 )
@@ -290,7 +265,7 @@ def plan_tasks(horizon_days=14, now=None):
     return result
 
 
-def _validate_moves(events, preferences, moves, now):
+def _validate_moves(events, preferences, moves, now, horizon_end=None):
     by_id = {event["id"]: event for event in events}
     updates = []
     rejected = []
@@ -323,6 +298,8 @@ def _validate_moves(events, preferences, moves, now):
             or old_end != current_end
             or end_utc <= start_utc
             or start_utc < now_utc
+            or current_start <= now_utc < current_end
+            or (horizon_end is not None and end_utc > horizon_end)
             or start_utc == current_start and end_utc == current_end
         ):
             rejected.append(event_id)
@@ -397,16 +374,15 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             ])
 
         stored = json.loads(preview["moves_json"])
-        if isinstance(stored, list):
-            expected_moves = stored
-            expected_allocations = []
-        else:
-            expected_moves = stored["moves"]
-            expected_allocations = stored.get("new_allocations", [])
-        if plan_id != _preview_id(snapshot_id, expected_moves, expected_allocations):
+        if not isinstance(stored, dict) or "horizon_end" not in stored or plan_id != _preview_id(
+            snapshot_id, stored["moves"], stored["new_allocations"], stored["horizon_end"]
+        ):
             raise PlanRejected("The preview is stale; create a new preview", [
                 move.get("id") for move in moves
             ])
+        expected_moves = stored["moves"]
+        expected_allocations = stored["new_allocations"]
+        horizon_end = _schedule_instant(stored["horizon_end"])
 
         try:
             submitted_signature = _move_signature(moves)
@@ -418,7 +394,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 move.get("id") for move in moves
             ])
 
-        updates, rejected = _validate_moves(events, preferences, moves, now)
+        updates, rejected = _validate_moves(events, preferences, moves, now, horizon_end)
         if rejected:
             raise PlanRejected("The proposed schedule is no longer valid", rejected)
 
@@ -443,6 +419,8 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 task_data = dict(task)
                 start = _allocation_timestamp(allocation["new_start"])
                 end = _allocation_timestamp(allocation["new_end"])
+                if end[0] > horizon_end:
+                    raise ValueError("Allocation ends beyond the planning horizon")
                 _allocation_bounds(
                     task_data, start[1], end[1], preferences, static_events, now
                 )

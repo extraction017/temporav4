@@ -1,6 +1,7 @@
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
+from typing import NamedTuple
 
 from scheduling.availability import (
     WeeklyAvailability, _day_offsets, _project_windows, interval_minutes,
@@ -237,7 +238,14 @@ def _score_candidate(task, start, start_utc, end_utc, schedule, deadline, existi
     )
 
 
-def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
+class Placement(NamedTuple):
+    start: datetime
+    end: datetime
+    start_utc: datetime
+    end_utc: datetime
+
+
+def candidate_placements(task, schedule, availability, interval, earliest, deadline, now,
                          horizon_end=None):
     try:
         current_start, current_start_utc = (
@@ -291,17 +299,11 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
         )
     except (TypeError, ValueError):
         return []
-    if duration_minutes <= 0:
+    if duration_minutes <= 0 or duration_minutes > (deadline_utc - now_utc).total_seconds() / 60:
         return []
-    interval = max(1, int(preferences.get("round_to_minutes", 15)))
     candidates = []
-    if not isinstance(schedule, ScheduleIntervals):
-        schedule = ScheduleIntervals(schedule)
     if schedule.invalid:
         return []
-    existing = _existing_slot(task)
-    window = _preferred_window(task.get("preferred_time"))
-    availability = WeeklyAvailability(preferences)
     step = timedelta(minutes=interval)
     duration_delta = timedelta(minutes=duration_minutes)
     zone = get_schedule_timezone()
@@ -329,13 +331,29 @@ def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
                     except ValueError:
                         pass
                     else:
-                        score = _score_candidate(
-                            task, cursor, start_utc, end_utc, schedule, deadline_utc, existing, window,
-                        )
-                        candidates.append((score, cursor, slot_end, start_utc))
+                        candidates.append(Placement(cursor, slot_end, start_utc, end_utc))
                     start_utc += step
                     cursor += step
         day += timedelta(days=1)
 
+    return candidates
+
+
+def find_candidate_slots(task, schedule, preferences, earliest, deadline, now,
+                         horizon_end=None):
+    schedule = ScheduleIntervals(schedule)
+    placements = candidate_placements(
+        task, schedule, WeeklyAvailability(preferences), preferences.get("round_to_minutes", 15),
+        earliest, deadline, now, horizon_end,
+    )
+    if not placements:
+        return []
+    latest = min(_instant(bound) for bound in (deadline, horizon_end) if bound is not None)
+    existing = _existing_slot(task)
+    window = _preferred_window(task.get("preferred_time"))
+    candidates = [
+        (_score_candidate(task, start, first, last, schedule, latest, existing, window), start, end, first)
+        for start, end, first, last in placements
+    ]
     candidates.sort(key=lambda candidate: (-candidate[0], candidate[3]))
     return [(score, start, end) for score, start, end, _ in candidates]
