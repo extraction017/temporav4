@@ -108,6 +108,20 @@ export default function SettingsModal({ isOpen, preferences, theme, onThemeChang
         <FormField label="Scheduling interval" type="select" value={preferences.round_to_minutes}
           onChange={event => onPreferenceChange('round_to_minutes', Number(event.target.value))}
           options={[5, 10, 15, 30].map(value => ({ value, label: `${value} minutes` }))} />
+        <section className="settings-section">
+          <h3>Workload</h3>
+          <div className="work-form-grid">
+            <FormField label="Daily work limit (minutes)" type="number" min={1}
+              placeholder="No limit" value={preferences.daily_work_minutes ?? ''}
+              onChange={event => onPreferenceChange('daily_work_minutes', event.target.value === '' ? null : Number(event.target.value))} />
+            <FormField label="Transition buffer (minutes)" type="number" min={0} value={preferences.transition_minutes}
+              onChange={event => onPreferenceChange('transition_minutes', Number(event.target.value))} />
+          </div>
+          <label className="check-label"><input type="checkbox" checked={preferences.group_context}
+            onChange={event => onPreferenceChange('group_context', event.target.checked)} />Group similar tasks</label>
+          <label className="check-label"><input type="checkbox" checked={preferences.balance_workload}
+            onChange={event => onPreferenceChange('balance_workload', event.target.checked)} />Spread work across days</label>
+        </section>
         <PersonalizationSettings />
         <footer className="dialog-actions">
           <button type="button" className="quiet-button" onClick={onClose}>Cancel</button>

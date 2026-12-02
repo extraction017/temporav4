@@ -14,11 +14,14 @@ def preview_plan():
     if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
         return jsonify({"error": "horizon_days must be an integer"}), 400
     horizon_days = max(1, min(30, horizon_days))
-    recovery_id = data.get("task_id")
-    if recovery_id is not None and (type(recovery_id) is not int or recovery_id < 1):
-        return jsonify({"error": "task_id must be a positive integer"}), 400
+    recovery_ids = data.get("task_ids", [data["task_id"]] if "task_id" in data else None)
+    if "task_id" in data and "task_ids" in data:
+        return jsonify({"error": "Supply a task or a list of tasks for recovery"}), 400
+    if recovery_ids is not None and (not isinstance(recovery_ids, list) or not recovery_ids
+                                     or any(type(value) is not int or value < 1 for value in recovery_ids)):
+        return jsonify({"error": "Recovery task IDs must be positive integers"}), 400
     try:
-        result = plan_tasks(horizon_days, recovery_id=recovery_id)
+        result = plan_tasks(horizon_days, recovery_ids=recovery_ids)
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
     return jsonify(result), 200

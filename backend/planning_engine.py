@@ -20,6 +20,7 @@ from scheduling.core import (
 )
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
 from scheduling.splitting import split_groups
+from scheduling.workload import DailyWorkload, pad_intervals, refine_work_style
 from task_recurrences import later_start, pending_occurrences, recurrence_context
 from task_service import (
     _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, dependency_state, effort_remaining,
@@ -136,12 +137,13 @@ def _allocation_timestamp(value):
 
 
 
-def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None, dependencies=None):
+def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None, dependencies=None):
     now_utc = _schedule_instant(now)
     availability = WeeklyAvailability(preferences)
     active = defaultdict(list)
     invalid_kept = set()
     dependency_tasks = dependencies.tasks if dependencies else {}
+    hard_workload = preferences.get("daily_work_minutes") or preferences.get("transition_minutes")
     for event in events:
         if event.get("work_outcome") != "planned" or event.get("task_status") != "open":
             continue
@@ -162,7 +164,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
     anchors = []
     tasks = []
     for event in events:
-        if recovery_id is not None and event.get("task_id") != recovery_id:
+        if recovery_ids is not None and event.get("task_id") not in recovery_ids:
             if not event.get("_unscheduled"):
                 anchors.append(event)
             continue
@@ -194,6 +196,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
             event["type"] != "floating" or event.get("locked")
             or event.get("task_status", "open") != "open"
             or event.get("_managed_block")
+            or old and hard_workload
             or old and event.get("_project", {}).get("status", "active") != "active"
             or old and event.get("task_id") in dependency_tasks
             or ("work_outcome" in event and (event["work_outcome"] != "planned" or old.end_utc <= now_utc))
@@ -210,7 +213,10 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_id=None,
         duration = event.get("duration") or (_minutes(old.start_utc, old.end_utc) if old else 0)
         tasks.append(TaskOptions(event, old, earliest, deadline, duration))
 
-    capacity = PlanningCapacity(preferences, anchors, now, horizon_end)
+    maximum = preferences.get("daily_work_minutes")
+    workload = DailyWorkload(maximum, anchors) if maximum else None
+    anchors = pad_intervals(anchors, preferences.get("transition_minutes"))
+    capacity = PlanningCapacity(preferences, anchors, now, horizon_end, workload=workload)
     occupied = ScheduleIntervals(anchors)
     geometry = {}
     group_geometry = {}
@@ -279,6 +285,9 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
     elif item.task.get("_project", {}).get("status", "active") != "active":
         project = item.task["_project"]
         code, reason = "project_inactive", f"{project['title']} is {project['status']}."
+    elif capacity.workload and item.options and not any(capacity.workload.admit({}, option.blocks) is not None
+                                                        for option in item.options):
+        code, reason = "daily_work_limit", "No eligible placement fits within the remaining daily work limit."
     elif item.task.get("_available_blocks") == 0:
         code, reason = "block_limit", "The accepted blocks reach the block limit before covering all remaining work."
     elif item.earliest is None or item.duration <= 0:
@@ -316,7 +325,7 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
 
 
 def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
-                  *, pinned=False, comparison_only=False, personalized=None, dependencies=None, recovery_id=None):
+                  *, pinned=False, comparison_only=False, personalized=None, dependencies=None, recovery_ids=None):
     now_utc = _schedule_instant(now)
     short_tasks = {
         task_id for risk in risks if risk["additional_minutes_lower_bound"] > 0
@@ -376,12 +385,12 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
                 code, reason = "unique_start", "Only one start fits this task's time window."
             if has_preference and not selected.score.preferred:
                 code, reason = "outside_preferred_time", "Fits the hard time limits, outside the preferred start window."
-            if personalized and (learned := personalized.get(task["id"])):
-                explanation = f"Matches {learned['count']} previous choices for {learned['period']} work."
+            if personalized and (preference := personalized.get(task["id"])):
+                preference_code, explanation = preference
                 if reason:
                     reason = f"{reason} {explanation}"
                 else:
-                    code, reason = "learned_time", explanation
+                    code, reason = preference_code, explanation
             if key := task.get("occurrence_key"):
                 details["occurrence_key"] = key
                 details["occurrence_start"] = task["earliest_start"]
@@ -411,7 +420,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
         })
 
     for task_id, reason in issues.items():
-        if dependencies.blocks[task_id] and (recovery_id is None or recovery_id == task_id):
+        if dependencies.blocks[task_id] and (recovery_ids is None or task_id in recovery_ids):
             failures.append({"id": f"task:{task_id}", "task_id": task_id, "title": dependencies.tasks[task_id]["title"],
                              "code": "unresolved_prerequisite", "reason": reason, "existing_kept": True})
     retained_ids = {task["id"] for task in retained}
@@ -428,6 +437,8 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     summary["deadline_demand_minutes"] = sum(
         item.duration for item in demand if item.deadline is not None and item.deadline <= horizon_end
     )
+    if recovery_ids is not None or capacity.workload or capacity.transition:
+        summary["protects_accepted_work"] = True
     return {
         "moves": moves, "new_allocations": allocations, "infeasible": failures,
         "capacity": summary, "search_budget_exhausted": exhausted, "comparison_only": comparison_only,
@@ -441,7 +452,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     }
 
 
-def _prefer_learned_times(tasks, chosen, periods, dependency_tasks):
+def _prefer_learned_times(tasks, chosen, periods, dependency_tasks, workload=None):
     occupied = 0
     tasks_with_preferred_periods = []
     for item in tasks:
@@ -459,33 +470,42 @@ def _prefer_learned_times(tasks, chosen, periods, dependency_tasks):
         if all(matches_preferred_time(block.start, window) for block in original.blocks):
             continue
         reserved = occupied ^ original.mask
+        booked = workload.load(tuple(block for key, option in chosen.items() if key != item.task["id"]
+                                    for block in option.blocks)) if workload else None
         for option in item.options:
             if (option.score == original.score and not option.mask & reserved
+                    and (not workload or workload.admit(booked, option.blocks) is not None)
                     and all(matches_preferred_time(block.start, window) for block in option.blocks)):
                 task_id = item.task["id"]
                 chosen[task_id] = option
                 occupied = reserved | option.mask
-                personalized[task_id] = learned
+                personalized[task_id] = ("learned_time", f"Matches {learned['count']} previous choices for {learned['period']} work.")
                 break
     return personalized
 
 
 def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True,
-                *, preferred_periods=None, recovery_id=None, dependencies=None):
+                *, preferred_periods=None, recovery_ids=None, dependencies=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
     horizon_end = (local_now.replace(second=0, microsecond=0) + timedelta(days=horizon_days)).astimezone(timezone.utc)
-    if recovery_id is None and (recurrences := preferences.get("_recurrences")):
+    if recovery_ids is None and (recurrences := preferences.get("_recurrences")):
         occurrences = pending_occurrences(recurrences["rules"], set(recurrences["keys"]), now, horizon_end)
         events = [*events, *occurrences.values()]
-    tasks, capacity = _planning_inputs(events, preferences, now, horizon_end, recovery_id=recovery_id,
+    tasks, capacity = _planning_inputs(events, preferences, now, horizon_end, recovery_ids=recovery_ids,
                                        dependencies=dependencies)
-    prepare_options(tasks, horizon_end)
+    prepare_options(tasks, horizon_end, transition=preferences.get("transition_minutes", 0))
     risks = deadline_capacity(tasks, capacity, horizon_end)
-    chosen, exhausted = optimize(tasks, limit=search_limit)
+    chosen, exhausted = optimize(tasks, limit=search_limit, workload=capacity.workload)
     dependency_tasks = dependencies.tasks if dependencies else {}
-    personalized = _prefer_learned_times(tasks, chosen, preferred_periods, dependency_tasks) if preferred_periods else None
+    def refine(options):
+        reasons = _prefer_learned_times(tasks, options, preferred_periods, dependency_tasks, capacity.workload) if preferred_periods else {}
+        reasons.update(refine_work_style(tasks, events, options, preferences, dependency_tasks, capacity.workload,
+                                         _schedule_instant(now), horizon_end, search_limit))
+        return reasons
+
+    personalized = refine(chosen)
     result = _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end, personalized=personalized,
-                           dependencies=dependencies, recovery_id=recovery_id)
+                           dependencies=dependencies, recovery_ids=recovery_ids)
     alternatives = []
     if include_alternatives and result["moves"]:
         has_valid_move = any(item.can_keep and (option := chosen.get(item.task["id"]))
@@ -495,13 +515,13 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
                 replace(item, options=[option for option in item.options if option.placement == item.old])
                 if item.can_keep else item for item in tasks
             ]
-            other, limited = optimize(pinned, limit=search_limit // 2)
+            other, limited = optimize(pinned, limit=search_limit // 2, workload=capacity.workload)
             if other.keys() != chosen.keys() and any(
                 item.task["id"] in other and other[item.task["id"]].placement != item.old for item in tasks
             ):
-                personalized = _prefer_learned_times(tasks, other, preferred_periods, dependency_tasks) if preferred_periods else None
+                personalized = refine(other)
                 alternative = _plan_details(tasks, capacity, risks, other, limited, now, horizon_end, pinned=True,
-                                            personalized=personalized, dependencies=dependencies, recovery_id=recovery_id)
+                                            personalized=personalized, dependencies=dependencies, recovery_ids=recovery_ids)
                 if alternative["metrics"]["changed_allocations"] < result["metrics"]["changed_allocations"]:
                     alternatives.append({**alternative, "label": "Fewer moves"})
         if not alternatives:
@@ -513,31 +533,36 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
             if current.keys() != chosen.keys():
                 alternative = _plan_details(
                     tasks, capacity, risks, current, False, now, horizon_end,
-                    pinned=True, comparison_only=True, dependencies=dependencies, recovery_id=recovery_id,
+                    pinned=True, comparison_only=True, dependencies=dependencies, recovery_ids=recovery_ids,
                 )
                 alternatives.append({**alternative, "label": "Keep current calendar"})
     return {
-        **result, "label": "Plan remaining work" if recovery_id is not None else "Prioritize task fit",
+        **result, "label": "Plan remaining work" if recovery_ids is not None else "Prioritize task fit",
         "alternatives": alternatives,
         "task_count": result["metrics"]["scheduled_tasks"] + result["metrics"]["unscheduled_tasks"], "horizon_days": horizon_days,
         "horizon_end": horizon_end.isoformat(), "deadline_risks": risks,
     }
 
 
-def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery_id=None):
+def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery_ids=None):
     now = now or schedule_now(preserve_instant=True)
     with db.get_connection() as conn:
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn, now)
         observations = read_observations(conn)
         dependencies = dependency_state(conn, now, preferences=preferences)
-    if recovery_id is not None and not any(event.get("_unscheduled") and event.get("task_id") == recovery_id
-                                           for event in events):
-        raise ValueError("Select an open task to plan its remaining work")
+    if recovery_ids is not None:
+        open_tasks = {event["task_id"] for event in events if event.get("_unscheduled")}
+        recovery_ids = set(recovery_ids)
+        if not recovery_ids <= open_tasks:
+            raise ValueError("Select open tasks to plan their remaining work")
+        for task_id in dependencies.order:
+            if task_id in open_tasks and recovery_ids.intersection(dependencies.edges.get(task_id, ())):
+                recovery_ids.add(task_id)
     profile = derive_profile(observations, now)
     preferred_periods = profile["preferred_periods"]
     result = _build_plan(events, preferences, horizon_days, now, include_alternatives=include_alternatives,
-                         preferred_periods=preferred_periods, recovery_id=recovery_id, dependencies=dependencies)
+                         preferred_periods=preferred_periods, recovery_ids=recovery_ids, dependencies=dependencies)
     dependency_snapshot = (dependencies.edges, dependencies.tasks) if dependencies.edges else None
     snapshot_id = _plan_id(events, preferences, observations[-1], preferred_periods, dependency_snapshot)
     horizon_end = result["horizon_end"]
@@ -763,6 +788,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             validated_allocations.append((allocation, task, start, end, length))
             static_events.append({
                 "id": f"task:{task['id']}",
+                "type": "floating", "work_outcome": "planned",
                 "start": start[1].isoformat(),
                 "end": end[1].isoformat(),
             })

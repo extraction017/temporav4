@@ -8,12 +8,14 @@ from scheduling.core import ScheduleIntervals, _instant, wall_datetime
 
 
 class PlanningCapacity:
-    def __init__(self, preferences, events, start, end):
+    def __init__(self, preferences, events, start, end, *, workload=None):
         fixed = ScheduleIntervals(event for event in events if event["type"] != "floating")
         protected = ScheduleIntervals(event for event in events if event["type"] == "floating")
         self.valid = not (fixed.invalid or protected.invalid)
         occupied = merge_intervals([*fixed.occupied, *protected.occupied])
         self.availability = WeeklyAvailability(preferences)
+        self.workload = workload
+        self.transition = timedelta(minutes=preferences.get("transition_minutes", 0))
         self.days = []
         start_utc, end_utc = _instant(start), _instant(end)
         day = wall_datetime(start).date()
@@ -33,6 +35,8 @@ class PlanningCapacity:
             interval for _, _, windows in self.days
             for interval in subtract_intervals(windows, occupied)
         ] if self.valid else []
+        if workload:
+            self.daily_free = [(day, subtract_intervals(windows, occupied)) for day, _, windows in self.days]
         self.starts = [start for start, _ in self.free]
         self.elapsed = [0]
         for start, end in self.free:
@@ -46,6 +50,11 @@ class PlanningCapacity:
         return any(first < end and start < last for _, _, windows in self.days for first, last in windows)
 
     def minutes_between(self, start, end):
+        if self.workload:
+            return sum(min(self.workload.available(day), interval_minutes(
+                (max(first, start), min(last, end)) for first, last in windows if last > start and first < end
+            )) for day, windows in self.daily_free)
+
         def seconds_before(time):
             index = bisect_right(self.starts, time) - 1
             if index < 0:
@@ -58,7 +67,9 @@ class PlanningCapacity:
     def summarize(self, flexible, shortest_duration, placements=(), retained=()):
         flexible_intervals = ScheduleIntervals(flexible).occupied
         retained_intervals = ScheduleIntervals(retained).occupied
-        proposed = merge_intervals((p.start_utc, p.end_utc) for p in placements)
+        placements = tuple(placements)
+        proposed = merge_intervals((p.start_utc - self.transition, p.end_utc + self.transition) for p in placements)
+        proposed_load = self.workload.load(placements) if self.workload else {}
         daily = []
         weeks = defaultdict(list)
         for day, configured, windows in self.days:
@@ -89,6 +100,16 @@ class PlanningCapacity:
                     ((end - start).total_seconds() / 60 for start, end in free), default=0
                 ),
             }
+            if self.workload:
+                cap = self.workload.available(day)
+                row.update(
+                    workload_limited_minutes=max(0, free_minutes - cap),
+                    rearrangeable_minutes=min(rearrangeable_minutes, cap),
+                    free_minutes=min(free_minutes, cap),
+                    remaining_minutes=min(row["remaining_minutes"], self.workload.available(day, proposed_load.get(day, 0))),
+                    fragmented_minutes=min(row["fragmented_minutes"], cap),
+                    longest_free_minutes=min(row["longest_free_minutes"], cap),
+                )
             daily.append({"date": day.isoformat(), **row})
             weeks[day - timedelta(days=day.weekday())].append(row)
 

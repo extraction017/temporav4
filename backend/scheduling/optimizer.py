@@ -1,6 +1,6 @@
 from bisect import bisect_right
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from heapq import heappop, heappush
 from itertools import chain
 from operator import attrgetter
@@ -78,22 +78,17 @@ def _add(left, right):
     return Score(*(a + b for a, b in zip(left, right)))
 
 
-def _coordinates(placement, points):
-    start = points[placement.start_utc]
-    return start, points[placement.end_utc] - start
-
-
-def prepare_options(tasks, horizon_end):
+def prepare_options(tasks, horizon_end, *, transition=0):
     shapes = {id(item.placements): item.placements for item in tasks}
     group_shapes = {id(item.groups): item.groups for item in tasks}
-    endpoints = sorted({
-        instant for placement in chain(
-            chain.from_iterable(shapes.values()), (item.old for item in tasks),
-            chain.from_iterable(chain.from_iterable(group_shapes.values())),
-        )
-        if placement for instant in (placement.start_utc, placement.end_utc)
-    })
+    gap = timedelta(minutes=transition)
+    spans = {id(placement): (placement.start_utc, placement.end_utc + gap if transition else placement.end_utc)
+             for placement in chain(chain.from_iterable(shapes.values()), (item.old for item in tasks),
+                                    chain.from_iterable(chain.from_iterable(group_shapes.values()))) if placement}
+    endpoints = sorted({instant for span in spans.values() for instant in span})
     points = {instant: index for index, instant in enumerate(endpoints)}
+    coordinates = {key: (points[start], points[end] - points[start]) for key, (start, end) in spans.items()}
+    del spans
     deadlines = sorted({task.deadline for task in tasks if task.deadline and task.deadline <= horizon_end})
     deadline_points = {deadline: len(deadlines) - index for index, deadline in enumerate(deadlines)}
     zone = get_schedule_timezone()
@@ -117,20 +112,24 @@ def prepare_options(tasks, horizon_end):
             item.placements = ()
             continue
         options = []
+        old_date = item.old.start.date() if item.old else None
+        old_start = item.old.start_utc if item.old else None
         for placement in item.placements:
             move = item.old is not None and placement != item.old
             score = preferred if window and matches_preferred_time(placement.start, window) else base
             if move:
                 score = Score(
-                    due_days, 1, high, base.medium, -int(placement.start.date() != item.old.start.date()), -1,
-                    -abs((placement.start_utc - item.old.start_utc).total_seconds()),
+                    due_days, 1, high, base.medium, -int(placement.start.date() != old_date), -1,
+                    -abs((placement.start_utc - old_start).total_seconds()),
                     rank, item.duration, preferred=score.preferred,
                 )
-            options.append(Option(placement, score, *_coordinates(placement, points)))
+            options.append(Option(placement, score, *coordinates[id(placement)]))
         for blocks in item.groups:
+            if transition and any(right.start_utc < left.end_utc + gap for left, right in zip(blocks, blocks[1:])):
+                continue
             mask = 0
             for block in blocks:
-                offset, length = _coordinates(block, points)
+                offset, length = coordinates[id(block)]
                 mask |= ((1 << length) - 1) << offset
             score = preferred if window and all(matches_preferred_time(block.start, window) for block in blocks) else base
             score = score._replace(fragments=1 - len(blocks))
@@ -143,7 +142,7 @@ def prepare_options(tasks, horizon_end):
         item.can_keep = item.old is not None and item.old in item.placements
         item.placements = ()
         if item.old:
-            offset, length = _coordinates(item.old, points)
+            offset, length = coordinates[id(item.old)]
             item.retained_mask = ((1 << length) - 1) << offset
 
 
@@ -184,7 +183,7 @@ def _prerequisite_finish(item, selected, final_kept):
     return finish
 
 
-def optimize(tasks, *, limit=SEARCH_LIMIT):
+def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
     """Find a feasible incumbent, then improve it within a deterministic evaluation budget."""
     scarce_first = sorted(tasks, key=lambda item: (len(item.options), PRIORITY[item.task["priority"]]))
     priority_first = sorted(scarce_first, key=lambda item: PRIORITY[item.task["priority"]])
@@ -233,6 +232,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
         for index in range(len(ordered) - 1, -1, -1):
             suffix[index] = suffix[index + 1] | ordered[index].retained_mask
         selected = {}
+        booked = {}
         occupied = 0
         score = ZERO
         for index, item in enumerate(ordered):
@@ -262,6 +262,12 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
                         cursor = bisect_right(item.options, blocked.bit_length() - 1,
                                               lo=cursor, key=option_offset)
                     continue
+                if workload:
+                    next_load = workload.admit(booked, option.blocks)
+                    if next_load is None:
+                        cursor += 1
+                        continue
+                    booked = next_load
                 selected[item.task["id"]] = option
                 occupied |= mask
                 score = _add(score, option.score)
@@ -286,12 +292,12 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
     selected = {}
     stack = []
     if ordered:
-        stack.append((ZERO, 0, 0, iter(chain(ordered[0].options, (None,)))))
+        stack.append((ZERO, 0, 0, {}, iter(chain(ordered[0].options, (None,)))))
     while stack:
         index = len(stack) - 1
         item = ordered[index]
         task_id = item.task["id"]
-        score, placed, retained, choices = stack[-1]
+        score, placed, retained, booked, choices = stack[-1]
         if _add(score, bounds[index]) <= best_score:
             stack.pop()
             selected.pop(task_id, None)
@@ -317,6 +323,10 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
                 earliest = _prerequisite_finish(item, selected, final_kept)
                 if earliest is False or earliest and choice.placement.start_utc < earliest:
                     continue
+            if workload:
+                booked = workload.admit(booked, choice.blocks)
+                if booked is None:
+                    continue
             selected[task_id] = choice
             score = _add(score, choice.score)
             placed |= mask
@@ -324,5 +334,5 @@ def optimize(tasks, *, limit=SEARCH_LIMIT):
             if score > best_score:
                 best, best_score = dict(selected), score
         else:
-            stack.append((score, placed, retained, iter(chain(ordered[index + 1].options, (None,)))))
+            stack.append((score, placed, retained, booked, iter(chain(ordered[index + 1].options, (None,)))))
     return best, False

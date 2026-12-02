@@ -78,7 +78,8 @@ def learn_from_history():
                                                          "end": day.replace(hour=15).isoformat()})
             if result.status_code != 200:
                 raise RuntimeError(result.get_json())
-            result = client.post(f"/tasks/{work}/complete", json={"actual_duration": 95})
+            with patch("task_service.schedule_now", return_value=day.replace(hour=16)):
+                result = client.post(f"/tasks/{work}/complete", json={"actual_duration": 95})
             if result.status_code != 200:
                 raise RuntimeError(result.get_json())
     response = client.put("/personalization", json={"enabled": False})

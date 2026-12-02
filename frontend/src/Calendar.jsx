@@ -120,7 +120,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [showTemplates, setShowTemplates] = useState(false);
   const [pane, setPane] = useState(() => window.matchMedia('(min-width: 1050px)').matches ? 'tasks' : null);
   const [plan, setPlan] = useState(null);
-  const [recoveryId, setRecoveryId] = useState(null);
+  const [recoveryIds, setRecoveryIds] = useState(null);
   const proposal = pane === 'plan' && plan?.events === events ? plan.result : null;
   const planPreview = proposal?.alternatives.find(option => option.plan_id === plan.selectedId) || proposal;
   const [navCollapsed, setNavCollapsed] = useState(() => window.matchMedia('(max-width: 760px)').matches);
@@ -129,8 +129,8 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [visibleDays, setVisibleDays] = useState(() => ({ date: getCurrentDateTime().slice(0, 10) }));
   const dismissPane = () => { setPlan(null); setPane(null); };
   const showTasks = () => { setPlan(null); setPane('tasks'); };
-  const showPlan = () => { setPlan(null); setRecoveryId(null); setPane('plan'); };
-  const showRecovery = id => { setPlan(null); setRecoveryId(id); setPane('plan'); setEditingTaskId(null); };
+  const showPlan = () => { setPlan(null); setRecoveryIds(null); setPane('plan'); };
+  const showRecovery = ids => { setPlan(null); setRecoveryIds(ids); setPane('plan'); setEditingTaskId(null); };
   const toggleTasks = () => pane === 'tasks' ? dismissPane() : showTasks();
   const [contextMenu, setContextMenu] = useState({
     visible: false,
@@ -785,7 +785,7 @@ const Calendar = ({ theme, onThemeChange }) => {
 
         {pane && <button type="button" className="task-lane-scrim" onClick={dismissPane} aria-label="Dismiss side panel" />}
         <PlanningPanel events={events} pane={pane} onClose={dismissPane} onTasks={showTasks}
-          recoveryId={recoveryId} onRecover={showRecovery}
+          recoveryIds={recoveryIds} onRecover={showRecovery}
           onRefresh={fetchEvents} proposal={proposal} preview={planPreview}
           onPreviewChange={setPlan} onSelectPlan={selectPlan}
           editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}

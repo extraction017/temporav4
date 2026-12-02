@@ -169,6 +169,10 @@ CREATE TABLE IF NOT EXISTS scheduling_preferences (
     sleep_start TEXT NOT NULL DEFAULT '23:00',
     sleep_end TEXT NOT NULL DEFAULT '07:00',
     round_to_minutes INTEGER NOT NULL DEFAULT 5 CHECK(round_to_minutes IN (5, 10, 15, 30)),
+    daily_work_minutes INTEGER CHECK(daily_work_minutes BETWEEN 1 AND 1440),
+    transition_minutes INTEGER NOT NULL DEFAULT 0 CHECK(transition_minutes BETWEEN 0 AND 120),
+    group_context INTEGER NOT NULL DEFAULT 0 CHECK(group_context IN (0, 1)),
+    balance_workload INTEGER NOT NULL DEFAULT 0 CHECK(balance_workload IN (0, 1)),
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

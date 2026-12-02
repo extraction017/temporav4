@@ -116,7 +116,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover }) {
       </form>
     </details>}
     {task.status === 'open' && task.unallocated_minutes > 0 && task.allocations.length > 0 &&
-      <button type="button" className="quiet-button" disabled={busy} onClick={() => onRecover(task.id)}>
+      <button type="button" className="quiet-button" disabled={busy} onClick={() => onRecover([task.id])}>
         Plan remaining work
       </button>}
     {task.status !== 'cancelled' && <details className="details-fields">
@@ -419,7 +419,8 @@ function CapacitySummary({ capacity, risks }) {
   return (
     <section className="plan-capacity" aria-label="Planning capacity">
       <dl>
-        <div><dt>Time if flexible blocks move</dt><dd>{duration(capacity.rearrangeable_minutes)}</dd></div>
+        <div><dt>{capacity.protects_accepted_work ? 'Time around accepted blocks' : 'Time if flexible blocks move'}</dt>
+          <dd>{duration(capacity.rearrangeable_minutes)}</dd></div>
         <div><dt>Available in this option</dt><dd>{duration(capacity.free_minutes)}</dd></div>
         <div><dt>Task demand in this option</dt><dd>{duration(capacity.demand_minutes)}</dd></div>
         <div><dt>Free after this plan</dt><dd>{duration(capacity.remaining_minutes)}</dd></div>
@@ -429,7 +430,7 @@ function CapacitySummary({ capacity, risks }) {
         <p>{mostConstrained.headroom_minutes < 0
           ? `${affected} ${affected === 1 ? 'task needs' : 'tasks need'} ${mostConstrained.additional_minutes_lower_bound < 1 ? 'more time' : `at least ${minutesLabel(Math.floor(mostConstrained.additional_minutes_lower_bound))} more`} within ${formatWindow(mostConstrained.start, mostConstrained.end)}.`
           : `${duration(mostConstrained.headroom_minutes)} spare in the window ending ${formatTime(mostConstrained.end)}.`}</p>
-        <p>Estimate assumes flexible blocks can move.</p>
+        {!capacity.protects_accepted_work && <p>Estimate assumes flexible blocks can move.</p>}
       </div>}
       <details>
         <summary>Capacity breakdown</summary>
@@ -438,6 +439,8 @@ function CapacitySummary({ capacity, risks }) {
           {capacity.sleep_minutes > 0 && <div><dt>Protected sleep</dt><dd>{duration(capacity.sleep_minutes)}</dd></div>}
           <div><dt>Fixed and repeating events</dt><dd>{duration(capacity.commitment_minutes)}</dd></div>
           <div><dt>Protected task time</dt><dd>{duration(capacity.protected_minutes)}</dd></div>
+          {capacity.workload_limited_minutes > 0 && <div><dt>Excluded by daily work limit</dt>
+            <dd>{duration(capacity.workload_limited_minutes)}</dd></div>}
           {capacity.retained_task_demand_minutes > 0 && <>
             <div><dt>Unresolved work left on calendar</dt><dd>{duration(capacity.retained_task_demand_minutes)}</dd></div>
             <div><dt>Availability used by those blocks</dt><dd>{duration(capacity.retained_minutes)}</dd></div>
@@ -475,7 +478,7 @@ function PlanOptions({ proposal, preview, onSelect, busy }) {
 
 export default function PlanningPanel({
   events, pane, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
-  editingId, onEdit, onLocate, onUndo, canUndo, recoveryId, onRecover,
+  editingId, onEdit, onLocate, onUndo, canUndo, recoveryIds, onRecover,
 }) {
   const [tasks, setTasks] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -499,6 +502,8 @@ export default function PlanningPanel({
   const inbox = tasks.filter(task => task.status === 'open' && !task.scheduled && !task.expired);
   const scheduled = tasks.filter(task => task.status === 'open' && task.scheduled && !task.expired);
   const completed = tasks.filter(task => task.status === 'completed');
+  const interrupted = [...inbox, ...scheduled].filter(task => task.unallocated_minutes > 0 &&
+    task.allocations.some(block => !block.active));
   const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
 
   useEffect(() => {
@@ -507,7 +512,7 @@ export default function PlanningPanel({
     planRequest.current?.abort();
     setGenerating(false);
     setPlanError('');
-  }, [events, pane, recoveryId]);
+  }, [events, pane, recoveryIds]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -584,7 +589,7 @@ export default function PlanningPanel({
     setPlanError('');
     onPreviewChange(null);
     try {
-      const request = recoveryId ? { horizon_days: 14, task_id: recoveryId } : { horizon_days: 14 };
+      const request = recoveryIds ? { horizon_days: 14, task_ids: recoveryIds } : { horizon_days: 14 };
       const result = await api('/planning/preview', 'post', request, controller.signal);
       if (!controller.signal.aborted && basis.current === snapshot && currentPane.current === 'plan') {
         onPreviewChange({ events: snapshot, result });
@@ -622,7 +627,8 @@ export default function PlanningPanel({
       <header className="lane-heading">
         <div><h2>{pane === 'plan' ? 'Planning review' : 'Tasks'}</h2>
           <span>{pane === 'plan'
-            ? tasks.find(task => task.id === recoveryId)?.title || 'Next 14 days'
+            ? recoveryIds?.length > 1 ? `Recover ${recoveryIds.length} tasks`
+              : tasks.find(task => task.id === recoveryIds?.[0])?.title || 'Next 14 days'
             : `${inbox.length + scheduled.length} open`}</span></div>
         <button type="button" className="quiet-button square-button" onClick={onClose} aria-label="Close side panel">×</button>
       </header>
@@ -633,6 +639,9 @@ export default function PlanningPanel({
         </form>
         <div className="lane-scroll" aria-busy={taskLoading}>
           {taskError && <p className="work-error" role="alert">{taskError} <button type="button" onClick={() => setTaskRetry(value => value + 1)}>Retry</button></p>}
+          {interrupted.length > 1 && <button type="button" className="quiet-button" onClick={() => onRecover(interrupted.map(task => task.id))}>
+            Review disrupted work
+          </button>}
           <section className="task-group"><h3>Inbox <span>{inbox.length}</span></h3>
             {inbox.length ? renderRows(inbox) : <p className="lane-empty">{taskLoading ? 'Loading tasks…' : 'No tasks in the inbox.'}</p>}
           </section>

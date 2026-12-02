@@ -7,6 +7,7 @@ from project_service import earlier_deadline, get_project, project_placement, re
 from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
 )
+from scheduling.workload import pad_intervals, validate_workload
 from task_dependencies import DependencyState, read_dependencies, replace_dependencies
 from task_recurrences import later_start
 from utils.datetime_utils import (
@@ -148,6 +149,8 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
         raise ValueError("Allocation is outside scheduling availability")
     if overlaps_events(start_utc, end_utc, events):
         raise EventConflictError("Time slot is occupied")
+    if check_now and (preferences.get("daily_work_minutes") or preferences.get("transition_minutes")):
+        validate_workload(start_utc, end_utc, preferences, events)
     return start_wall, end_wall
 
 
@@ -388,14 +391,20 @@ def create_task(data, auto_allocate=False):
             horizon_start = max(earliest, wall_datetime(schedule_start))
             horizon = timedelta(days=30)
             horizon_end = min(horizon_start, datetime.max - horizon) + horizon
+            events, preferences = _calendar_intervals(conn), db._preferences(conn)
             candidates = find_candidate_slots(
-                {**snapshot, "duration": effort_remaining(snapshot)}, db.get_all_events(), db.get_user_preferences(),
+                {**snapshot, "duration": effort_remaining(snapshot)}, pad_intervals(events, preferences["transition_minutes"]), preferences,
                 snapshot["earliest_start"], snapshot["effective_deadline"],
                 schedule_start, horizon_end,
             )
-            if candidates:
-                _, start, end = candidates[0]
+            for _, start, end in candidates:
+                try:
+                    validate_workload(resolve_local_datetime(start).astimezone(timezone.utc),
+                                      resolve_local_datetime(end).astimezone(timezone.utc), preferences, events)
+                except ValueError:
+                    continue
                 fact_ids.append(_schedule_allocation(conn, snapshot, start, end, False, schedule_start))
+                break
         _record_change(
             conn, task_id, "create", {"task": None, "allocations": []}, fact_ids
         )
@@ -427,8 +436,8 @@ def _normalize_task_changes(data):
 
 
 def _calendar_intervals(conn, excluding=None):
-    return [{"start": row[0], "end": row[1]} for row in conn.execute(
-        "SELECT start_time, end_time FROM events WHERE id IS NOT ?", (excluding,)
+    return [dict(row) for row in conn.execute(
+        "SELECT start_time AS start, end_time AS end, type, work_outcome FROM events WHERE id IS NOT ?", (excluding,)
     )]
 
 

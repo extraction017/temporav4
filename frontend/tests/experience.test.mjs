@@ -407,5 +407,27 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   const [appliedOccurrence] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
   assert.equal(appliedOccurrence.status(), 200);
   assert.equal((await task('Monthly paperwork')).recurrence_id, recurrence.id);
+
+  await button('Preferences').click();
+  await button('Light', settings).click();
+  await settings.getByLabel('Daily work limit (minutes)').fill('180');
+  await settings.getByLabel('Transition buffer (minutes)').fill('15');
+  await button('Save preferences', settings).click();
+  await settings.waitFor({ state: 'hidden' });
+  const recoveredIds = [];
+  for (const index of [1, 2]) {
+    const earlier = await task(`Earlier design session ${index}`);
+    assert.equal((await page.request.post(`${origin}/api/tasks/${earlier.id}/reopen`, { data: {} })).status(), 200);
+    recoveredIds.push(earlier.id);
+  }
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Review disrupted work', lane).click();
+  await review.getByText('Recover 2 tasks').waitFor();
+  const [disrupted] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const recoveryPreview = await disrupted.json();
+  assert.deepEqual(new Set(recoveryPreview.new_allocations.map(block => block.task_id)), new Set(recoveredIds));
+  await review.getByText('Capacity breakdown').click();
+  await review.getByText('Excluded by daily work limit').waitFor();
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-workload-light.png') });
   assert.deepEqual(errors, []);
 });

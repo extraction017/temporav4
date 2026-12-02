@@ -141,6 +141,15 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE tasks ADD COLUMN recurrence_id INTEGER REFERENCES task_recurrences(id) ON DELETE RESTRICT")
                 for column in ("occurrence_key", "occurrence_start", "occurrence_end"):
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
+            preference_columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduling_preferences)")}
+            if preference_columns and "daily_work_minutes" not in preference_columns:
+                conn.execute("ALTER TABLE scheduling_preferences ADD COLUMN daily_work_minutes INTEGER "
+                             "CHECK(daily_work_minutes BETWEEN 1 AND 1440)")
+                conn.execute("ALTER TABLE scheduling_preferences ADD COLUMN transition_minutes INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK(transition_minutes BETWEEN 0 AND 120)")
+                for column in ("group_context", "balance_workload"):
+                    conn.execute(f"ALTER TABLE scheduling_preferences ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0 "
+                                 f"CHECK({column} IN (0, 1))")
             conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
@@ -818,10 +827,13 @@ class DatabaseManager:
     @staticmethod
     def _preferences(conn, *, versioned=False):
         preferences = dict(conn.execute(
-            "SELECT availability, sleep_start, sleep_end, round_to_minutes, updated_at "
+            "SELECT availability, sleep_start, sleep_end, round_to_minutes, updated_at, daily_work_minutes, "
+            "transition_minutes, group_context, balance_workload "
             "FROM scheduling_preferences WHERE id = 1"
         ).fetchone())
         preferences["availability"] = json.loads(preferences["availability"])
+        for key in ("group_context", "balance_workload"):
+            preferences[key] = bool(preferences[key])
         if not versioned:
             preferences.pop("updated_at")
         return preferences
@@ -843,11 +855,21 @@ class DatabaseManager:
             rounding = updated["round_to_minutes"]
             if type(rounding) is not int or rounding not in (5, 10, 15, 30):
                 raise ValueError("round_to_minutes must be 5, 10, 15, or 30")
+            cap = updated["daily_work_minutes"]
+            if cap is not None and (type(cap) is not int or not 1 <= cap <= 1440):
+                raise ValueError("Daily work limit must be between 1 and 1440 minutes")
+            transition = updated["transition_minutes"]
+            if type(transition) is not int or not 0 <= transition <= 120:
+                raise ValueError("Transition buffer must be between 0 and 120 minutes")
+            if any(type(updated[key]) is not bool for key in ("group_context", "balance_workload")):
+                raise ValueError("Workload and grouping preferences must be booleans")
             if saved == updated:
                 return saved
             conn.execute(
                 "UPDATE scheduling_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
                 "availability = :availability, round_to_minutes = :round_to_minutes, "
+                "daily_work_minutes = :daily_work_minutes, transition_minutes = :transition_minutes, "
+                "group_context = :group_context, balance_workload = :balance_workload, "
                 "updated_at = :updated_at WHERE id = 1",
                 {**updated, "availability": json.dumps(updated["availability"]),
                  "updated_at": datetime.now().isoformat(timespec="microseconds")},
