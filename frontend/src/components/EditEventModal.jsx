@@ -1,9 +1,9 @@
+import Dialog from './Dialog';
 import React, { useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL } from '../utils/constants';
 import FormField from './FormField';
-import EditScopeDialog from './EditScopeDialog';
 import { VALIDATION } from '../utils/constants';
 
 /**
@@ -33,6 +33,8 @@ const EditEventModal = ({
   const [templateName, setTemplateName] = useState('');
   const [savingTemplate, setSavingTemplate] = useState(false);
   const [showScopeDialog, setShowScopeDialog] = useState(false);
+  const [savingScope, setSavingScope] = useState(false);
+  const [scopeError, setScopeError] = useState('');
   
   // Check if this is a recurring event
   const isRecurring = editingEvent.type === 'recurring' || editingEvent.type === 'recurring_instance';
@@ -91,51 +93,54 @@ const EditEventModal = ({
     }
   };
 
-  const handleScopeSelect = async (scope) => {
-    setShowScopeDialog(false);
-
+  const handleScopeSelect = async scope => {
+    if (savingScope) return;
+    setSavingScope(true);
+    setScopeError('');
     try {
       await axios.put(`${API_BASE_URL}/events/${editingEvent.id}`, {
-        title: formData.title,
-        priority: formData.priority,
-        category: formData.category,
+        title: formData.title, priority: formData.priority, category: formData.category,
         notes: formData.notes,
         ...(scope === 'this' && {
           ...(formData.start !== editingEvent.start && { start: formData.start }),
           ...(formData.end !== editingEvent.end && { end: formData.end }),
         }),
-        scope
+        scope,
       });
-      
-      toast.success(`Updated ${scope === 'this' ? 'event' : scope === 'future' ? 'this and future events' : 'all events'} successfully`);
+      toast.success(scope === 'this' ? 'Occurrence updated' : 'Series updated');
       onCancel();
-      
-      if (onEventsChange) {
-        onEventsChange();
-      }
+      await onEventsChange();
     } catch (error) {
-      console.error('Error updating event:', error);
-      toast.error('Failed to update event');
+      setScopeError(error.response?.data?.error || 'Could not update the series.');
+    } finally {
+      setSavingScope(false);
     }
-    
   };
 
+  const returnToEdit = () => {
+    if (!savingScope) setShowScopeDialog(false);
+  };
+  if (showScopeDialog) {
+    const occurrenceOnly = formData.start !== editingEvent.start || formData.end !== editingEvent.end;
+    return (
+      <Dialog title="Update occurrences" onClose={returnToEdit}>
+        <div className="dialog-body scope-options">
+          {occurrenceOnly && <p>Time changes apply to this occurrence.</p>}
+          <button type="button" data-dialog-focus disabled={savingScope}
+            onClick={() => handleScopeSelect('this')}>This occurrence</button>
+          {!occurrenceOnly && <>
+            <button type="button" disabled={savingScope} onClick={() => handleScopeSelect('future')}>This and future occurrences</button>
+            <button type="button" disabled={savingScope} onClick={() => handleScopeSelect('all')}>Entire series</button>
+          </>}
+          {scopeError && <p className="work-error" role="alert">{scopeError}</p>}
+          <button type="button" disabled={savingScope} onClick={returnToEdit}>Back to event</button>
+        </div>
+      </Dialog>
+    );
+  }
   return (
-    <>
-      <EditScopeDialog
-        isOpen={showScopeDialog}
-        occurrenceOnly={formData.start !== editingEvent.start || formData.end !== editingEvent.end}
-        onSelect={handleScopeSelect}
-        onCancel={() => {
-          setShowScopeDialog(false);
-        }}
-      />
-      
-      <div className="modal-overlay" onClick={onCancel}>
-        <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-          <form onSubmit={handleFormSubmit} className="event-form">
-            <h3>Edit event {isRecurring && <span className="recurring-indicator">Repeating</span>}</h3>
-          
+    <Dialog title={isRecurring ? 'Edit repeating event' : 'Edit event'} onClose={onCancel}>
+      <form onSubmit={handleFormSubmit} className="event-form">
           <FormField
             label="Event Title"
             type="text"
@@ -181,7 +186,7 @@ const EditEventModal = ({
 
           <div className="form-field">
             <label>
-              📝 Notes 
+              Notes
               <span className="char-count">{formData.notes.length}/{VALIDATION.MAX_NOTE_LENGTH}</span>
             </label>
             <textarea
@@ -231,7 +236,7 @@ const EditEventModal = ({
 
           <div className="form-actions">
             <button type="submit" className="submit-button">
-              💾 Save Changes
+              Save changes
             </button>
             {!showTemplateName && (
               <button
@@ -247,9 +252,7 @@ const EditEventModal = ({
             </button>
           </div>
         </form>
-      </div>
-    </div>
-    </>
+    </Dialog>
   );
 };
 

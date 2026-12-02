@@ -32,7 +32,10 @@ import ConfirmDialog from './components/ConfirmDialog';
 import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
 import RecurringEventForm from './components/EventForms/RecurringEventForm';
-import FloatingEventForm from './components/EventForms/FloatingEventForm';
+import Dialog from './components/Dialog';
+import MiniCalendar from './components/MiniCalendar';
+import Icon from './components/Icon';
+import { getCurrentDateTime } from './utils/eventHelpers';
 
 // Utils
 import { EVENT_TYPES, PRIORITY_OPTIONS, CATEGORY_OPTIONS, TIME_FORMAT, API_BASE_URL, SCHEDULE_TIME_ZONE } from './utils/constants';
@@ -65,11 +68,14 @@ const Calendar = ({ theme, onThemeChange }) => {
   const {
     preferences,
     error: preferencesError,
+    loading: preferencesLoading,
+    fetchPreferences,
+    discardChanges,
     savePreferences,
     updatePreference
   } = usePreferences();
 
-  const { canUndo, isUndoing, performUndo, checkUndoAvailable } = useUndo(fetchEvents);
+  const { canUndo, isUndoing, performUndo } = useUndo(fetchEvents, events);
 
   const {
     formData,
@@ -100,42 +106,29 @@ const Calendar = ({ theme, onThemeChange }) => {
     }
   };
 
-  useKeyboardShortcuts({
-    'f': () => !activeForm && openForm(EVENT_TYPES.FIXED),
-    'r': () => !activeForm && openForm(EVENT_TYPES.RECURRING),
-    't': () => !activeForm && openForm(EVENT_TYPES.FLOATING),
-    'b': () => !activeForm && setShowPlanning(true),
-    's': () => !activeForm && setShowSettings(true),
-    'ctrl+k': () => !activeForm && setShowSearch(true),
-    'ctrl+z': () => !activeForm && handleUndo(),
-    escape: () => {
-      if (pendingDelete) {
-        if (!deletingEvent) setPendingDelete(null);
-      } else if (contextMenu.visible) setContextMenu({ visible: false, x: 0, y: 0, event: null });
-      else if (showTemplates) setShowTemplates(false);
-      else if (statistics) {
-        setStatistics(null);
-        setWeekOffset(0);
-      } else if (showSettings) setShowSettings(false);
-      else if (guideOpen) setGuideOpen(false);
-      else if (showSearch) setShowSearch(false);
-      else if (editingEvent) resetForm();
-      else if (activeForm) resetForm();
-      else if (showPlanning) setShowPlanning(false);
-    }
-  }, !isSubmitting);
+
 
   // ===== Local State =====
   const [statistics, setStatistics] = useState(null);
   const [weekOffset, setWeekOffset] = useState(0);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState('');
+  const statsRequest = useRef(null);
   const [showSettings, setShowSettings] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
-  const [showPlanning, setShowPlanning] = useState(
-    () => window.matchMedia('(min-width: 901px)').matches,
-  );
-  const [planPreview, setPlanPreview] = useState(null);
+  const [pane, setPane] = useState(() => window.matchMedia('(min-width: 1050px)').matches ? 'tasks' : null);
+  const [plan, setPlan] = useState(null);
+  const planPreview = pane === 'plan' && plan?.events === events ? plan.result : null;
+  const [navCollapsed, setNavCollapsed] = useState(() => window.matchMedia('(max-width: 760px)').matches);
+  const [editingTaskId, setEditingTaskId] = useState(null);
+  const [hiddenCategories, setHiddenCategories] = useState([]);
+  const [visibleDays, setVisibleDays] = useState(() => ({ date: getCurrentDateTime().slice(0, 10) }));
+  const dismissPane = () => { setPlan(null); setPane(null); };
+  const showTasks = () => { setPlan(null); setPane('tasks'); };
+  const showPlan = () => { setPlan(null); setPane('plan'); };
+  const toggleTasks = () => pane === 'tasks' ? dismissPane() : showTasks();
   const [contextMenu, setContextMenu] = useState({
     visible: false,
     x: 0,
@@ -153,25 +146,43 @@ const Calendar = ({ theme, onThemeChange }) => {
   const calendarRef = useRef(null);
   const pendingTimeChanges = useRef(new Set());
 
+  useKeyboardShortcuts({
+    'f': () => openFixed(),
+    'r': () => !activeForm && openForm(EVENT_TYPES.RECURRING),
+    't': () => setEditingTaskId('new'),
+    'b': () => { if (pane !== 'plan') showPlan(); },
+    's': () => !activeForm && setShowSettings(true),
+    'ctrl+k': () => !activeForm && setShowSearch(true),
+    'ctrl+z': () => !activeForm && handleUndo(),
+    escape: () => {
+      const menu = document.querySelector('.action-menu[open]');
+      if (contextMenu.visible) handleCloseMenu();
+      else if (menu) {
+        menu.open = false;
+        menu.querySelector('summary')?.focus();
+      } else if (pane) dismissPane();
+    }
+  }, !isSubmitting && !activeForm && !editingEvent && editingTaskId == null && !pendingDelete && !showSettings && !showSearch && !showTemplates && !statistics && !guideOpen);
+
   // ===== Effects =====
   useEffect(() => {
     void fetchEvents();
   }, [fetchEvents]);
 
   useEffect(() => {
-    void checkUndoAvailable();
-  }, [events, checkUndoAvailable]);
-
-  useEffect(() => {
-    const planningRailBreakpoint = window.matchMedia('(min-width: 901px)');
-    const syncPlanningRail = event => setShowPlanning(event.matches);
-    planningRailBreakpoint.addEventListener('change', syncPlanningRail);
-    return () => planningRailBreakpoint.removeEventListener('change', syncPlanningRail);
+    const narrow = window.matchMedia('(max-width: 760px)');
+    const updateNavigation = event => setNavCollapsed(event.matches);
+    narrow.addEventListener('change', updateNavigation);
+    return () => narrow.removeEventListener('change', updateNavigation);
   }, []);
+
 
   useEffect(() => {
     // Close context menu when clicking outside
     const handleClickOutside = (event) => {
+      for (const menu of document.querySelectorAll('.action-menu[open]')) {
+        if (!menu.contains(event.target)) menu.open = false;
+      }
       if (contextMenu.visible) {
         const menuElement = document.querySelector('.context-menu');
         if (menuElement && !menuElement.contains(event.target)) {
@@ -188,6 +199,12 @@ const Calendar = ({ theme, onThemeChange }) => {
   const handleViewChange = (viewInfo) => {
     const viewType = viewInfo.view.type;
     setCurrentView(viewType);
+    const date = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: SCHEDULE_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+    });
+    setVisibleDays({
+      date: date.format(viewInfo.view.calendar.getDate()), start: date.format(viewInfo.start), end: date.format(viewInfo.end),
+    });
 
     if (viewType === 'timeGridWeek') {
       const end = new Date(viewInfo.end.getTime() - 1);
@@ -253,6 +270,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         id: clickInfo.event.id,
         title: clickInfo.event.title,
         locked: clickInfo.event.extendedProps.locked || false,
+        taskId: clickInfo.event.extendedProps.task_id,
         extendedProps: {
           type: clickInfo.event.extendedProps.type
         }
@@ -262,7 +280,11 @@ const Calendar = ({ theme, onThemeChange }) => {
 
   const handleEditEvent = async () => {
     try {
-      await loadEventForEdit(contextMenu.event.id);
+      if (contextMenu.event.taskId) {
+        setEditingTaskId(contextMenu.event.taskId);
+      } else {
+        await loadEventForEdit(contextMenu.event.id);
+      }
       setContextMenu({ visible: false, x: 0, y: 0, event: null });
     } catch (error) {
       console.error("Error loading event for edit:", error);
@@ -314,21 +336,31 @@ const Calendar = ({ theme, onThemeChange }) => {
   };
 
   const fetchStatistics = async (offset = 0) => {
+    statsRequest.current?.abort();
+    const controller = new AbortController();
+    statsRequest.current = controller;
+    setStatistics(previous => previous || {});
+    setWeekOffset(offset);
+    setStatsLoading(true);
+    setStatsError('');
     try {
-      const response = await axios.get(`${API_BASE_URL}/statistics?week_offset=${offset}`);
-      setStatistics(response.data);
-      setWeekOffset(offset);
-    } catch (error) {
-      console.error("Error fetching statistics:", error);
-      toast.error('Could not load weekly statistics');
+      const response = await axios.get(`${API_BASE_URL}/statistics`, {
+        params: { week_offset: offset }, signal: controller.signal,
+      });
+      if (!controller.signal.aborted) setStatistics(response.data);
+    } catch {
+      if (!controller.signal.aborted) setStatsError('Weekly statistics could not be loaded.');
+    } finally {
+      if (!controller.signal.aborted) setStatsLoading(false);
     }
   };
 
-  const handleWeekNavigation = (direction) => {
-    const newOffset = weekOffset + direction;
-    setWeekOffset(newOffset);
-    fetchStatistics(newOffset);
+  const closeStatistics = () => {
+    statsRequest.current?.abort();
+    setStatistics(null);
   };
+
+  const handleWeekNavigation = direction => fetchStatistics(weekOffset + direction);
 
   const handleSavePreferences = async () => {
     const result = await savePreferences();
@@ -343,28 +375,37 @@ const Calendar = ({ theme, onThemeChange }) => {
 
   const runMoreAction = action => (event) => {
     const menu = event.currentTarget.closest('details');
-    if (menu) menu.open = false;
+    if (menu) {
+      menu.open = false;
+      menu.querySelector('summary')?.focus();
+    }
     action();
   };
 
   // ===== Memoized Values =====
-  const modifiedEvents = useMemo(() => events.map(event => {
-    const type = event.type || 'event';
-    const className = type === 'floating'
-      ? 'event-flexible'
-      : type === 'recurring' || type === 'recurring_instance'
-        ? 'event-recurring'
-        : 'event-fixed';
-    return {
-      ...event,
-      editable: !event.locked,
-      durationEditable: !event.locked && type !== 'floating',
-      interactive: true,
-      color: `var(--${className})`,
-      contrastColor: 'var(--event-ink)',
-      className: `tempora-event ${className}${event.locked ? ' event-locked' : ''}`,
-    };
-  }), [events]);
+  const modifiedEvents = useMemo(() => {
+    const moving = new Set(planPreview?.moves.map(move => move.id) || []);
+    return events.filter(event => !hiddenCategories.includes(event.category)).map(event => {
+      const type = event.type || 'event';
+      const className = type === 'floating'
+        ? 'event-flexible'
+        : type === 'recurring' || type === 'recurring_instance'
+          ? 'event-recurring'
+          : 'event-fixed';
+      return {
+        ...event,
+        editable: !event.locked,
+        durationEditable: !event.locked && type !== 'floating',
+        interactive: true,
+        color: `var(--event-${event.category.toLowerCase()}-surface, var(--event-fixed))`,
+        contrastColor: 'var(--event-ink)',
+        className: [
+          'tempora-event', className, `category-${event.category.toLowerCase()}`,
+          event.locked && 'event-locked', moving.has(event.id) && 'previous-placement',
+        ].filter(Boolean).join(' '),
+      };
+    });
+  }, [events, hiddenCategories, planPreview]);
 
   const proposedEvents = useMemo(() => [
     ...(planPreview?.moves || []),
@@ -377,9 +418,11 @@ const Calendar = ({ theme, onThemeChange }) => {
     editable: false,
     color: 'var(--cobalt-soft)',
     contrastColor: 'var(--ink-soft)',
-    className: 'tempora-event event-proposed',
+    interactive: false,
+    className: `tempora-event event-proposed ${move.id == null ? 'new-placement' : 'moved-placement'}`,
     extendedProps: {
       isProposal: true,
+      moved: move.id != null,
       reason: move.reason,
     },
   })), [planPreview]);
@@ -389,7 +432,22 @@ const Calendar = ({ theme, onThemeChange }) => {
     [modifiedEvents, proposedEvents],
   );
 
-  const taskCount = events.filter(event => event.type === 'floating').length;
+  const openFixed = (template = {}) => {
+    const now = getCurrentDateTime();
+    const day = visibleDays.date;
+    const cursor = new Date(`${day > now.slice(0, 10) ? `${day}T09:00` : now}:00Z`);
+    cursor.setUTCMinutes(Math.ceil(cursor.getUTCMinutes() / 30) * 30, 0, 0);
+    const start = cursor.toISOString().slice(0, 16);
+    cursor.setUTCMinutes(cursor.getUTCMinutes() + (template.duration || 60));
+    const end = cursor.toISOString().slice(0, 16);
+    openForm(EVENT_TYPES.FIXED, { ...template, start, end });
+  };
+
+  const locate = value => {
+    const calendar = calendarRef.current?.getApi();
+    calendar?.gotoDate(value);
+    if (value.includes('T')) calendar?.scrollToTime(`${value.slice(11, 16)}:00`);
+  };
 
   // ===== Render Form Based on Active Type =====
   const renderForm = () => {
@@ -425,24 +483,6 @@ const Calendar = ({ theme, onThemeChange }) => {
             setPreferredTimeStart={setPreferredTimeStart}
             preferredTimeEnd={preferredTimeEnd}
             setPreferredTimeEnd={setPreferredTimeEnd}
-            validationResult={validationResult}
-            validating={validating}
-          />
-        );
-      case EVENT_TYPES.FLOATING:
-        return (
-          <FloatingEventForm
-            {...formProps}
-            durationUnit={durationUnit}
-            setDurationUnit={setDurationUnit}
-            preferredTimeEnabled={preferredTimeEnabled}
-            setPreferredTimeEnabled={setPreferredTimeEnabled}
-            preferredTimeStart={preferredTimeStart}
-            setPreferredTimeStart={setPreferredTimeStart}
-            preferredTimeEnd={preferredTimeEnd}
-            setPreferredTimeEnd={setPreferredTimeEnd}
-            validationResult={validationResult}
-            validating={validating}
           />
         );
       default:
@@ -452,7 +492,7 @@ const Calendar = ({ theme, onThemeChange }) => {
 
   // ===== Render =====
   return (
-    <div className="tempora-workspace">
+    <div className={`tempora-workspace${navCollapsed ? ' navigation-collapsed' : ''}`}>
       {/* Context Menu */}
       <EventContextMenu
         contextMenu={contextMenu}
@@ -463,9 +503,12 @@ const Calendar = ({ theme, onThemeChange }) => {
       />
       {pendingDelete && (
         <ConfirmDialog
-          title="Delete event?"
+          title={pendingDelete.event.taskId ? "Remove time block?" : "Delete event?"}
+        confirmLabel={pendingDelete.event.taskId ? "Remove time block" : "Delete"}
           message={
-            pendingDelete.mode === 'this_instance'
+            pendingDelete.event.taskId
+              ? `“${pendingDelete.event.title}” will return to the inbox.`
+              : pendingDelete.mode === 'this_instance'
               ? `Delete only this occurrence of "${pendingDelete.event.title}"?`
               : pendingDelete.mode === 'all_future'
                 ? `Delete this occurrence and future occurrences of "${pendingDelete.event.title}"?`
@@ -501,14 +544,15 @@ const Calendar = ({ theme, onThemeChange }) => {
         onThemeChange={onThemeChange}
         onPreferenceChange={updatePreference}
         onSave={handleSavePreferences}
-        onClose={() => setShowSettings(false)}
+        busy={preferencesLoading}
+        onClose={() => { discardChanges(); setShowSettings(false); }}
       />
 
       {/* Event Search */}
       {showSearch && (
         <EventSearch
           onSelectEvent={event => {
-            calendarRef.current?.getApi().gotoDate(event.start);
+            locate(event.start);
             setShowSearch(false);
           }}
           onClose={() => {
@@ -522,40 +566,32 @@ const Calendar = ({ theme, onThemeChange }) => {
         <Suspense fallback={null}>
           <Analytics
             statistics={statistics}
-            theme={theme}
-            onClose={() => {
-              setStatistics(null);
-              setWeekOffset(0);
-            }}
+            onClose={closeStatistics}
             onWeekChange={handleWeekNavigation}
-            weekOffset={weekOffset}
+            onRetry={() => fetchStatistics(weekOffset)}
+            loading={statsLoading}
+            error={statsError}
           />
         </Suspense>
       )}
 
       {activeForm && (
-        <div
-          className="event-form-overlay"
-          onMouseDown={event => {
-            if (event.target === event.currentTarget) resetForm();
-          }}
-        >
+        <Dialog title={activeForm === EVENT_TYPES.RECURRING ? 'New repeating event' : 'New event'}
+          onClose={() => !isSubmitting && resetForm()}>
           {renderForm()}
-        </div>
+        </Dialog>
       )}
 
       {/* Calendar workspace */}
       <header className="workspace-header">
-        <a className="brand" href="/" aria-label="Tempora weekly planner">
-          <svg className="brand-mark" viewBox="0 0 34 34" aria-hidden="true">
-            <rect x="1" y="1" width="32" height="32" rx="10" fill="currentColor" />
-            <path d="M10 11h14M10 16.5h9M10 22h7" stroke="#fbfcf8" strokeWidth="2" strokeLinecap="round" />
-            <circle cx="23" cy="22" r="2" fill="#e3b94c" />
-          </svg>
+        <div className="wordmark">
+          <button type="button" className="quiet-button square-button nav-toggle" onClick={() => setNavCollapsed(!navCollapsed)}
+            aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'} aria-expanded={!navCollapsed}>
+            <Icon name="navigation" />
+          </button>
+          <span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>
           <span>Tempora</span>
-        </a>
-
-        <div className="header-divider" aria-hidden="true" />
+        </div>
 
         <div className="period-controls">
           <div className="date-navigation" aria-label="Calendar date navigation">
@@ -573,16 +609,8 @@ const Calendar = ({ theme, onThemeChange }) => {
         </div>
 
         <div className="header-actions">
-          <button
-            type="button"
-            className={`planning-toggle${showPlanning ? ' is-active' : ''}`}
-            aria-expanded={showPlanning}
-            onClick={() => setShowPlanning(!showPlanning)}
-          >
-            Tasks{taskCount > 0 && <span className="task-count-badge">{taskCount}</span>}
-          </button>
-
-          <div className="view-switch" role="tablist" aria-label="Calendar view">
+          <button type="button" className="quiet-button header-tasks" aria-expanded={pane === 'tasks'} onClick={toggleTasks}>Tasks</button>
+          <div className="view-switch" role="group" aria-label="Calendar view">
             {[
               ['timeGridDay', 'Day'],
               ['timeGridWeek', 'Week'],
@@ -591,8 +619,7 @@ const Calendar = ({ theme, onThemeChange }) => {
               <button
                 key={view}
                 type="button"
-                role="tab"
-                aria-selected={currentView === view}
+                aria-pressed={currentView === view}
                 onClick={() => changeCalendarView(view)}
               >
                 {label}
@@ -600,7 +627,12 @@ const Calendar = ({ theme, onThemeChange }) => {
             ))}
           </div>
 
-          <details className="action-menu new-menu">
+          <button type="button" className="primary-button plan-button" aria-expanded={pane === 'plan'}
+            onClick={() => pane === 'plan' ? dismissPane() : showPlan()}>
+            <Icon name="plan" /> Plan
+          </button>
+
+          <details className="action-menu new-menu" name="workspace-actions">
             <summary className="new-button">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
@@ -608,22 +640,19 @@ const Calendar = ({ theme, onThemeChange }) => {
               New
             </summary>
             <div className="menu-popover">
-              <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.FLOATING))}>
+              <button type="button" onClick={runMoreAction(() => setEditingTaskId('new'))}>
                 <strong>Task</strong>
-                <span>Flexible work to place</span>
               </button>
-              <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.FIXED))}>
+              <button type="button" onClick={runMoreAction(() => openFixed())}>
                 <strong>Event</strong>
-                <span>A commitment at a set time</span>
               </button>
               <button type="button" onClick={runMoreAction(() => openForm(EVENT_TYPES.RECURRING))}>
                 <strong>Repeating event</strong>
-                <span>A routine that stays in place</span>
               </button>
             </div>
           </details>
 
-          <details className="action-menu utility-menu">
+          <details className="action-menu utility-menu" name="workspace-actions">
             <summary aria-label="More actions" title="More actions">
               <svg viewBox="0 0 16 16" aria-hidden="true">
                 <circle cx="3" cy="8" r="1.2" fill="currentColor" />
@@ -640,30 +669,38 @@ const Calendar = ({ theme, onThemeChange }) => {
               <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
               <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
               <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Weekly statistics</button>
-              <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Guide</button>
+              <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Keyboard shortcuts</button>
             </div>
           </details>
         </div>
       </header>
 
-      <div className={`workspace-grid${showPlanning ? ' planning-open' : ''}`}>
-        <aside className="app-sidebar" aria-label="Primary navigation">
+      <div className={`workspace-grid${pane ? ' planning-open' : ''}${navCollapsed ? ' nav-collapsed' : ''}`}>
+        {!navCollapsed && <aside className="app-sidebar" aria-label="Primary navigation">
           <nav className="primary-nav">
-            <button type="button" className="is-active" aria-current="page">
-              <span className="nav-icon" aria-hidden="true">W</span>
-              <span>Calendar</span>
-            </button>
-            <button type="button" aria-expanded={showPlanning} onClick={() => setShowPlanning(!showPlanning)}>
-              <span className="nav-icon" aria-hidden="true">T</span>
-              <span>Tasks</span>
-              {taskCount > 0 && <span className="nav-count">{taskCount}</span>}
-            </button>
+            <button type="button" className="is-active" aria-current="page" onClick={() => {
+              dismissPane();
+              calendarRef.current?.getApi().changeView('timeGridWeek');
+            }}><Icon name="calendar" /> Calendar</button>
+            <button type="button" onClick={toggleTasks} aria-expanded={pane === 'tasks'}><Icon name="tasks" /> Tasks</button>
+            <button type="button" onClick={() => fetchStatistics(0)}><Icon name="statistics" /> Statistics</button>
           </nav>
+          <MiniCalendar {...visibleDays} view={currentView} onPick={locate} />
+          <details className="calendar-filters">
+            <summary>Categories</summary>
+            {CATEGORY_OPTIONS.map(({ value }) => (
+              <label className={`category-${value.toLowerCase()}`} key={value}>
+                <input type="checkbox" checked={!hiddenCategories.includes(value)} onChange={() => {
+                  setHiddenCategories(previous => previous.includes(value) ? previous.filter(item => item !== value) : [...previous, value]);
+                }} />
+                {value}
+              </label>
+            ))}
+          </details>
           <div className="sidebar-utilities">
-            <button type="button" onClick={() => setShowSettings(true)}>Preferences</button>
-            <button type="button" onClick={() => setGuideOpen(true)}>Guide</button>
+            <button type="button" onClick={() => setShowSettings(true)}><Icon name="preferences" /> Preferences</button>
           </div>
-        </aside>
+        </aside>}
         <main className="calendar-stage" aria-label="Calendar workspace" aria-busy={eventsLoading}>
           <div className="calendar-status">
             {eventsLoading && <span role="status">Updating your week</span>}
@@ -673,7 +710,8 @@ const Calendar = ({ theme, onThemeChange }) => {
               {eventsError && <span>Events could not be loaded.</span>}
               {preferencesError && <span>Preferences could not be loaded.</span>}
               <button type="button" onClick={() => {
-                fetchEvents();
+                if (eventsError) void fetchEvents();
+                if (preferencesError) void fetchPreferences();
               }}>Retry</button>
             </div>
           )}
@@ -690,21 +728,29 @@ const Calendar = ({ theme, onThemeChange }) => {
               headerToolbar={false}
               scrollTime="07:00:00"
               slotDuration="00:30:00"
+              slotMinHeight={27}
+              slotHeaderFormat={TIME_FORMAT}
+              slotHeaderClass="wall-time-slot"
+              slotHeaderInnerClass="wall-time-label"
               nowIndicator={true}
               events={calendarEvents}
               datesSet={handleViewChange}
               eventClass={({ isShort }) => isShort ? 'event-short' : ''}
               eventAfterClass="tempora-event-resize"
               eventContent={({ event, timeText }) => {
-                const { isProposal, locked, reason } = event.extendedProps;
+                const { isProposal, locked, reason, moved, type } = event.extendedProps;
                 const title = [event.title, isProposal ? reason : null, locked ? 'Locked' : null]
                   .filter(Boolean).join(' ? ');
                 return (
                   <div className={`event-copy${isProposal ? ' is-proposal' : ''}`} title={title}>
-                    {isProposal && <span className="event-kind">Suggested placement</span>}
+                    {isProposal && <span className="event-kind">{moved ? 'Moved' : 'Proposed'}</span>}
                     <span className="event-clock">{timeText}</span>
-                    <strong className="event-name">{event.title}</strong>
-                    {locked && <span className="event-lock">Locked</span>}
+                    <strong className="event-name">
+                      {type === 'floating' && <span className="event-glyph" title="Task"><Icon name="task" /></span>}
+                      {type?.startsWith('recurring') && <span className="event-glyph" title="Repeating event"><Icon name="repeat" /></span>}
+                      {event.title}
+                    </strong>
+                    {locked && <span className="event-lock" title="Locked"><Icon name="lock" /></span>}
                   </div>
                 );
               }}
@@ -727,24 +773,17 @@ const Calendar = ({ theme, onThemeChange }) => {
           </div>
         </main>
 
-        {showPlanning && (
-          <button type="button" className="task-lane-scrim" onClick={() => setShowPlanning(false)} aria-label="Close tasks" />
-        )}
-        <PlanningPanel
-          events={events}
-          open={showPlanning}
-          onClose={() => setShowPlanning(false)}
-          onRefresh={fetchEvents}
-          preview={planPreview}
-          onPreviewChange={setPlanPreview}
-        />
+        {pane && <button type="button" className="task-lane-scrim" onClick={dismissPane} aria-label="Dismiss side panel" />}
+        <PlanningPanel events={events} pane={pane} onClose={dismissPane} onTasks={showTasks}
+          onRefresh={fetchEvents} preview={planPreview} onPreviewChange={setPlan}
+          editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}
+          onUndo={handleUndo} canUndo={canUndo && !isUndoing} />
       </div>
 
       {/* User Guide Modal */}
       <GuideModal 
         isOpen={guideOpen}
         onClose={() => setGuideOpen(false)}
-        guideType="general"
       />
 
       {/* Template Library */}
@@ -753,15 +792,8 @@ const Calendar = ({ theme, onThemeChange }) => {
           isOpen={showTemplates}
           onClose={() => setShowTemplates(false)}
           onSelectTemplate={(templateData) => {
-            // Pre-fill form data with template
-            handleInputChange({ target: { name: 'title', value: templateData.title } });
-            handleInputChange({ target: { name: 'priority', value: templateData.priority } });
-            handleInputChange({ target: { name: 'category', value: templateData.category } });
-            handleInputChange({ target: { name: 'duration', value: templateData.duration } });
-            handleInputChange({ target: { name: 'notes', value: templateData.notes } });
-            // Open fixed event form to complete the event creation
-            openForm(EVENT_TYPES.FIXED);
-            toast.success('Template loaded! Complete the event details.');
+            setShowTemplates(false);
+            openFixed(templateData);
           }}
         />
       )}

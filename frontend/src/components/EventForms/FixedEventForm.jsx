@@ -32,11 +32,7 @@ const FixedEventForm = ({
 
   return (
     <form onSubmit={handleSubmit} className="event-form">
-      <h3>📌 Fixed Event</h3>
-      <p className="form-description">
-        Create a time-specific event that stays at its scheduled time. 
-        Perfect for meetings, appointments, and time-sensitive commitments.
-      </p>
+
       
       <div className="form-row three-cols">
         <FormField

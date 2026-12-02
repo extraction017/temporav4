@@ -1,101 +1,52 @@
-import { useState, useCallback, useEffect } from 'react';
+﻿import { useState, useCallback, useEffect } from 'react';
 import axios from 'axios';
 import { API_BASE_URL, DEFAULT_PREFERENCES } from '../utils/constants';
 import { handleAPIError } from '../utils/eventHelpers';
 
-/**
- * Custom hook for managing user preferences
- * Handles fetching and saving user preferences (sleep hours, work hours, rounding)
- */
 export const usePreferences = () => {
   const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
-  const [loading, setLoading] = useState(false);
+  const [saved, setSaved] = useState(DEFAULT_PREFERENCES);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
-  const [hasChanges, setHasChanges] = useState(false);
 
-  /**
-   * Fetch user preferences from the backend
-   */
-  const fetchPreferences = useCallback(async () => {
+  const fetchPreferences = useCallback(async (signal) => {
     setLoading(true);
     setError(null);
     try {
-      const response = await axios.get(`${API_BASE_URL}/preferences`);
-      setPreferences(response.data);
-      setHasChanges(false);
-      return response.data;
-    } catch (err) {
-      console.error("Error fetching preferences:", err);
-      setError(handleAPIError(err, 'fetch preferences'));
-      // Keep using default preferences on error
-      throw err;
+      const { data } = await axios.get(`${API_BASE_URL}/preferences`, { signal });
+      if (signal?.aborted) return;
+      setSaved(data);
+      setPreferences(data);
+    } catch (failure) {
+      if (!signal?.aborted) setError(handleAPIError(failure, 'fetch preferences'));
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, []);
 
-  /**
-   * Save user preferences to the backend
-   */
-  const savePreferences = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      await axios.put(`${API_BASE_URL}/preferences`, preferences);
-      setHasChanges(false);
-      return { success: true, message: '✅ Preferences saved successfully!' };
-    } catch (err) {
-      console.error("Error saving preferences:", err);
-      const errorMessage = handleAPIError(err, 'save preferences');
-      setError(errorMessage);
-      return { success: false, message: `❌ ${errorMessage}` };
-    } finally {
-      setLoading(false);
-    }
-  }, [preferences]);
-
-  /**
-   * Update a specific preference field
-   * @param {string} field - The preference field to update
-   * @param {any} value - The new value for the field
-   */
-  const updatePreference = useCallback((field, value) => {
-    setPreferences(prev => ({
-      ...prev,
-      [field]: value
-    }));
-    setHasChanges(true);
-  }, []);
-
-  /**
-   * Reset preferences to defaults (local only, doesn't save)
-   */
-  const resetToDefaults = useCallback(() => {
-    setPreferences(DEFAULT_PREFERENCES);
-    setHasChanges(true);
-  }, []);
-
-  /**
-   * Discard local changes and revert to last saved preferences
-   */
-  const discardChanges = useCallback(() => {
-    fetchPreferences();
-  }, [fetchPreferences]);
-
-  // Fetch preferences on mount
   useEffect(() => {
-    fetchPreferences();
+    const controller = new AbortController();
+    void fetchPreferences(controller.signal);
+    return () => controller.abort();
   }, [fetchPreferences]);
+
+  const savePreferences = async () => {
+    setLoading(true);
+    try {
+      const { data } = await axios.put(`${API_BASE_URL}/preferences`, preferences);
+      setSaved(data.preferences);
+      setPreferences(data.preferences);
+      return { success: true, message: 'Preferences saved' };
+    } catch (failure) {
+      return { success: false, message: handleAPIError(failure, 'save preferences') };
+    } finally {
+      setLoading(false);
+    }
+  };
 
   return {
-    preferences,
-    loading,
-    error,
-    hasChanges,
-    fetchPreferences,
-    savePreferences,
-    updatePreference,
-    resetToDefaults,
-    discardChanges
+    preferences, loading, error, fetchPreferences, savePreferences,
+    discardChanges: () => setPreferences(saved),
+    updatePreference: (field, value) => setPreferences(previous => ({ ...previous, [field]: value })),
   };
 };

@@ -1,3 +1,4 @@
+import Dialog from './Dialog';
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
@@ -111,19 +112,8 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
   if (!isOpen) return null;
 
   return (
-    <div className="template-library-overlay" onClick={onClose}>
-      <section
-        className="template-library-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="template-library-title"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="template-library-header">
-          <h2 id="template-library-title">Templates</h2>
-          <button type="button" className="close-button" onClick={onClose} aria-label="Close templates">×</button>
-        </div>
-
+    <>
+      <Dialog title="Templates" onClose={onClose}>
         <div className="template-library-content">
           {loading ? (
             <div className="loading-state" role="status">Loading templates…</div>
@@ -316,7 +306,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
             </>
           )}
         </div>
-      </section>
+      </Dialog>
       {templateToDelete && (
         <ConfirmDialog
           title="Delete template?"
@@ -328,7 +318,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
           busy={deletingTemplate}
         />
       )}
-    </div>
+    </>
   );
 };
 

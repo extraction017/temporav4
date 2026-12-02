@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import process from 'node:process';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import react from '@vitejs/plugin-react';
+import { chromium } from 'playwright';
+import { createServer } from 'vite';
+
+const root = fileURLToPath(new URL('../..', import.meta.url));
+
+function portWhenReady(backend) {
+  const lines = createInterface({ input: backend.stdout });
+  return new Promise((resolve, reject) => {
+    lines.on('line', line => {
+      if (line.startsWith('READY ')) {
+        lines.close();
+        resolve(Number(line.slice(6)));
+      }
+    });
+    backend.once('exit', code => reject(new Error(`Fixture server exited with code ${code}`)));
+    backend.once('error', reject);
+  });
+}
+
+test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 45000 }, async t => {
+  const expectedRoot = join(await realpath(root), 'frontend', 'node_modules');
+  const testRoot = await realpath(expectedRoot);
+  if (testRoot !== expectedRoot) throw new Error('The browser fixture must stay inside the checkout');
+  const temporary = await mkdtemp(join(testRoot, '.experience-'));
+  let front;
+  let browser;
+  const oldApi = process.env.VITE_API_URL;
+  const python = process.env.TEMPORA_TEST_PYTHON || join(root, 'backend', 'venv',
+    process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
+  const backend = spawn(python, [join(root, 'frontend', 'tests', 'serve_experience.py')], {
+    cwd: root,
+    env: { ...process.env, TEMPORA_DB_PATH: join(temporary, 'calendar.sqlite3') },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  t.after(async () => {
+    await browser?.close();
+    await front?.close();
+    if (oldApi === undefined) delete process.env.VITE_API_URL;
+    else process.env.VITE_API_URL = oldApi;
+    if (backend.pid && backend.exitCode == null && backend.signalCode == null) {
+      const exited = once(backend, 'exit');
+      backend.kill();
+      await exited;
+    }
+    const resolved = await realpath(temporary);
+    if (resolved !== temporary || dirname(resolved) !== testRoot) throw new Error('Unexpected cleanup path');
+    await rm(resolved, { recursive: true, force: true });
+  });
+  const port = await portWhenReady(backend);
+  process.env.VITE_API_URL = '/api';
+  front = await createServer({
+    root: join(root, 'frontend'), configFile: false, envFile: false, plugins: [react()],
+    cacheDir: join(temporary, 'vite'),
+    server: { host: '127.0.0.1', port: 0, proxy: {
+      '/api': { target: `http://127.0.0.1:${port}`, rewrite: url => url.slice(4) },
+    } },
+  });
+  await front.listen();
+  const origin = `http://127.0.0.1:${front.httpServer.address().port}`;
+  browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: 'America/New_York' });
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const task = async title => (await (await page.request.get(`${origin}/api/tasks`)).json()).find(item => item.title === title);
+  const post = path => page.waitForResponse(response => response.request().method() === 'POST' && response.url() === `${origin}/api${path}`);
+  const button = (name, root = page) => root.getByRole('button', { name, exact: true });
+  const lane = page.getByRole('complementary', { name: 'Tasks', exact: true });
+  const review = page.getByRole('complementary', { name: 'Planning review' });
+
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await button('Urgent handoff', lane).waitFor();
+  assert.equal(await page.locator('.event-proposed').count(), 0);
+  const input = lane.getByRole('textbox', { name: 'New task' });
+  await input.fill('Quick note');
+  const [created] = await Promise.all([post('/tasks'), input.press('Enter')]);
+  assert.equal(created.status(), 201);
+  await button('Quick note', lane).waitFor();
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button('Quick note', lane).waitFor();
+  assert.equal((await task('Quick note')).allocation, null);
+
+  const original = (await task('Flexible review')).allocation.start;
+  await button('Plan').click();
+  assert.equal(await page.locator('.event-proposed').count(), 0);
+  const [preview] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  assert.equal(preview.status(), 200);
+  await review.getByRole('heading', { name: /New placements/ }).waitFor();
+  await review.getByRole('heading', { name: /Moves/ }).waitFor();
+  assert.equal((await task('Flexible review')).allocation.start, original);
+  await button('Close side panel', review).click();
+  assert.equal(await page.locator('.event-proposed').count(), 0);
+
+  await button('Plan').click();
+  await button('Generate plan', review).click();
+  await button('Apply plan', review).waitFor();
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/history/undo-status', async route => {
+    await held;
+    await route.continue();
+  });
+  const undo = lane.getByRole('button', { name: /Undo last change/ });
+  try {
+    const [applied] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
+    assert.equal(applied.status(), 200);
+    await lane.waitFor();
+    assert.equal(await undo.count(), 0);
+    assert.notEqual((await task('Flexible review')).allocation.start, original);
+  } finally {
+    release();
+  }
+  await undo.waitFor();
+  const [undone] = await Promise.all([post('/undo'), undo.click()]);
+  assert.equal(undone.status(), 200);
+  assert.equal((await undone.json()).operation, 'optimize');
+  assert.equal((await task('Flexible review')).allocation.start, original);
+  assert.equal((await task('Urgent handoff')).allocation, null);
+  assert.deepEqual(errors, []);
+});
