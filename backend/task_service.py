@@ -6,7 +6,7 @@ from scheduling.core import (
     ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
 )
 from utils.datetime_utils import (
-    allocation_endpoint, resolve_local_datetime, schedule_now,
+    allocation_endpoint, elapsed_minutes, resolve_local_datetime, schedule_now,
 )
 
 
@@ -16,6 +16,7 @@ from utils.scheduling_validation import (
 
 
 _STATUSES = {"open", "completed", "cancelled"}
+MAX_WORK_BLOCKS = 12
 
 
 def _validate_payload(data, partial=False):
@@ -26,6 +27,11 @@ def _validate_payload(data, partial=False):
     validate_metadata(data)
     if "duration" in data:
         positive_integer(data["duration"], "duration")
+    for field in ("remaining_minutes", "min_block_minutes"):
+        if field in data and data[field] is not None:
+            positive_integer(data[field], field)
+    if "max_blocks" in data and (type(data["max_blocks"]) is not int or not 1 <= data["max_blocks"] <= MAX_WORK_BLOCKS):
+        raise ValueError(f"Maximum work blocks must be between 1 and {MAX_WORK_BLOCKS}")
     if "preferred_time" in data:
         validate_preferred_time(data["preferred_time"])
     earliest, deadline = (
@@ -39,32 +45,48 @@ def _validate_payload(data, partial=False):
         raise ValueError("Invalid task status")
 
 
-def _task_row(conn, task_id):
-    row = conn.execute(
-        """
-        SELECT t.*, e.id AS allocation_id, e.start_time AS allocation_start,
-               e.end_time AS allocation_end, e.locked AS allocation_locked
-        FROM tasks t
-        LEFT JOIN events e ON e.task_id = t.id
-        WHERE t.id = ?
-        """,
-        (task_id,),
-    ).fetchone()
-    if not row:
+def effort_remaining(task):
+    return (task.get("remaining_minutes") or task["duration"]) if task.get("status", "open") == "open" else 0
+
+
+def _allocation_minutes(allocation):
+    return elapsed_minutes(allocation["start_time"], allocation["end_time"])
+
+
+def _future_work(allocations, now):
+    instant = resolve_local_datetime(now).astimezone(timezone.utc)
+    return [
+        row for row in allocations if row["work_outcome"] == "planned"
+        and resolve_local_datetime(row["end_time"]).astimezone(timezone.utc) > instant
+    ]
+
+
+def _task_row(conn, task_id, now=None):
+    state = task_state(conn, task_id)
+    task = state["task"]
+    if not task:
         return None
-    task = {key: row[key] for key in row.keys() if not key.startswith("allocation_")}
     if task["preferred_time"]:
         task["preferred_time"] = json.loads(task["preferred_time"])
-    allocation = None
-    if row["allocation_id"] is not None:
-        allocation = {
-            "id": row["allocation_id"],
-            "start": row["allocation_start"],
-            "end": row["allocation_end"],
-            "locked": bool(row["allocation_locked"]),
+    now = now or schedule_now(preserve_instant=True)
+    rows = state["allocations"]
+    active_ids = {row["id"] for row in _future_work(rows, now)} if task["status"] == "open" else set()
+    task["allocations"] = [
+        {
+            "id": row["id"], "start": row["start_time"], "end": row["end_time"],
+            "locked": bool(row["locked"]), "planned_minutes": _allocation_minutes(row),
+            "outcome": row["work_outcome"], "actual_minutes": row["work_actual_minutes"],
+            "active": row["id"] in active_ids,
         }
-    task["allocation"] = allocation
-    task["scheduled"] = allocation is not None
+        for row in rows
+    ]
+    task["original_duration"] = task["original_duration"] or task["duration"]
+    task["remaining_minutes"] = effort_remaining(task)
+    task["future_allocated_minutes"] = sum(block["planned_minutes"] for block in task["allocations"] if block["active"])
+    task["unallocated_minutes"] = max(0, task["remaining_minutes"] - task["future_allocated_minutes"])
+    actual = [block["actual_minutes"] for block in task["allocations"] if block["actual_minutes"] is not None]
+    task["recorded_actual_minutes"] = task["actual_duration"] or (sum(actual) if actual else None)
+    task["scheduled"] = bool(active_ids)
     return task
 
 
@@ -102,12 +124,12 @@ def _allocation_bounds(task, start, end, preferences, events, now=None, check_no
 
 def task_state(conn, task_id):
     task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    allocation = conn.execute(
-        "SELECT * FROM events WHERE task_id = ?", (task_id,)
-    ).fetchone()
+    allocations = conn.execute(
+        "SELECT * FROM events WHERE task_id = ? ORDER BY start_time, id", (task_id,)
+    )
     return {
         "task": dict(task) if task else None,
-        "allocation": dict(allocation) if allocation else None,
+        "allocations": [dict(allocation) for allocation in allocations],
     }
 
 
@@ -122,12 +144,12 @@ def record_task_operation(conn, operation, title, changes, fact_ids):
     changes = [change for change in changes if change["before"] != change["after"]]
     if not changes:
         return
-    first = changes[0]["after"]["allocation"] or changes[0]["before"]["allocation"]
+    blocks = changes[0]["after"]["allocations"] or changes[0]["before"]["allocations"]
     conn.execute(
         "INSERT INTO event_history (event_id, operation, snapshot, operation_details) "
         "VALUES (?, ?, ?, ?)",
         (
-            first["id"] if first else 0,
+            blocks[0]["id"] if blocks else 0,
             "optimize" if operation == "optimize" else "update",
             json.dumps({"title": title}),
             json.dumps({
@@ -151,66 +173,63 @@ def restore_task_operation(conn, changes, fact_ids):
     pairs = [(change["before"], change["after"]) for change in changes]
     replaced_ids = set()
     for before, after in pairs:
+        if "allocations" not in before or "allocations" not in after:
+            raise ValueError("This undo was recorded before work-block history was introduced")
         task = after["task"] or before["task"]
-        allocation = after["allocation"] or before["allocation"]
         if task:
             current = task_state(conn, task["id"])
         else:
-            row = conn.execute("SELECT * FROM events WHERE id = ?", (allocation["id"],)).fetchone()
-            current = {"task": None, "allocation": dict(row) if row else None}
+            block = (after["allocations"] or before["allocations"])[0]
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (block["id"],)).fetchone()
+            current = {"task": None, "allocations": [dict(row)] if row else []}
         if current != after:
-            raise EventConflictError("The task or allocation has changed since this operation")
-        current_allocation = current["allocation"]
-        target = before["allocation"]
-        if current_allocation:
-            replaced_ids.add(current_allocation["id"])
-            if current_allocation["locked"] and (
-                not target or any(
-                    current_allocation[field] != target[field]
-                    for field in ("id", "task_id", "start_time", "end_time")
-                )
-            ):
+            raise EventConflictError("The task or its blocks have changed since this operation")
+        prior = {block["id"]: block for block in before["allocations"]}
+        for block in after["allocations"]:
+            block_id = block["id"]
+            replaced_ids.add(block_id)
+            target = prior.get(block_id)
+            if block["locked"] and (not target or any(
+                block[field] != target[field] for field in ("task_id", "start_time", "end_time")
+            )):
                 raise LockedEventError("Cannot undo a change to a locked allocation")
-        if target:
-            occupant = conn.execute("SELECT task_id FROM events WHERE id = ?", (target["id"],)).fetchone()
-            if occupant and (
-                not current_allocation or current_allocation["id"] != target["id"]
-            ):
-                raise EventConflictError("The previous allocation ID is occupied")
-            if target["type"] != "floating" or target["task_id"] != (task["id"] if task else None):
-                raise ValueError("Invalid allocation identity")
 
     events = [
         {"start": row["start_time"], "end": row["end_time"]}
         for row in conn.execute("SELECT id, start_time, end_time FROM events")
         if row["id"] not in replaced_ids
     ]
-    for before, _ in pairs:
-        allocation = before["allocation"]
-        if allocation:
-            task = before["task"]
-            if not task and allocation["task_id"] is not None:
-                raise ValueError("The previous task is missing")
-            if task:
-                _validate_payload({
-                    **task,
-                    "preferred_time": json.loads(task["preferred_time"]) if task["preferred_time"] else None,
-                }, partial=True)
-            _allocation_bounds(
-                task or allocation, allocation["start_time"], allocation["end_time"],
-                None, events, check_now=False, restoring=True,
-            )
-            events.append({"start": allocation["start_time"], "end": allocation["end_time"]})
+    for before, after in pairs:
+        task = before["task"]
+        current = {block["id"] for block in after["allocations"]}
+        for block in before["allocations"]:
+            if block["id"] not in current and conn.execute(
+                "SELECT 1 FROM events WHERE id = ?", (block["id"],)
+            ).fetchone():
+                raise EventConflictError("The previous work-block ID is occupied")
+            if block["type"] != "floating" or block["task_id"] != (task["id"] if task else None):
+                raise ValueError("Invalid allocation identity")
+            start, end = block["start_time"], block["end_time"]
+            if block["work_outcome"] == "planned" and (not task or task["status"] == "open"):
+                _allocation_bounds(
+                    {**(task or block), "duration": _allocation_minutes(block)}, start, end,
+                    None, events, check_now=False, restoring=True,
+                )
+            elif _allocation_minutes(block) <= 0 or overlaps_events(start, end, events):
+                raise EventConflictError("The previous work block overlaps another commitment")
+            events.append({"start": start, "end": end})
 
     for before, after in pairs:
-        if after["allocation"] and not before["allocation"]:
-            conn.execute("DELETE FROM events WHERE id = ?", (after["allocation"]["id"],))
+        prior_ids = {block["id"] for block in before["allocations"]}
+        conn.executemany("DELETE FROM events WHERE id = ?", [
+            (block["id"],) for block in after["allocations"] if block["id"] not in prior_ids
+        ])
         if before["task"]:
             _restore_row(conn, "tasks", before["task"])
         elif after["task"]:
             conn.execute("DELETE FROM tasks WHERE id = ?", (after["task"]["id"],))
-        if before["allocation"]:
-            _restore_row(conn, "events", before["allocation"])
+        for block in before["allocations"]:
+            _restore_row(conn, "events", block)
     conn.executemany(
         "UPDATE task_history SET undone_at = CURRENT_TIMESTAMP WHERE id = ?",
         [(fact_id,) for fact_id in fact_ids],
@@ -261,14 +280,16 @@ def create_task(data, auto_allocate=False):
             """
             INSERT INTO tasks (
                 title, notes, priority, category, duration, earliest_start,
-                deadline, preferred_time, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                deadline, preferred_time, created_at, updated_at, original_duration,
+                remaining_minutes, min_block_minutes, max_blocks
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(data["title"]).strip(), data.get("notes", ""),
                 data.get("priority", "medium"), data.get("category", "Personal"),
                 int(data.get("duration", 60)), data.get("earliest_start"),
-                data.get("deadline"), preferred, now, now,
+                data.get("deadline"), preferred, now, now, int(data.get("duration", 60)),
+                data.get("remaining_minutes"), data.get("min_block_minutes"), data.get("max_blocks", 1),
             ),
         )
         task_id = cursor.lastrowid
@@ -281,15 +302,15 @@ def create_task(data, auto_allocate=False):
             horizon = timedelta(days=30)
             horizon_end = min(horizon_start, datetime.max - horizon) + horizon
             candidates = find_candidate_slots(
-                snapshot, db.get_all_events(), db.get_user_preferences(),
+                {**snapshot, "duration": effort_remaining(snapshot)}, db.get_all_events(), db.get_user_preferences(),
                 snapshot["earliest_start"], snapshot["deadline"],
                 schedule_start, horizon_end,
             )
             if candidates:
                 _, start, end = candidates[0]
-                fact_ids.append(_schedule_allocation(conn, snapshot, start, end, False))
+                fact_ids.append(_schedule_allocation(conn, snapshot, start, end, False, schedule_start))
         _record_change(
-            conn, task_id, "create", {"task": None, "allocation": None}, fact_ids
+            conn, task_id, "create", {"task": None, "allocations": []}, fact_ids
         )
         return _task_row(conn, task_id)
 
@@ -300,6 +321,7 @@ def _normalize_task_changes(data):
     allowed = {
         "title", "notes", "priority", "category", "duration",
         "earliest_start", "deadline", "preferred_time",
+        "remaining_minutes", "min_block_minutes", "max_blocks",
     }
     invalid = set(data) - allowed
     if invalid:
@@ -314,6 +336,25 @@ def _normalize_task_changes(data):
     return changes
 
 
+def _calendar_intervals(conn, excluding=None):
+    return [{"start": row[0], "end": row[1]} for row in conn.execute(
+        "SELECT start_time, end_time FROM events WHERE id IS NOT ?", (excluding,)
+    )]
+
+
+def check_block_budget(task, lengths):
+    remaining = effort_remaining(task)
+    if len(lengths) > task.get("max_blocks", 1):
+        raise ValueError("This task has reached its work-block limit")
+    if task.get("max_blocks", 1) == 1 and lengths and lengths[0] != remaining:
+        raise ValueError("An uninterrupted block must cover all remaining work")
+    minimum = min(task.get("min_block_minutes") or 30, remaining)
+    if task.get("max_blocks", 1) > 1 and any(length < minimum for length in lengths):
+        raise ValueError(f"Work blocks need at least {minimum} minutes")
+    if sum(lengths) > remaining:
+        raise ValueError("Planned work blocks exceed the remaining effort")
+
+
 def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                                allocation_id=None, toggle_lock=False, expected_interval=None):
     changes = _normalize_task_changes(data)
@@ -322,100 +363,109 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
         raise ValueError("locked must be a boolean")
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        current = _task_row(conn, task_id)
+        before = task_state(conn, task_id)
+        current = before["task"]
         if not current:
             return None
-        before = task_state(conn, task_id)
-        allocation = current["allocation"]
-        if allocation_id is not None and (
-            not allocation or allocation["id"] != allocation_id
-        ):
+        allocation = next((block for block in before["allocations"] if block["id"] == allocation_id), None)
+        if allocation_id is not None and allocation is None:
             raise EventConflictError("Task allocation has changed")
         if expected_interval is not None and (
             not allocation or tuple(
-                allocation_endpoint(allocation[field])[1] for field in ("start", "end")
+                allocation_endpoint(allocation[field])[1] for field in ("start_time", "end_time")
             ) != expected_interval
         ):
             raise EventConflictError("Event time has changed. Refresh and try again.")
         if toggle_lock:
+            if not allocation:
+                raise ValueError("Select the work block to lock")
             locked = not allocation["locked"]
         if (times_requested or locked is not None) and not allocation:
-            raise ValueError("Task has no allocation")
-        projected = {**current, **changes}
-        _validate_payload({**projected, "preferred_time": data.get(
-            "preferred_time", current["preferred_time"]
-        )}, partial=True)
-        temporal_change = any(
-            field in changes for field in ("duration", "earliest_start", "deadline")
-        )
-        allocation_removed = False
-        proposed_start = start if start is not None else (allocation or {}).get("start")
-        proposed_end = end if end is not None else (allocation or {}).get("end")
+            raise ValueError("Select the work block to edit")
+        if times_requested and allocation["work_outcome"] != "planned":
+            raise ValueError("Reported work blocks retain their historical times")
+        proposed_start = start if start is not None else (allocation or {}).get("start_time")
+        proposed_end = end if end is not None else (allocation or {}).get("end_time")
         if allocation and allocation["locked"]:
             if locked is False and (changes or times_requested):
                 raise LockedEventError("Unlock the allocation in a separate action")
             if times_requested and any(
                 allocation_endpoint(proposed)[0].astimezone(timezone.utc)
                 != allocation_endpoint(allocation[field])[0].astimezone(timezone.utc)
-                for field, proposed in (("start", proposed_start), ("end", proposed_end))
+                for field, proposed in (("start_time", proposed_start), ("end_time", proposed_end))
             ):
                 raise LockedEventError("Locked allocations cannot be moved or resized")
 
+        projected = {**current, **changes}
+        _validate_payload({**projected, "preferred_time": json.loads(projected["preferred_time"])
+                           if projected["preferred_time"] else None}, partial=True)
+        now = schedule_now(preserve_instant=True)
+        preferences = db._preferences(conn)
         fact_ids = []
-        if allocation and (times_requested or temporal_change):
-            try:
-                start_wall, end_wall = _allocation_bounds(
-                    projected, proposed_start, proposed_end,
-                    db.get_user_preferences(),
-                    [event for event in db.get_all_events() if event["id"] != allocation["id"]],
-                    check_now=times_requested,
-                )
-            except (ValueError, EventConflictError):
-                if allocation["locked"]:
-                    raise ValueError("This edit would invalidate a locked allocation") from None
-                if times_requested:
-                    raise
-                fact_ids.append(record_task_fact(conn, task_id, "unschedule", before["allocation"]))
-                conn.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
-                allocation_removed = True
+        if times_requested:
+            length = (_allocation_minutes(allocation) if projected["max_blocks"] > 1
+                      else effort_remaining(projected))
+            start_wall, end_wall = _allocation_bounds(
+                {**projected, "duration": length}, proposed_start, proposed_end,
+                preferences, _calendar_intervals(conn, allocation_id), now,
+            )
+            conn.execute("UPDATE events SET start_time = ?, end_time = ?, duration = ? WHERE id = ?",
+                         (start_wall.isoformat(), end_wall.isoformat(), length, allocation_id))
+        if locked is not None:
+            conn.execute("UPDATE events SET locked = ? WHERE id = ?", (int(locked), allocation_id))
 
-        set_clause = ", ".join(f"{key} = ?" for key in changes)
-        if set_clause:
-            values = list(changes.values()) + [
-                datetime.now().isoformat(timespec="microseconds"), task_id
-            ]
+        if {"duration", "remaining_minutes", "min_block_minutes", "max_blocks", "earliest_start", "deadline"} & changes.keys():
+            fact_ids.extend(_reconcile_future_work(conn, projected, now, preserve_id=allocation_id if times_requested else None))
+
+        if changes:
+            set_clause = ", ".join(f"{key} = ?" for key in changes)
             conn.execute(
-                f"UPDATE tasks SET {set_clause}, updated_at = ? WHERE id = ?",
-                values,
+                f"UPDATE tasks SET original_duration = COALESCE(original_duration, duration), "
+                f"{set_clause}, updated_at = ? WHERE id = ?",
+                (*changes.values(), datetime.now().isoformat(timespec="microseconds"), task_id),
             )
-        if allocation and not allocation_removed and (changes or times_requested or locked is not None):
-            event_values = {
-                field: projected[field] for field in (
-                    "title", "priority", "category", "duration", "earliest_start",
-                    "deadline", "preferred_time", "notes",
-                ) if field in changes
-            }
-            if times_requested:
-                event_values.update(start_time=start_wall.isoformat(), end_time=end_wall.isoformat())
-            if locked is not None:
-                event_values["locked"] = int(locked)
-            set_event_fields = ", ".join(f"{key} = ?" for key in event_values)
-            values = list(event_values.values())
-            values.extend([datetime.now().isoformat(timespec="microseconds"), task_id])
-            conn.execute(
-                f"UPDATE events SET {set_event_fields}, updated_at = ? WHERE task_id = ?",
-                values,
-            )
+        if times_requested or locked is not None:
+            conn.execute("UPDATE events SET updated_at = ? WHERE id = ?",
+                         (datetime.now().isoformat(timespec="microseconds"), allocation_id))
+        removed = bool(fact_ids)
         if changes or times_requested or locked is not None:
-            fact_ids.append(record_task_fact(conn, task_id, "update", current))
-            operation = "update" if locked is None or changes or times_requested else (
-                "lock" if locked else "unlock"
-            )
+            fact_ids.append(record_task_fact(conn, task_id, "update", before))
+            operation = "update" if locked is None or changes or times_requested else ("lock" if locked else "unlock")
             _record_change(conn, task_id, operation, before, fact_ids)
-        result = _task_row(conn, task_id)
-        if allocation_removed:
+        result = _task_row(conn, task_id, now)
+        if removed:
             result["allocation_removed"] = True
         return result
+
+
+def _reconcile_future_work(conn, task, now, preserve_id=None):
+    task_id = task["id"]
+    active = _future_work(task_state(conn, task_id)["allocations"], now)
+    instant = resolve_local_datetime(now).astimezone(timezone.utc)
+    protected = {block["id"] for block in active if block["locked"] or block["id"] == preserve_id
+                 or resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) <= instant}
+    preferences = db._preferences(conn)
+    # Locks and the block explicitly moved by this edit must survive or reject the edit.
+    active.sort(key=lambda block: block["id"] not in protected)
+    lengths = []
+    removed = []
+    for block in active:
+        begin, end = block["start_time"], block["end_time"]
+        length = _allocation_minutes(block)
+        try:
+            check_block_budget(task, [*lengths, length])
+            _allocation_bounds(
+                {**task, "duration": length}, begin, end, preferences, (),
+                check_now=False,
+            )
+        except ValueError:
+            if block["id"] in protected:
+                raise ValueError("This edit would invalidate a protected work block") from None
+            removed.append(record_task_fact(conn, task_id, "unschedule", block))
+            conn.execute("DELETE FROM events WHERE id = ?", (block["id"],))
+        else:
+            lengths.append(length)
+    return removed
 
 
 def update_task(task_id, data):
@@ -425,27 +475,26 @@ def update_task(task_id, data):
 def unschedule_task(task_id, allocation_id=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        task = _task_row(conn, task_id)
-        if not task:
-            return None
-        if allocation_id is not None and (task["allocation"] or {}).get("id") != allocation_id:
-            raise EventConflictError("Task allocation has changed")
-        if not task["allocation"]:
-            return task
-        if task["allocation"]["locked"]:
-            raise ValueError("Locked allocations cannot be removed")
         before = task_state(conn, task_id)
-        fact_id = record_task_fact(conn, task_id, "unschedule", before["allocation"])
-        conn.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
-        conn.execute(
-            "UPDATE tasks SET updated_at = ? WHERE id = ?",
-            (datetime.now().isoformat(timespec="microseconds"), task_id),
-        )
-        _record_change(conn, task_id, "unschedule", before, [fact_id])
+        if not before["task"]:
+            return None
+        blocks = [block for block in before["allocations"] if (
+            block["id"] == allocation_id if allocation_id is not None else block["work_outcome"] == "planned"
+        )]
+        if allocation_id is not None and not blocks:
+            raise EventConflictError("Task allocation has changed")
+        if any(block["locked"] or block["work_outcome"] != "planned" for block in blocks):
+            raise ValueError("Locked or reported work blocks cannot be removed")
+        fact_ids = []
+        for block in blocks:
+            fact_ids.append(record_task_fact(conn, task_id, "unschedule", block))
+            conn.execute("DELETE FROM events WHERE id = ?", (block["id"],))
+        if fact_ids:
+            _record_change(conn, task_id, "unschedule", before, fact_ids)
         return _task_row(conn, task_id)
 
 
-def schedule_task(task_id, start, end=None, locked=False):
+def schedule_task(task_id, start, end=None, locked=False, planned_minutes=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         task = _task_row(conn, task_id)
@@ -453,43 +502,89 @@ def schedule_task(task_id, start, end=None, locked=False):
             return None
         if task["status"] != "open":
             raise ValueError("Only open tasks can be scheduled")
-        if task["allocation"]:
-            raise ValueError("Task already has an allocation")
         if not isinstance(start, str):
             raise ValueError("Allocation start is required")
+        if planned_minutes is not None:
+            planned_minutes = positive_integer(planned_minutes, "planned_minutes")
         before = task_state(conn, task_id)
-        fact_id = _schedule_allocation(conn, task, start, end, locked)
+        fact_id = _schedule_allocation(conn, task, start, end, locked, planned_minutes=planned_minutes)
         _record_change(conn, task_id, "schedule", before, [fact_id])
         return _task_row(conn, task_id)
 
 
-def _schedule_allocation(conn, task, start, end, locked):
-    start_aware, _ = allocation_endpoint(start)
+def _schedule_allocation(conn, task, start, end, locked, now=None, *, planned_minutes=None):
+    now = now or schedule_now(preserve_instant=True)
+    active = _future_work(task_state(conn, task["id"])["allocations"], now)
+    lengths = [_allocation_minutes(block) for block in active]
+    length = planned_minutes
     if end is None:
-        end = start_aware.astimezone(timezone.utc) + timedelta(minutes=task["duration"])
+        length = length if length is not None else effort_remaining(task) - sum(lengths)
+        if length <= 0:
+            raise ValueError("There is no unallocated remaining work")
+        start_aware, _ = allocation_endpoint(start)
+        end = start_aware.astimezone(timezone.utc) + timedelta(minutes=length)
+    else:
+        length = length if length is not None else elapsed_minutes(start, end)
+    if length <= 0:
+        raise ValueError("Work blocks must have positive duration")
+    check_block_budget(task, [*lengths, length])
     start_wall, end_wall = _allocation_bounds(
-        task, start, end, db.get_user_preferences(), db.get_all_events(),
+        {**task, "duration": length}, start, end, db._preferences(conn), _calendar_intervals(conn), now,
     )
-    start_value, end_value = start_wall.isoformat(), end_wall.isoformat()
+    return insert_work_block(conn, task, start_wall, end_wall, length, locked)
+
+
+def insert_work_block(conn, task, start, end, minutes, locked=False):
     cursor = conn.execute(
-        """
-        INSERT INTO events (
-            title, priority, type, category, start_time, end_time, locked,
-            duration, earliest_start, deadline, preferred_time, notes, task_id
-        ) VALUES (?, ?, 'floating', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            task["title"], task["priority"], task["category"], start_value,
-            end_value, 1 if locked else 0, task["duration"],
-            task["earliest_start"], task["deadline"],
-            json.dumps(task["preferred_time"]) if task["preferred_time"] else None,
-            task["notes"], task["id"],
-        ),
+        "INSERT INTO events (title, priority, type, category, start_time, end_time, locked, duration, task_id) "
+        "VALUES (?, ?, 'floating', ?, ?, ?, ?, ?, ?)",
+        (task["title"], task["priority"], task["category"], start.isoformat(), end.isoformat(),
+         int(locked), minutes, task["id"]),
     )
     return record_task_fact(conn, task["id"], "schedule", {
-        "event_id": cursor.lastrowid, "start": start_value, "end": end_value,
+        "event_id": cursor.lastrowid, "start": start.isoformat(), "end": end.isoformat(),
     })
 
+
+def report_work(task_id, block_id, data):
+    if data.keys() - {"outcome", "actual_minutes", "remaining_minutes"}:
+        raise ValueError("Unsupported work report fields")
+    with db.get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        before = task_state(conn, task_id)
+        task = before["task"]
+        block = next((block for block in before["allocations"] if block["id"] == block_id), None)
+        if not task or not block:
+            return None
+        now = schedule_now(preserve_instant=True)
+        if resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) > resolve_local_datetime(now).astimezone(timezone.utc):
+            raise ValueError("Work can be reported once its block has started")
+        outcome = data.get("outcome", block["work_outcome"])
+        actual = data.get("actual_minutes", block["work_actual_minutes"])
+        if outcome not in ("completed", "missed"):
+            raise ValueError("Report the block as completed or missed")
+        if block["work_outcome"] != "planned" and outcome != block["work_outcome"]:
+            raise ValueError("Undo the original report before changing its outcome")
+        if actual is not None:
+            if outcome != "completed":
+                raise ValueError("Actual effort requires completed work")
+            actual = positive_integer(actual, "actual_minutes")
+        if "remaining_minutes" in data and (task["status"] != "open" or outcome != "completed"):
+            raise ValueError("Update remaining effort on an open task when reporting completed work")
+        version = datetime.now().isoformat(timespec="microseconds")
+        conn.execute("UPDATE events SET work_outcome = ?, work_actual_minutes = ?, updated_at = ? WHERE id = ?",
+                     (outcome, actual, version, block_id))
+        facts = []
+        if "remaining_minutes" in data:
+            remaining = positive_integer(data["remaining_minutes"], "remaining_minutes")
+            facts.extend(_reconcile_future_work(conn, {**task, "remaining_minutes": remaining}, now))
+            conn.execute("UPDATE tasks SET remaining_minutes = ?, updated_at = ? WHERE id = ?",
+                         (remaining, version, task_id))
+        facts.append(record_task_fact(conn, task_id, "update", {
+            "event_id": block_id, "outcome": outcome, "actual_minutes": actual,
+        }))
+        _record_change(conn, task_id, "report_work", before, facts)
+        return _task_row(conn, task_id, now)
 
 
 def transition_task(task_id, status, actual_duration=None):
@@ -502,7 +597,14 @@ def transition_task(task_id, status, actual_duration=None):
             return None
         if task["status"] == status:
             return task
-        if status in {"completed", "cancelled"} and task["allocation"] and task["allocation"]["locked"]:
+        before = task_state(conn, task_id)
+        now = resolve_local_datetime(schedule_now(preserve_instant=True)).astimezone(timezone.utc)
+        future = [
+            block for block in before["allocations"]
+            if block["work_outcome"] == "planned"
+            and resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) >= now
+        ]
+        if status in {"completed", "cancelled"} and any(block["locked"] for block in future):
             raise ValueError("Locked allocations must be unlocked before this action")
         if status == "open" and task["status"] != "completed":
             raise ValueError("Only completed tasks can be reopened")
@@ -511,10 +613,9 @@ def transition_task(task_id, status, actual_duration=None):
         operation = "reopen" if status == "open" else (
             "complete" if status == "completed" else "cancel"
         )
-        before = task_state(conn, task_id)
         fact_id = record_task_fact(conn, task_id, operation, task)
         if status in {"completed", "cancelled"}:
-            conn.execute("DELETE FROM events WHERE task_id = ?", (task_id,))
+            conn.executemany("DELETE FROM events WHERE id = ?", [(block["id"],) for block in future])
         completed_at = datetime.now().isoformat(timespec="microseconds") if status == "completed" else None
         conn.execute(
             "UPDATE tasks SET status = ?, completed_at = ?, actual_duration = ?, updated_at = ? WHERE id = ?",
@@ -530,7 +631,7 @@ def delete_task(task_id):
         task = _task_row(conn, task_id)
         if not task:
             return False
-        if task["allocation"] and task["allocation"]["locked"]:
+        if any(block["locked"] for block in task["allocations"]):
             raise ValueError("Locked allocations must be unlocked before deletion")
         before = task_state(conn, task_id)
         fact_id = record_task_fact(conn, task_id, "delete", task)

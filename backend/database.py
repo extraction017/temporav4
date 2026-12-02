@@ -117,6 +117,23 @@ class DatabaseManager:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
                 if "task_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+                if "work_outcome" not in columns:
+                    conn.execute(
+                        "ALTER TABLE events ADD COLUMN work_outcome TEXT NOT NULL DEFAULT 'planned' "
+                        "CHECK(work_outcome IN ('planned', 'completed', 'missed'))"
+                    )
+                    conn.execute(
+                        "ALTER TABLE events ADD COLUMN work_actual_minutes INTEGER "
+                        "CHECK(work_actual_minutes IS NULL OR (work_actual_minutes > 0 AND work_outcome = 'completed'))"
+                    )
+            task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+            if task_columns and "original_duration" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN original_duration INTEGER CHECK(original_duration > 0)")
+                conn.execute("UPDATE tasks SET original_duration = duration")
+                conn.execute("ALTER TABLE tasks ADD COLUMN remaining_minutes INTEGER CHECK(remaining_minutes > 0)")
+                conn.execute("ALTER TABLE tasks ADD COLUMN min_block_minutes INTEGER CHECK(min_block_minutes > 0)")
+                conn.execute("ALTER TABLE tasks ADD COLUMN max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12)")
+            conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
             ).fetchone()
@@ -221,7 +238,8 @@ class DatabaseManager:
                 event for event in events
                 if parse_datetime(event["end"]) >= cutoff
             ]
-            return sorted(future, key=lambda event: parse_datetime(event["start"]))
+            return sorted((self._project_task_metadata(conn, event) for event in future),
+                          key=lambda event: parse_datetime(event["start"]))
     
     def get_event_by_id(self, event_id):
         """Retrieve a single event by ID."""
@@ -235,7 +253,7 @@ class DatabaseManager:
         if not event or not event.get("task_id"):
             return event
         task = conn.execute(
-            "SELECT title, notes, priority, category, duration, earliest_start, "
+            "SELECT title, notes, priority, category, earliest_start, "
             "deadline, preferred_time, status FROM tasks WHERE id = ?",
             (event["task_id"],),
         ).fetchone()
@@ -243,11 +261,10 @@ class DatabaseManager:
             return event
         if task["status"] != "open":
             event["task_status"] = task["status"]
-        for field in ("title", "notes", "priority", "category", "duration",
+        for field in ("title", "notes", "priority", "category",
                       "earliest_start", "deadline"):
             event[field] = task[field]
-        if task["preferred_time"] is not None:
-            event["preferred_time"] = json.loads(task["preferred_time"])
+        event["preferred_time"] = json.loads(task["preferred_time"]) if task["preferred_time"] else None
         return event
     
     def _insert_event(self, conn, event_dict, history_operation=None):
@@ -765,6 +782,8 @@ class DatabaseManager:
             event['preferred_time'] = json.loads(row['preferred_time'])
         if row['task_id'] is not None:
             event['task_id'] = row['task_id']
+            event['work_outcome'] = row['work_outcome']
+            event['work_actual_minutes'] = row['work_actual_minutes']
         
         return event
     
@@ -784,7 +803,8 @@ class DatabaseManager:
                 if parse_datetime(event["start"]) < end
                 and parse_datetime(event["end"]) > start
             ]
-            return sorted(matching, key=lambda event: parse_datetime(event["start"]))
+            return sorted((self._project_task_metadata(conn, event) for event in matching),
+                          key=lambda event: parse_datetime(event["start"]))
     
     @staticmethod
     def _preferences(conn, *, versioned=False):

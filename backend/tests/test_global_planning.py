@@ -131,7 +131,7 @@ def test_existing_invalid_allocation_still_blocks_overlapping_proposals(client):
     assert capacity["retained_task_demand_minutes"] == 60
     assert (capacity["free_minutes"], capacity["demand_minutes"], capacity["remaining_minutes"]) == (90, 120, 30)
     assert _apply(client, plan).status_code == 200
-    assert client.get(f"/tasks/{existing}").get_json()["allocation"]["start"] == "2027-01-11T09:00:00"
+    assert client.get(f"/tasks/{existing}").get_json()["allocations"][0]["start"] == "2027-01-11T09:00:00"
 
 
 def test_fragmentation_diagnosis_is_distinct_from_insufficient_total_minutes(client):
@@ -178,7 +178,7 @@ def test_alternatives_are_exact_and_apply_or_undo_independently(client, choose_a
     assert client.get(f"/tasks/{extra}").get_json()["scheduled"]
     assert client.get(f"/tasks/{urgent}").get_json()["scheduled"] is not choose_alternative
     assert client.post("/undo").status_code == 200
-    assert client.get(f"/tasks/{held}").get_json()["allocation"]["start"] == "2027-01-11T10:00:00"
+    assert client.get(f"/tasks/{held}").get_json()["allocations"][0]["start"] == "2027-01-11T10:00:00"
     assert not client.get(f"/tasks/{extra}").get_json()["scheduled"]
     assert not client.get(f"/tasks/{urgent}").get_json()["scheduled"]
 
@@ -198,7 +198,7 @@ def test_undo_restores_the_prior_block_under_edited_availability(client, later_c
     task = _create(client, "Prior block", 60, "09:00", "16:00")
     endpoint = f"/tasks/{task}"
     assert client.post(f"{endpoint}/schedule", json={"start": "2027-01-11T09:00"}).status_code == 200
-    previous = client.get(endpoint).get_json()["allocation"]
+    previous = client.get(endpoint).get_json()["allocations"][0]
     new_week = [[["12:00", "17:00"]]] + [[]] * 6
     assert client.put("/preferences", json={"availability": new_week}).status_code == 200
     plan = client.post("/planning/preview").get_json()
@@ -208,7 +208,7 @@ def test_undo_restores_the_prior_block_under_edited_availability(client, later_c
     assert unchanged["metrics"]["scheduled_tasks"] == 0
     assert _apply(client, unchanged).status_code == 400
     assert _apply(client, plan).status_code == 200
-    applied = client.get(endpoint).get_json()["allocation"]
+    applied = client.get(endpoint).get_json()["allocations"][0]
     undo_id = client.get("/history/undo-status").get_json()["last_operation"]["id"]
     if later_commitment:
         # A calendar write without a local undo operation still blocks restoration.
@@ -217,11 +217,11 @@ def test_undo_restores_the_prior_block_under_edited_availability(client, later_c
             "start": previous["start"], "end": previous["end"], "locked": True,
         })
         assert client.post("/undo", json={"operation_id": undo_id}).status_code == 409
-        assert client.get(endpoint).get_json()["allocation"] == applied
+        assert client.get(endpoint).get_json()["allocations"][0] == applied
         assert db.get_event_by_id(conflict["id"])["locked"]
     else:
         assert client.post("/undo", json={"operation_id": undo_id}).status_code == 200
-        assert client.get(endpoint).get_json()["allocation"] == previous
+        assert client.get(endpoint).get_json()["allocations"][0] == previous
         assert client.get("/preferences").get_json()["availability"] == new_week
 
 
@@ -282,5 +282,5 @@ def test_generated_previews_apply_the_exact_times(client, seed):
     assert response.status_code == 200, response.get_json()
     assert response.get_json()["applied"] == len(changes)
     for change in changes:
-        allocation = client.get(f"/tasks/{change['task_id']}").get_json()["allocation"]
+        allocation = client.get(f"/tasks/{change['task_id']}").get_json()["allocations"][0]
         assert (allocation["start"], allocation["end"]) == (change["new_start"], change["new_end"])

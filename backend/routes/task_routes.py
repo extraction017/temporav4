@@ -4,7 +4,7 @@ from flask import Blueprint, jsonify, request
 from database import EventConflictError, LockedEventError
 from utils.scheduling_validation import positive_integer, validate_metadata
 from task_service import (
-    create_task, delete_task, get_task, list_tasks, schedule_task,
+    create_task, delete_task, get_task, list_tasks, report_work, schedule_task,
     transition_task, unschedule_task, update_task,
 )
 
@@ -50,7 +50,8 @@ def allocate_task(task_id):
     data = json_object()
     try:
         validate_metadata(data)
-        task = schedule_task(task_id, data.get("start"), data.get("end"), data.get("locked", False))
+        task = schedule_task(task_id, data.get("start"), data.get("end"), data.get("locked", False),
+                             data.get("planned_minutes"))
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
     except EventConflictError as error:
         return jsonify({"error": str(error)}), 409
@@ -65,6 +66,15 @@ def deallocate_task(task_id):
         return (jsonify(task), 200) if task else (jsonify({"error": "Task not found"}), 404)
     except ValueError as error:
         return jsonify({"error": str(error)}), 409
+
+
+@tasks_bp.route("/tasks/<int:task_id>/allocations/<int:block_id>/report", methods=["PUT"])
+def report_allocation(task_id, block_id):
+    try:
+        task = report_work(task_id, block_id, json_object())
+        return (jsonify(task), 200) if task else (jsonify({"error": "Work block not found"}), 404)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
 
 
 @tasks_bp.route("/tasks/<int:task_id>/complete", methods=["POST"])

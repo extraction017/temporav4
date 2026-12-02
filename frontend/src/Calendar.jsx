@@ -401,7 +401,8 @@ const Calendar = ({ theme, onThemeChange }) => {
           : 'event-fixed';
       return {
         ...event,
-        editable: !event.locked,
+        editable: !event.locked && (!event.work_outcome || event.work_outcome === 'planned')
+          && (!event.task_status || event.task_status === 'open'),
         durationEditable: !event.locked && type !== 'floating',
         interactive: true,
         color: `var(--event-${event.category.toLowerCase()}-surface, var(--event-fixed))`,
@@ -418,7 +419,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     ...(planPreview?.moves || []),
     ...(planPreview?.new_allocations || []),
   ].map(move => ({
-    id: move.id == null ? `proposal-task-${move.task_id}` : `proposal-event-${move.id}`,
+    id: move.id == null ? `proposal-task-${move.task_id}-${move.new_start}` : `proposal-event-${move.id}`,
     title: move.title,
     start: move.new_start,
     end: move.new_end,

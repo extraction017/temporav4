@@ -111,9 +111,9 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Quick note', lane).waitFor();
   await page.reload({ waitUntil: 'domcontentloaded' });
   await button('Quick note', lane).waitFor();
-  assert.equal((await task('Quick note')).allocation, null);
+  assert.equal((await task('Quick note')).allocations.length, 0);
 
-  const original = (await task('Flexible review')).allocation.start;
+  const original = (await task('Flexible review')).allocations[0].start;
   await button('Plan').click();
   assert.equal(await page.locator('.event-proposed').count(), 0);
   const [preview] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
@@ -144,7 +144,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await review.getByText('Flexible review keeps its existing time in this option.').waitFor();
   assert.equal(await page.locator('.event-proposed').getByText('Urgent handoff').count(), 0);
   await review.getByRole('heading', { name: /Could not schedule/ }).waitFor();
-  assert.equal((await task('Flexible review')).allocation.start, original);
+  assert.equal((await task('Flexible review')).allocations[0].start, original);
   const externalEdit = await page.request.put(`${origin}/api/preferences`, { data: { sleep_start: '22:30' } });
   assert.equal(externalEdit.status(), 200);
   const [stale] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
@@ -156,14 +156,14 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await alternative.check();
   const [appliedAlternative] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
   assert.equal(appliedAlternative.status(), 200);
-  assert.equal((await task('Flexible review')).allocation.start, original);
-  assert.equal((await task('Urgent handoff')).allocation, null);
-  assert.ok((await task('Quick note')).allocation);
+  assert.equal((await task('Flexible review')).allocations[0].start, original);
+  assert.equal((await task('Urgent handoff')).allocations.length, 0);
+  assert.ok((await task('Quick note')).allocations[0]);
   const undoAlternative = lane.getByRole('button', { name: /Undo last change/ });
   const [undoneAlternative] = await Promise.all([post('/undo'), undoAlternative.click()]);
   assert.equal(undoneAlternative.status(), 200);
   await button('Quick note', lane).waitFor();
-  assert.equal((await task('Quick note')).allocation, null);
+  assert.equal((await task('Quick note')).allocations.length, 0);
 
   await button('Plan').click();
   await button('Generate plan', review).click();
@@ -180,7 +180,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
     assert.equal(applied.status(), 200);
     await lane.waitFor();
     assert.equal(await undo.count(), 0);
-    assert.notEqual((await task('Flexible review')).allocation.start, original);
+    assert.notEqual((await task('Flexible review')).allocations[0].start, original);
   } finally {
     release();
   }
@@ -188,8 +188,8 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   const [undone] = await Promise.all([post('/undo'), undo.click()]);
   assert.equal(undone.status(), 200);
   assert.equal((await undone.json()).operation, 'optimize');
-  assert.equal((await task('Flexible review')).allocation.start, original);
-  assert.equal((await task('Urgent handoff')).allocation, null);
+  assert.equal((await task('Flexible review')).allocations[0].start, original);
+  assert.equal((await task('Urgent handoff')).allocations.length, 0);
 
   const note = await task('Quick note');
   assert.equal((await page.request.post(`${origin}/api/tasks/${note.id}/cancel`, { data: {} })).status(), 200);
@@ -209,7 +209,36 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await page.locator('.App[data-theme="light"]').waitFor();
   assert.equal(await current.isChecked(), true);
   await button('Done', review).click();
-  assert.equal((await task('Flexible review')).allocation.start, original);
-  assert.equal((await task('Urgent handoff')).allocation, null);
+  assert.equal((await task('Flexible review')).allocations[0].start, original);
+  assert.equal((await task('Urgent handoff')).allocations.length, 0);
+  await button('Tasks', page.getByRole('navigation')).click();
+  await page.locator('.new-menu summary').click();
+  await button('Task').click();
+  const editor = page.getByRole('dialog', { name: 'New task' });
+  await editor.getByLabel('Title').fill('Split workshop');
+  await editor.getByLabel('Duration (minutes)').fill('120');
+  await editor.getByText('Scheduling options').click();
+  await editor.getByLabel('Allow splitting').check();
+  const [advanced] = await Promise.all([post('/tasks'), button('Add to inbox', editor).click()]);
+  assert.equal(advanced.status(), 201);
+  await button('Split workshop', lane).click();
+  const work = taskDialog.getByRole('region', { name: 'Work blocks' });
+  await work.getByText('Add work block').click();
+  const blockDay = new Date(`${original}Z`);
+  blockDay.setUTCDate(blockDay.getUTCDate() + 7);
+  const day = blockDay.toISOString().slice(0, 10);
+  const workshopId = (await advanced.json()).id;
+  for (const hour of [14, 15]) {
+    await work.getByLabel('Block starts').fill(`${day}T${hour}:00`);
+    await work.getByLabel('Planned minutes').fill('45');
+    const [scheduled] = await Promise.all([post(`/tasks/${workshopId}/schedule`), button('Schedule block', work).click()]);
+    assert.equal(scheduled.status(), 200);
+    await page.waitForFunction(() => document.querySelector('.task-work input[type="datetime-local"]')?.value === '');
+  }
+  await work.getByText('2h remaining · 1h 30m allocated').waitFor();
+  assert.equal((await task('Split workshop')).unallocated_minutes, 30);
+  await button('Lock', work).first().click();
+  await button('Unlock', work).waitFor();
+  assert.deepEqual((await task('Split workshop')).allocations.map(block => block.locked), [true, false]);
   assert.deepEqual(errors, []);
 });

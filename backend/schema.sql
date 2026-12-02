@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS events (
     -- Preferred time window (stored as JSON string)
     preferred_time TEXT,        -- JSON: {"enabled": bool, "start": "HH:MM", "end": "HH:MM"}
     task_id INTEGER,             -- Optional durable task identity for floating allocations
+    work_outcome TEXT NOT NULL DEFAULT 'planned'
+        CHECK(work_outcome IN ('planned', 'completed', 'missed')),
+    work_actual_minutes INTEGER CHECK(work_actual_minutes IS NULL OR
+        (work_actual_minutes > 0 AND work_outcome = 'completed')),
     
     -- Extra information field
     notes TEXT,                 -- Optional notes/extra info (max 200 chars enforced in app)
@@ -34,7 +38,8 @@ CREATE TABLE IF NOT EXISTS events (
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
     
     -- Foreign key for recurring instances
-    FOREIGN KEY (parent_id) REFERENCES events(id) ON DELETE CASCADE
+    FOREIGN KEY (parent_id) REFERENCES events(id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE RESTRICT
 );
 
 -- Critical indexes for performance (MVP - only 2 indexes)
@@ -50,7 +55,7 @@ CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);
 CREATE INDEX IF NOT EXISTS idx_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_priority ON events(priority);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_events_task_id
+CREATE INDEX IF NOT EXISTS idx_events_task_allocations
     ON events(task_id) WHERE task_id IS NOT NULL;
 
 -- Durable task identity is independent from calendar allocation.
@@ -63,6 +68,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     category TEXT NOT NULL DEFAULT 'Personal'
         CHECK(category IN ('Work', 'Meeting', 'Personal', 'Recreational', 'Meal')),
     duration INTEGER NOT NULL CHECK(duration > 0),
+    original_duration INTEGER CHECK(original_duration IS NULL OR original_duration > 0),
+    remaining_minutes INTEGER CHECK(remaining_minutes IS NULL OR remaining_minutes > 0),
+    min_block_minutes INTEGER CHECK(min_block_minutes IS NULL OR min_block_minutes > 0),
+    max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12),
     earliest_start TEXT,
     deadline TEXT,
     preferred_time TEXT,

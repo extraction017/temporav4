@@ -34,8 +34,8 @@ def test_preview_preserves_a_valid_allocation_that_cannot_be_moved(monkeypatch):
     assert client.post("/planning/apply", json={
         key: preview[key] for key in ("plan_id", "moves", "new_allocations")
     }).status_code == 200
-    assert client.get(f"/tasks/{quiet['id']}").get_json()["allocation"]["start"] == start
-    assert client.get(f"/tasks/{urgent['id']}").get_json()["allocation"] is None
+    assert client.get(f"/tasks/{quiet['id']}").get_json()["allocations"][0]["start"] == start
+    assert client.get(f"/tasks/{urgent['id']}").get_json()["allocations"] == []
 
 
 def test_task_can_be_created_without_an_allocation():
@@ -60,7 +60,7 @@ def test_completion_preserves_identity_and_reopen_does_not_restore_allocation():
     reopened = client.post(f"/tasks/{task['id']}/reopen")
     assert reopened.status_code == 200
     assert reopened.get_json()["id"] == task["id"]
-    assert reopened.get_json()["allocation"] is None
+    assert reopened.get_json()["allocations"] == []
 
 
 def test_task_allocation_can_be_removed_without_removing_task():
@@ -130,7 +130,7 @@ def test_allocated_task_metadata_is_authoritative_and_calendar_projects_it():
     updated = client.put(
         f"/tasks/{task['id']}", json={"title": "Updated", "priority": "high"}
     ).get_json()
-    event = next(item for item in client.get("/events").get_json() if item["id"] == allocated["allocation"]["id"])
+    event = next(item for item in client.get("/events").get_json() if item["id"] == allocated["allocations"][0]["id"])
     assert updated["title"] == event["title"] == "Updated"
     assert event["priority"] == "high"
 
@@ -230,7 +230,7 @@ def test_title_only_edit_preserves_a_valid_allocation():
     assert response.status_code == 200
     updated = response.get_json()
     assert updated["title"] == "Renamed"
-    assert updated["allocation"]["id"] == allocation["allocation"]["id"]
+    assert updated["allocations"][0]["id"] == allocation["allocations"][0]["id"]
 
 
 def test_duration_change_invalidates_unlocked_allocation_and_records_unschedule():
@@ -263,7 +263,7 @@ def test_combined_calendar_task_update_is_atomic_on_rejected_time_change():
     assert anchor.status_code == 201
 
     response = client.put(
-        f"/events/{allocation['allocation']['id']}",
+        f"/events/{allocation["allocations"][0]['id']}",
         json={
             "title": "Should not commit",
             "start": "2099-01-01T11:30:00",
@@ -274,7 +274,7 @@ def test_combined_calendar_task_update_is_atomic_on_rejected_time_change():
     assert response.status_code == 409
     current = client.get(f"/tasks/{task['id']}").get_json()
     assert current["title"] == "Original"
-    assert current["allocation"]["start"] == "2099-01-01T10:00:00"
+    assert current["allocations"][0]["start"] == "2099-01-01T10:00:00"
 
 
 def test_partial_task_bounds_reject_an_invalid_result_without_changes():
@@ -322,7 +322,7 @@ def test_task_completion_undo_restores_lifecycle_and_allocation():
     assert undone.status_code == 200
     restored = client.get(f"/tasks/{task['id']}").get_json()
     assert restored["status"] == "open"
-    assert restored["allocation"]["id"] == allocation["allocation"]["id"]
+    assert restored["allocations"][0]["id"] == allocation["allocations"][0]["id"]
 
 
 def test_task_unschedule_undo_restores_the_same_allocation():
@@ -335,7 +335,7 @@ def test_task_unschedule_undo_restores_the_same_allocation():
     assert removed.status_code == 200
     assert undone.status_code == 200
     restored = client.get(f"/tasks/{task['id']}").get_json()
-    assert restored["allocation"]["id"] == allocation["allocation"]["id"]
+    assert restored["allocations"][0]["id"] == allocation["allocations"][0]["id"]
 
 def _allocated_task(client, *, locked=False):
     task = client.post("/tasks", json={"title": "Scheduled work", "duration": 30}).get_json()
@@ -354,7 +354,7 @@ def _database_state():
 def test_locked_allocation_requires_a_separate_unlock_before_a_valid_move():
     client = app.test_client()
     task = _allocated_task(client, locked=True)
-    event = f"/events/{task['allocation']['id']}"
+    event = f"/events/{task["allocations"][0]['id']}"
     move = {"start": "2099-01-02T11:00:00+01:00", "end": "2099-01-02T11:30:00+01:00"}
     baseline = _database_state()
 
@@ -367,8 +367,8 @@ def test_locked_allocation_requires_a_separate_unlock_before_a_valid_move():
     assert client.post(f"{event}/lock").get_json()["event"]["locked"] is False
     assert client.put(event, json=move).status_code == 200
     assert client.post("/undo").get_json()["operation"] == "update"
-    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == {
-        **task["allocation"], "locked": False,
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocations"][0] == {
+        **task["allocations"][0], "locked": False,
     }
 
 
@@ -380,7 +380,7 @@ def test_undo_rejects_an_occupied_former_slot_without_mutating_the_database(oper
     # A commitment without an undo entry leaves the task action at the top.
     db.create_event({
         "title": "New commitment", "type": "event", "priority": "high",
-        "start": task["allocation"]["start"], "end": task["allocation"]["end"],
+        "start": task["allocations"][0]["start"], "end": task["allocations"][0]["end"],
     })
     state = _database_state()
     rejected = client.post("/undo")
@@ -403,7 +403,7 @@ def test_same_second_actions_use_database_operation_order_and_preserve_task_fact
 
     assert client.get("/history/undo-status").get_json()["last_operation"]["type"] == "complete"
     assert client.post("/undo").get_json()["operation"] == "complete"
-    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == task["allocation"]
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocations"][0] == task["allocations"][0]
     fact = db.execute_query("SELECT undone_at FROM task_history WHERE operation = 'complete'")[0]
     assert fact["undone_at"]
     assert client.post("/undo").get_json()["event_id"] == fixed["id"]
@@ -427,7 +427,7 @@ def test_mixed_plan_undo_restores_the_original_allocation_and_inbox(monkeypatch)
     }).get_json()
     previous = client.post(
         f"/tasks/{moving['id']}/schedule", json={"start": f"{day}T10:00:00"},
-    ).get_json()["allocation"]
+    ).get_json()["allocations"][0]
     inbox = client.post("/tasks", json={
         "title": "Urgent inbox task", "priority": "high", "duration": 60,
         "earliest_start": f"{day}T10:00:00", "deadline": f"{day}T11:00:00",
@@ -438,12 +438,12 @@ def test_mixed_plan_undo_restores_the_original_allocation_and_inbox(monkeypatch)
     assert client.post("/planning/apply", json={
         key: preview[key] for key in ("plan_id", "moves", "new_allocations")
     }).status_code == 200
-    assert client.get(f"/tasks/{moving['id']}").get_json()["allocation"]["start"] != previous["start"]
-    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocation"]["start"] == previous["start"]
+    assert client.get(f"/tasks/{moving['id']}").get_json()["allocations"][0]["start"] != previous["start"]
+    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocations"][0]["start"] == previous["start"]
 
     assert client.post("/undo").get_json()["operation"] == "optimize"
-    assert client.get(f"/tasks/{moving['id']}").get_json()["allocation"] == previous
-    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocation"] is None
+    assert client.get(f"/tasks/{moving['id']}").get_json()["allocations"][0] == previous
+    assert client.get(f"/tasks/{inbox['id']}").get_json()["allocations"] == []
     facts = db.execute_query(
         "SELECT operation, undone_at FROM task_history WHERE undone_at IS NOT NULL ORDER BY id"
     )
@@ -482,7 +482,7 @@ def test_legacy_task_history_is_preserved_and_does_not_block_safe_calendar_undo(
 
     assert client.post("/undo").get_json()["event_id"] == fixed["id"]
     assert client.post("/undo").status_code == 404
-    assert client.get(f"/tasks/{task['id']}").get_json()["allocation"] == task["allocation"]
+    assert client.get(f"/tasks/{task['id']}").get_json()["allocations"][0] == task["allocations"][0]
     assert len(db.execute_query("SELECT id FROM task_history")) == 2
 
 
@@ -495,10 +495,10 @@ def test_calendar_task_creation_with_allocation_is_one_operation():
     })
     assert response.status_code == 201
     task = response.get_json()
-    assert task["allocation"]
+    assert task["allocations"][0]
     assert client.post("/undo").get_json()["operation"] == "create"
     assert client.get(f"/tasks/{task['id']}").status_code == 404
-    assert db.get_event_by_id(task["allocation"]["id"]) is None
+    assert db.get_event_by_id(task["allocations"][0]["id"]) is None
     assert client.post("/undo").status_code == 404
 
 def test_upgrade_preserves_existing_lifecycle_facts_when_a_task_is_deleted(isolated_database):

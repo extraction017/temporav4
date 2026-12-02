@@ -28,7 +28,7 @@ V4 is a calendar-first planning workspace with a persistent task lane. Fixed com
 
 Weekly statistics describe scheduled time and calendar composition. Task completion remains an explicit lifecycle action.
 
-The task lane owns task lifecycle: add, edit, duration/deadline changes, completion and removal. A task remains connected to the calendar instead of becoming an independent dashboard entity. Automatic movement is proposed before apply and uses existing time as a stability preference. Task splitting is deliberately not represented as an artificial separate event; a task stays one durable item and receives a single coherent work block.
+The task lane owns task capture, requirements, progress and completion. A task can reserve one uninterrupted block or several independently lockable blocks. Task details show remaining effort, allocated time and work reports. The user can mark a missed block or record work with duration left unknown. Automatic changes remain proposals until applied.
 
 The task lane has an inbox for quick capture and opens task details on demand. The planning review replaces the task list while active, and only a requested preview draws proposals on the calendar. Preview can propose a first allocation alongside movements of existing allocations. Apply remains an explicit approval boundary. Completing, cancelling and removing an allocation are distinct actions.
 

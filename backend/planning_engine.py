@@ -1,5 +1,6 @@
 import hashlib
 import json
+from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -14,7 +15,10 @@ from scheduling.availability import interval_minutes
 from scheduling.capacity import PlanningCapacity, deadline_capacity
 from scheduling.core import Placement, ScheduleIntervals, _preferred_window, candidate_placements, task_time_bounds
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
-from task_service import _allocation_bounds, record_task_fact, record_task_operation, task_state
+from task_service import (
+    _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, effort_remaining,
+    insert_work_block, record_task_fact, record_task_operation, task_state,
+)
 
 
 class PlanRejected(Exception):
@@ -29,6 +33,7 @@ def _read_schedule(conn):
                t.priority AS task_priority, t.category AS task_category, t.duration AS task_duration,
                t.earliest_start AS task_earliest_start, t.deadline AS task_deadline,
                t.preferred_time AS task_preferred_time, t.status AS task_status,
+               t.remaining_minutes AS task_remaining, t.max_blocks AS task_max_blocks,
                t.updated_at AS task_version
         FROM events e LEFT JOIN tasks t ON e.task_id = t.id
         ORDER BY e.id
@@ -43,12 +48,11 @@ def _read_schedule(conn):
             event["preferred_time"] = json.loads(preferred) if preferred else None
             event["task_status"] = row["task_status"]
             event["_task_version"] = row["task_version"]
+            event["_managed_block"] = row["task_max_blocks"] > 1
+            event["duration"] = row["task_remaining"] or row["task_duration"]
         event["_version"] = row["updated_at"]
         events.append(event)
-    tasks = conn.execute(
-        "SELECT * FROM tasks WHERE status = 'open' AND id NOT IN "
-        "(SELECT task_id FROM events WHERE task_id IS NOT NULL) ORDER BY id"
-    ).fetchall()
+    tasks = conn.execute("SELECT * FROM tasks WHERE status = 'open' ORDER BY id").fetchall()
     for row in tasks:
         events.append({
             "id": f"task:{row['id']}",
@@ -57,7 +61,9 @@ def _read_schedule(conn):
             "notes": row["notes"],
             "priority": row["priority"],
             "category": row["category"],
-            "duration": row["duration"],
+            "duration": effort_remaining(dict(row)),
+            "max_blocks": row["max_blocks"],
+            "min_block_minutes": row["min_block_minutes"],
             "earliest_start": row["earliest_start"],
             "deadline": row["deadline"],
             "preferred_time": json.loads(row["preferred_time"]) if row["preferred_time"] else None,
@@ -108,9 +114,30 @@ def _allocation_timestamp(value):
 
 def _planning_inputs(events, preferences, now, horizon_end):
     now_utc = _schedule_instant(now)
+    active = defaultdict(list)
+    for event in events:
+        if event.get("work_outcome") != "planned" or event.get("task_status") != "open":
+            continue
+        try:
+            first = _schedule_instant(event["start"])
+            last = _schedule_instant(event["end"])
+        except ValueError:
+            continue
+        if last > now_utc:
+            active[event["task_id"]].append(_minutes(first, last))
     anchors = []
     tasks = []
     for event in events:
+        if event.get("_unscheduled") and "max_blocks" in event:
+            lengths = active.get(event["task_id"], ())
+            if len(lengths) >= event["max_blocks"]:
+                continue
+            outstanding = event["duration"] - sum(lengths)
+            if outstanding <= 0:
+                continue
+            minimum = min(event.get("min_block_minutes") or 30, event["duration"])
+            event = {**event, "duration": outstanding, "_minimum_block": minimum,
+                     "_available_blocks": event["max_blocks"] - len(lengths)}
         old = None
         if not event.get("_unscheduled"):
             try:
@@ -125,6 +152,8 @@ def _planning_inputs(events, preferences, now, horizon_end):
         if (
             event["type"] != "floating" or event.get("locked")
             or event.get("task_status", "open") != "open"
+            or event.get("_managed_block")
+            or ("work_outcome" in event and (event["work_outcome"] != "planned" or old.end_utc <= now_utc))
             or old and (old.start_utc <= now_utc < old.end_utc or old.start_utc >= horizon_end)
         ):
             anchors.append(event)
@@ -143,7 +172,8 @@ def _planning_inputs(events, preferences, now, horizon_end):
     geometry = {}
     for item in tasks:
         task = item.task
-        if item.earliest is not None:
+        if item.earliest is not None and (task.get("max_blocks", 1) == 1
+                                         or item.duration >= task["_minimum_block"]):
             latest = min(item.deadline or horizon_end, horizon_end)
             key = (item.duration, item.earliest, latest)
             if key not in geometry:
@@ -516,14 +546,13 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             if event["id"] not in moving_ids and not event.get("_unscheduled")
         ]
         validated_allocations = []
+        block_lengths = {}
         for allocation in expected_allocations:
             task = conn.execute(
                 "SELECT * FROM tasks WHERE id = ? AND status = 'open'",
                 (allocation.get("task_id"),),
             ).fetchone()
-            if not task or conn.execute(
-                "SELECT 1 FROM events WHERE task_id = ?", (allocation.get("task_id"),)
-            ).fetchone():
+            if not task:
                 raise PlanRejected("A proposed task allocation is no longer valid", [
                     allocation.get("task_id")
                 ])
@@ -531,15 +560,21 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 task_data = dict(task)
                 start = _allocation_timestamp(allocation["new_start"])
                 end = _allocation_timestamp(allocation["new_end"])
+                length = _minutes(start[0], end[0])
+                if task["id"] not in block_lengths:
+                    blocks = task_state(conn, task["id"])["allocations"]
+                    block_lengths[task["id"]] = [_allocation_minutes(block) for block in _future_work(blocks, now)]
+                block_lengths[task["id"]].append(length)
+                check_block_budget(task_data, block_lengths[task["id"]])
                 _allocation_bounds(
-                    task_data, start[1], end[1], preferences, static_events, now,
+                    {**task_data, "duration": length}, start[1], end[1], preferences, static_events, now,
                     horizon_end=horizon_end, automatic=True,
                 )
             except (TypeError, ValueError, EventConflictError):
                 raise PlanRejected("A proposed task allocation is invalid", [
                     allocation.get("task_id")
                 ]) from None
-            validated_allocations.append((allocation, task, start, end))
+            validated_allocations.append((allocation, task, start, end, length))
             static_events.append({
                 "id": f"task:{allocation['task_id']}",
                 "start": start[1].isoformat(),
@@ -551,7 +586,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             for update in updates
         ] + [
             (f"task:{allocation['task_id']}", start[0], end[0])
-            for allocation, _, start, end in validated_allocations
+            for allocation, _, start, end, _ in validated_allocations
         ]
         for index, (_, start, end) in enumerate(final_intervals):
             if any(
@@ -562,17 +597,20 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                     item[0] for item in final_intervals
                 ])
 
-        changes = []
+        before_states = {}
         fact_ids = []
         for update in updates:
             row = dict(conn.execute(
                 "SELECT * FROM events WHERE id = ?", (update["id"],)
             ).fetchone())
             task_id = row["task_id"]
-            before = task_state(conn, task_id) if task_id is not None else {
-                "task": None, "allocation": row,
-            }
+            key = ("task", task_id) if task_id is not None else ("event", row["id"])
+            if key not in before_states:
+                before_states[key] = task_state(conn, task_id) if task_id is not None else {
+                    "task": None, "allocations": [row],
+                }
             if task_id is not None:
+                before = before_states[key]
                 if not before["task"] or before["task"]["status"] != "open":
                     raise PlanRejected("A task is no longer open", [update["id"]])
                 fact_ids.append(record_task_fact(conn, task_id, "update", before))
@@ -591,36 +629,20 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 raise RuntimeError(
                     f"Schedule update lost its target event {update['id']}"
                 )
-            updated = conn.execute(
-                "SELECT * FROM events WHERE id = ?", (update["id"],)
-            ).fetchone()
-            changes.append({
-                "before": before,
-                "after": {"task": before["task"], "allocation": dict(updated)},
-            })
+        for _, task, start, end, length in validated_allocations:
+            key = ("task", task["id"])
+            if key not in before_states:
+                before_states[key] = task_state(conn, task["id"])
+            fact_ids.append(insert_work_block(conn, task, start[1], end[1], length))
 
-        for allocation, task, start, end in validated_allocations:
-            before = task_state(conn, task["id"])
-            cursor = conn.execute(
-                """
-                INSERT INTO events (
-                    title, priority, type, category, start_time, end_time,
-                    duration, earliest_start, deadline, preferred_time, notes, task_id
-                ) VALUES (?, ?, 'floating', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task["title"], task["priority"], task["category"],
-                    start[1].isoformat(), end[1].isoformat(), task["duration"],
-                    task["earliest_start"], task["deadline"], task["preferred_time"],
-                    task["notes"], task["id"],
-                ),
-            )
-            fact_ids.append(record_task_fact(conn, task["id"], "schedule", {
-                "event_id": cursor.lastrowid,
-                "start": start[1].isoformat(),
-                "end": end[1].isoformat(),
-            }))
-            changes.append({"before": before, "after": task_state(conn, task["id"])})
+        changes = []
+        for (kind, identity), before in before_states.items():
+            if kind == "task":
+                after = task_state(conn, identity)
+            else:
+                row = conn.execute("SELECT * FROM events WHERE id = ?", (identity,)).fetchone()
+                after = {"task": None, "allocations": [dict(row)]}
+            changes.append({"before": before, "after": after})
 
         record_task_operation(conn, "optimize", "Schedule plan", changes, fact_ids)
         conn.execute(

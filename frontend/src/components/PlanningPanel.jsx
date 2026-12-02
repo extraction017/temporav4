@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS, SCHEDULE_TIME_ZONE } from '../utils/constants';
+import { getCurrentDateTime } from '../utils/eventHelpers';
 import Dialog from './Dialog';
 import FormField from './FormField';
 import ConfirmDialog from './ConfirmDialog';
@@ -33,12 +34,97 @@ const api = (path, method, data, signal) =>
   axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
 const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
 
-function TaskDetails({ task, onClose, mutate, busy }) {
+function TaskWork({ task, mutate, busy, onLocate }) {
+  const [report, setReport] = useState(null);
+  const [start, setStart] = useState('');
+  const [minutes, setMinutes] = useState('');
+  const [error, setError] = useState('');
+  const submit = async (path, method, data, reset) => {
+    setError('');
+    try {
+      await mutate(path, method, data);
+      reset?.();
+    } catch (failure) {
+      setError(failure.response?.data?.error || 'Could not save this work block.');
+    }
+  };
+  const now = getCurrentDateTime();
+  return <section className="work-form task-work" aria-label="Work blocks">
+    <h3>Work blocks</h3>
+    <p className="task-meta">
+      {minutesLabel(task.remaining_minutes)} remaining · {minutesLabel(task.future_allocated_minutes)} allocated
+      {task.recorded_actual_minutes != null && ` · ${minutesLabel(task.recorded_actual_minutes)} reported`}
+    </p>
+    {task.allocations.length > 0 && <ul className="task-rows">
+      {task.allocations.map(block => <li key={block.id} className="work-block">
+        <button type="button" className="task-title" onClick={() => onLocate(block.start)}>{formatWindow(block.start, block.end)}</button>
+        <span className="task-meta">
+          {block.outcome === 'completed'
+            ? block.actual_minutes == null ? 'Work reported · duration unknown' : `Work reported · ${minutesLabel(block.actual_minutes)}`
+            : block.outcome === 'missed' ? 'Missed' : block.active ? 'Planned' : 'Outcome unknown'}
+        </span>
+        <div className="work-block-actions">
+          {block.active && <>
+            <button type="button" className="quiet-button" disabled={busy}
+              onClick={() => submit(`/events/${block.id}/lock`, 'post', {})}>{block.locked ? 'Unlock' : 'Lock'}</button>
+            <button type="button" className="quiet-button" disabled={busy || block.locked}
+              onClick={() => submit(`/events/${block.id}`, 'delete')}>Remove block</button>
+          </>}
+          {wallInput(block.start) <= now && block.outcome !== 'missed' && <button type="button" className="quiet-button"
+            disabled={busy} onClick={() => setReport({
+              id: block.id, outcome: 'completed', actual: block.actual_minutes ?? '', remaining: '',
+            })}>{block.outcome === 'completed' ? 'Correct effort' : 'Report work'}</button>}
+        </div>
+        {report?.id === block.id && <form onSubmit={event => {
+          event.preventDefault();
+          const data = { outcome: report.outcome, actual_minutes: report.outcome === 'completed' && report.actual !== '' ? Number(report.actual) : null };
+          if (report.outcome === 'completed' && report.remaining !== '') data.remaining_minutes = Number(report.remaining);
+          void submit(`/tasks/${task.id}/allocations/${block.id}/report`, 'put', data, () => setReport(null));
+        }}>
+          {block.outcome === 'planned' && <FormField label="Outcome" type="select" value={report.outcome}
+            options={[{ value: 'completed', label: 'Work performed' }, { value: 'missed', label: 'Missed' }]}
+            onChange={event => setReport({ ...report, outcome: event.target.value })} />}
+          {report.outcome === 'completed' && <div className="work-form-grid">
+            <FormField label="Actual minutes" type="number" min={1} value={report.actual}
+              onChange={event => setReport({ ...report, actual: event.target.value })} />
+            {task.status === 'open' && <FormField label="Updated remaining minutes" type="number" min={1} value={report.remaining}
+              onChange={event => setReport({ ...report, remaining: event.target.value })} />}
+          </div>}
+          <button type="submit" className="primary-button" disabled={busy}>Save report</button>
+          <button type="button" className="quiet-button" disabled={busy} onClick={() => setReport(null)}>Close report</button>
+        </form>}
+      </li>)}
+    </ul>}
+    {task.status === 'open' && task.unallocated_minutes > 0 &&
+      task.allocations.filter(block => block.active).length < task.max_blocks && <details className="details-fields">
+      <summary>Add work block</summary>
+      <form onSubmit={event => {
+        event.preventDefault();
+        const data = { start };
+        if (minutes !== '') data.planned_minutes = Number(minutes);
+        void submit(`/tasks/${task.id}/schedule`, 'post', data, () => { setStart(''); setMinutes(''); });
+      }}>
+        <div className="work-form-grid">
+          <FormField label="Block starts" type="datetime-local" value={start}
+            onChange={event => setStart(event.target.value)} required />
+          {task.max_blocks > 1 && <FormField label="Planned minutes" type="number" min={1}
+            value={minutes} onChange={event => setMinutes(event.target.value)} />}
+        </div>
+        <button type="submit" className="primary-button" disabled={busy}>Schedule block</button>
+      </form>
+    </details>}
+    {error && <p className="work-error" role="alert">{error}</p>}
+  </section>;
+}
+
+function TaskDetails({ task, onClose, mutate, busy, onLocate }) {
   const creating = !task.id;
   const [draft, setDraft] = useState({
     title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
     earliest_start: wallInput(task.earliest_start), priority: task.priority,
     category: task.category, notes: task.notes || '',
+    max_blocks: task.max_blocks ?? 1, min_block_minutes: task.min_block_minutes ?? 30,
+    remaining_minutes: task.remaining_minutes ?? '',
     preferred_time: task.preferred_time || { enabled: false, start: '09:00', end: '12:00' },
   });
   const [error, setError] = useState('');
@@ -52,11 +138,21 @@ function TaskDetails({ task, onClose, mutate, busy }) {
     const change = {
       ...draft, duration: Number(draft.duration),
       deadline: draft.deadline || null, earliest_start: draft.earliest_start || null,
+      max_blocks: Number(draft.max_blocks),
+      min_block_minutes: Number(draft.max_blocks) > 1 ? Number(draft.min_block_minutes) : null,
     };
     for (const key of ['deadline', 'earliest_start']) {
       if (draft[key] === wallInput(task[key])) delete change[key];
     }
     if (!creating && change.duration === task.duration) delete change.duration;
+    if (!creating && task.status === 'open' && draft.remaining_minutes !== '' &&
+        Number(draft.remaining_minutes) !== task.remaining_minutes) {
+      change.remaining_minutes = Number(draft.remaining_minutes);
+    } else delete change.remaining_minutes;
+    if (!creating && change.max_blocks === task.max_blocks && change.min_block_minutes === task.min_block_minutes) {
+      delete change.max_blocks;
+      delete change.min_block_minutes;
+    }
     try {
       await mutate(creating ? '/tasks' : `/tasks/${task.id}`, creating ? 'post' : 'put', change);
       onClose();
@@ -69,7 +165,6 @@ function TaskDetails({ task, onClose, mutate, busy }) {
     <Dialog title={creating ? 'New task' : 'Task details'} onClose={() => !busy && onClose()}>
       <form className="work-form" onSubmit={save}>
         <FormField label="Title" name="title" value={draft.title} onChange={field} required />
-        {task.allocation && <p className="allocation-note">Scheduled {formatTime(task.allocation.start)}{task.allocation.locked && ' · Locked'}</p>}
         <div className="work-form-grid">
           <FormField label="Duration (minutes)" type="number" name="duration" min={1} value={draft.duration} onChange={field} required />
           <FormField label="Deadline" type="datetime-local" name="deadline" value={draft.deadline} onChange={field} />
@@ -79,6 +174,19 @@ function TaskDetails({ task, onClose, mutate, busy }) {
         <details className="details-fields">
           <summary>Scheduling options</summary>
           <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={draft.earliest_start} onChange={field} />
+          {!creating && task.status === 'open' && <FormField label="Remaining effort (minutes)" type="number"
+            name="remaining_minutes" min={1} value={draft.remaining_minutes} onChange={field} />}
+          <label className="check-label">
+            <input type="checkbox" checked={Number(draft.max_blocks) > 1}
+              onChange={event => setDraft({ ...draft, max_blocks: event.target.checked ? 4 : 1 })} />
+            Allow splitting
+          </label>
+          {Number(draft.max_blocks) > 1 && <div className="work-form-grid">
+            <FormField label="Minimum block (minutes)" type="number" name="min_block_minutes" min={1}
+              value={draft.min_block_minutes} onChange={field} required />
+            <FormField label="Maximum blocks" type="select" name="max_blocks" value={draft.max_blocks}
+              options={Array.from({ length: 11 }, (_, i) => ({ value: i + 2, label: String(i + 2) }))} onChange={field} />
+          </div>}
           <label className="check-label">
             <input type="checkbox" checked={Boolean(draft.preferred_time.enabled)}
               onChange={event => preference('enabled', event.target.checked)} />
@@ -96,13 +204,16 @@ function TaskDetails({ task, onClose, mutate, busy }) {
           <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>{busy ? 'Saving…' : creating ? 'Add to inbox' : 'Save task'}</button>
         </footer>
       </form>
+      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} />}
     </Dialog>
   );
 }
 
 function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
   const completed = task.status === 'completed';
-  const locked = Boolean(task.allocation?.locked);
+  const active = task.allocations.filter(block => block.active);
+  const upcoming = active[0];
+  const locked = active.some(block => block.locked);
   const closeMenu = action => event => {
     const menu = event.currentTarget.closest('details');
     menu.open = false;
@@ -120,19 +231,20 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
       <div className="task-row-content">
         <button type="button" className="task-title" onClick={() => onEdit(task.id)}>{task.title}</button>
         <span className="task-meta">
-          {task.allocation ? formatTime(task.allocation.start) : task.deadline && !completed ? `Due ${formatTime(task.deadline)}` : minutesLabel(task.duration)}
+          {upcoming ? (active.length > 1 ? `${active.length} work blocks` : formatTime(upcoming.start))
+            : task.deadline && !completed ? `Due ${formatTime(task.deadline)}` : minutesLabel(task.duration)}
           {locked && ' · Locked'}
         </span>
       </div>
-      {(task.deadline || task.allocation) && !completed && <span className="task-duration">{minutesLabel(task.duration)}</span>}
+      {(task.deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
       {!completed && <details className="action-menu row-actions" name="workspace-actions">
         <summary aria-label={`Actions for ${task.title}`}>···</summary>
         <div className="menu-popover">
           <button type="button" onClick={closeMenu(() => onEdit(task.id))}>Edit task</button>
-          {task.allocation && <>
-            <button type="button" onClick={closeMenu(() => onLocate(task.allocation.start))}>Show in calendar</button>
-            <button type="button" disabled={busy} onClick={closeMenu(() => onAction('lock', task))}>{locked ? 'Unlock block' : 'Lock block'}</button>
-            <button type="button" disabled={busy || locked} onClick={closeMenu(() => onAction('unschedule', task))}>Remove time block</button>
+          {upcoming && <button type="button" onClick={closeMenu(() => onLocate(upcoming.start))}>Show in calendar</button>}
+          {active.length === 1 && <>
+            <button type="button" disabled={busy} onClick={closeMenu(() => onAction('lock', task, upcoming))}>{locked ? 'Unlock block' : 'Lock block'}</button>
+            <button type="button" disabled={busy || locked} onClick={closeMenu(() => onAction('unschedule', task, upcoming))}>Remove time block</button>
           </>}
           <button type="button" className="task-danger" disabled={busy || locked}
             onClick={closeMenu(() => onAction('cancel', task))}>Cancel task</button>
@@ -243,8 +355,8 @@ export default function PlanningPanel({
   const basis = useRef(events);
   const currentPane = useRef(pane);
   const selected = editingId === 'new' ? newTask : tasks.find(task => task.id === editingId);
-  const inbox = tasks.filter(task => task.status === 'open' && !task.allocation);
-  const scheduled = tasks.filter(task => task.status === 'open' && task.allocation);
+  const inbox = tasks.filter(task => task.status === 'open' && !task.scheduled);
+  const scheduled = tasks.filter(task => task.status === 'open' && task.scheduled);
   const completed = tasks.filter(task => task.status === 'completed');
   const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
 
@@ -294,17 +406,18 @@ export default function PlanningPanel({
       toast.error(error.response?.data?.error || 'Could not add task.');
     }
   };
-  const action = async (kind, task) => {
+  const action = async (kind, task, block) => {
     if (kind === 'cancel') {
       setCancelTask(task);
       return;
     }
     try {
-      await mutate(kind === 'lock' ? `/events/${task.allocation.id}/lock` : `/tasks/${task.id}/${kind}`, 'post', {});
+      if (kind === 'unschedule') await mutate(`/events/${block.id}`, 'delete');
+      else await mutate(kind === 'lock' ? `/events/${block.id}/lock` : `/tasks/${task.id}/${kind}`, 'post', {});
       setCancelTask(null);
       toast.success({
         complete: 'Task completed', reopen: 'Task reopened', unschedule: 'Time block removed',
-        lock: task.allocation?.locked ? 'Time block unlocked' : 'Time block locked',
+        lock: block?.locked ? 'Time block unlocked' : 'Time block locked',
       }[kind]);
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not update task.');
@@ -416,7 +529,7 @@ export default function PlanningPanel({
         </footer>
       </>}
     </aside>}
-    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate} />}
+    {selected && <TaskDetails key={selected.id} task={selected} onClose={closeDetails} busy={busy} mutate={mutate} onLocate={onLocate} />}
     {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">
       {taskLoading ? 'Loading task…' : taskError || 'This task is no longer available.'}
     </p></Dialog>}
