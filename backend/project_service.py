@@ -31,14 +31,7 @@ def project_placement(conn, task):
     return {**task, "deadline": earlier_deadline(task.get("deadline"), project["deadline"])}
 
 
-def save_project(conn, data, project_id=None):
-    if data.keys() - {"title", "description", "status", "deadline"}:
-        raise ValueError("Unsupported project fields")
-    before = get_project(conn, project_id)
-    if project_id is not None and before is None:
-        return None
-    values = {"title": "", "description": "", "status": "active", "deadline": None,
-              **(before or {}), **data}
+def normalize_project(values):
     title = values["title"].strip() if isinstance(values["title"], str) else ""
     if not title or len(title) > 120:
         raise ValueError("Enter a project name of up to 120 characters")
@@ -48,11 +41,22 @@ def save_project(conn, data, project_id=None):
     if values["status"] not in ("active", "paused", "completed"):
         raise ValueError("Choose a project status")
     deadline = validate_optional_timestamp(values["deadline"])
-    if values["status"] == "completed" and conn.execute(
+    return title, description.strip(), values["status"], deadline.isoformat() if deadline else None
+
+
+def save_project(conn, data, project_id=None):
+    if data.keys() - {"title", "description", "status", "deadline"}:
+        raise ValueError("Unsupported project fields")
+    before = get_project(conn, project_id)
+    if project_id is not None and before is None:
+        return None
+    fields = normalize_project({"title": "", "description": "", "status": "active", "deadline": None,
+                                **(before or {}), **data})
+    title, _, status, _ = fields
+    if status == "completed" and conn.execute(
         "SELECT 1 FROM tasks WHERE project_id = ? AND status = 'open'", (project_id,)
     ).fetchone():
         raise ValueError("Resolve the project’s open tasks before completing it")
-    fields = (title, description.strip(), values["status"], deadline.isoformat() if deadline else None)
     if project_id is None:
         project_id = conn.execute("INSERT INTO projects (title, description, status, deadline) VALUES (?, ?, ?, ?)", fields).lastrowid
     else:

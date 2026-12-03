@@ -20,7 +20,7 @@ from utils.scheduling_validation import positive_integer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _active_test_database = ContextVar("tempora_test_database", default=None)
 
 
@@ -109,22 +109,25 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, SCHEMA_VERSION):
+            if version not in (0, 1, 2, SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported Tempora database schema version {version}")
+            if version == SCHEMA_VERSION:
+                return
             table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
             ).fetchone()
-            if version == SCHEMA_VERSION and table_exists and self._schema_current(conn):
-                return
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1").fetchone():
+                self.save_snapshot("migration")
+            # Earlier releases shared an idempotent migration, and version 2 could
+            # be stamped before all its required columns and indexes were present.
             if table_exists:
-                self._save_before_migration()
                 columns = {
                     row["name"] for row in conn.execute("PRAGMA table_info(events)")
                 }
                 if "series_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
                 if "task_id" not in columns:
-                    conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+                    conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER REFERENCES tasks(id) ON DELETE RESTRICT")
                 if "work_outcome" not in columns:
                     conn.execute(
                         "ALTER TABLE events ADD COLUMN work_outcome TEXT NOT NULL DEFAULT 'planned' "
@@ -187,6 +190,12 @@ class DatabaseManager:
                         (id, task_id, operation, snapshot, undone_at, timestamp)
                     SELECT id, task_id, operation, snapshot, undone_at, timestamp
                     FROM old_task_history;
+                    UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+                        (SELECT seq FROM sqlite_sequence WHERE name = 'old_task_history'), 0
+                    )) WHERE name = 'task_history';
+                    INSERT INTO sqlite_sequence (name, seq)
+                    SELECT 'task_history', seq FROM sqlite_sequence WHERE name = 'old_task_history'
+                        AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'task_history');
                     DROP TABLE old_task_history;
                 """
             statement = ""
@@ -198,33 +207,44 @@ class DatabaseManager:
             if statement.strip():
                 raise RuntimeError("Incomplete database schema statement")
             self._migrate_legacy_floating_tasks(conn)
+            if table_exists:
+                self._normalize_event_timestamps(conn)
+            # Version 3 retires scores and goals. The snapshot above retains both.
+            conn.execute("DROP TABLE IF EXISTS score_history")
+            conn.execute("DROP TABLE IF EXISTS goals")
+            conn.execute("DELETE FROM planning_previews")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
-    def _schema_current(conn):
-        return (
-            conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'scheduling_preferences'").fetchone()
-            and any(row["name"] == "undone_at" for row in conn.execute("PRAGMA table_info(task_history)"))
-            and not conn.execute("PRAGMA foreign_key_list(task_history)").fetchone()
-            and not conn.execute("SELECT 1 FROM events WHERE type = 'floating' AND task_id IS NULL LIMIT 1").fetchone()
-        )
+    def _normalize_event_timestamps(conn):
+        events = conn.execute("SELECT id, start_time, end_time FROM events").fetchall()
+        for event in events:
+            original = (event["start_time"], event["end_time"])
+            start, end = (allocation_endpoint(value)[1].isoformat() for value in original)
+            if original != (start, end):
+                conn.execute("UPDATE events SET start_time = ?, end_time = ? WHERE id = ?", (start, end, event["id"]))
 
-    def _save_before_migration(self):
+    def save_snapshot(self, reason):
+        """Save the committed calendar while the caller holds its write reservation."""
         path = Path(self.db_path).resolve()
-        # The migration transaction has reserved the write lock. Read the committed state
-        # through a second connection so SQLite never backs up its own write transaction.
-        with tempfile.NamedTemporaryFile(prefix="tempora-before-migration-", suffix=".sqlite3",
+        # A separate read connection avoids backing up the open write transaction.
+        with tempfile.NamedTemporaryFile(prefix=f"tempora-before-{reason}-", suffix=".tmp",
                                          dir=path.parent, delete=False) as file:
-            target = Path(file.name)
+            temporary = Path(file.name)
+        target = temporary.with_suffix(".sqlite3")
         try:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source, \
-                    closing(sqlite3.connect(target)) as backup:
+                    closing(sqlite3.connect(temporary)) as backup:
                 source.backup(backup)
                 if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise RuntimeError("The pre-migration SQLite backup failed its integrity check")
-        except Exception:
-            target.unlink()
-            raise
+                    raise sqlite3.DatabaseError("The SQLite copy failed its integrity check")
+                backup.execute("PRAGMA journal_mode = DELETE")
+            with temporary.open("rb+") as file:
+                os.fsync(file.fileno())
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target
 
     def _migrate_legacy_floating_tasks(self, conn):
         """Create durable tasks for legacy floating events without duplicating them."""

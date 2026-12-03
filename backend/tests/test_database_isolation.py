@@ -64,8 +64,8 @@ def unexpected_connection(*args, **kwargs):
 sqlite3.connect = unexpected_connection
 import app
 import database
-import insights
-import score_history
+import backup
+import personalization
 try:
     database.db.get_all_events()
 except RuntimeError as error:

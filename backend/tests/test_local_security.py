@@ -2,19 +2,23 @@ import pytest
 
 from app import app
 from backup import BACKUP_LIMIT
-from database import db
 
 
+@pytest.mark.parametrize("prefix", ["", "/api"])
 @pytest.mark.parametrize("headers,status", [
     ({"Origin": "https://unexpected.invalid"}, 403),
     ({"Origin": "null"}, 403),
     ({"Host": "unexpected.invalid:5000"}, 400),
+    ({"Sec-Fetch-Site": "cross-site"}, 403),
 ])
-def test_local_request_boundary_blocks_mutations(headers, status):
+def test_local_request_boundary_blocks_mutations(prefix, headers, status):
     client = app.test_client()
-    response = client.post("/tasks", json={"title": "Test task", "duration": 30}, headers=headers)
+    response = client.post(prefix + "/tasks", json={"title": "Test task", "duration": 30}, headers=headers)
     assert response.status_code == status
-    assert not client.get("/tasks").json
+    assert client.post(prefix + "/undo", headers=headers).status_code == status
+    assert client.post(prefix + "/backup/restore", headers=headers).status_code == status
+    assert client.post(prefix + "/calendar/import", headers=headers).status_code == status
+    assert not client.get(prefix + "/tasks").json
 
 
 def test_local_frontend_can_mutate_and_receives_security_headers():
@@ -40,25 +44,34 @@ def test_invalid_payloads_are_rejected_before_task_mutation():
     assert not client.get("/tasks").json
 
 
-def test_legacy_analysis_routes_reject_invalid_or_excessive_inputs():
+@pytest.mark.parametrize("prefix", ["", "/api"])
+def test_nested_json_controls_and_trusted_local_clients(prefix):
     client = app.test_client()
-    assert client.get("/health-score?week_offset=invalid").status_code == 400
-    assert client.post("/score-impact", json={"event": []}).status_code == 400
-    assert client.post("/scores/backfill", json={"days_back": "60"}).status_code == 400
-    assert client.post("/insights/refresh", json={"days_back": 366}).status_code == 400
+    for data in (
+        '{"title":"Task","preferred_time":{"enabled":false,"enabled":true}}',
+        '{"title":"Task","preferred_time":{"weight":NaN}}',
+        '{"title":"Task","project_id":9223372036854775808}',
+        r'{"title":"\ud800"}',
+        '{"title":"Task","nested":' + "[" * 2500 + "0" + "]" * 2500 + "}",
+    ):
+        response = client.post(prefix + "/tasks", data=data, content_type="application/json")
+        assert response.status_code == 400 and response.is_json
+    assert client.get(prefix + "/tasks/9223372036854775808").status_code == 404
+    assert not client.get(prefix + "/tasks").json
+    assert client.post(prefix + "/calendar/import/preview", content_type="text/plain").status_code == 415
+    assert client.post(prefix + "/backup/validate", content_type="text/plain").status_code == 415
+    assert client.post(prefix + "/tasks", json={"title": "Local client"}).status_code == 201
+    assert client.get(prefix + "/undo").status_code == 405
+    assert client.get(prefix + "/calendar/import").status_code == 405
+    assert client.get(prefix + "/backup/restore").status_code == 405
+    assert client.get(prefix + "/planning/preview").status_code == 405
+    assert client.get(prefix + "/tasks").json[0]["title"] == "Local client"
 
 
-def test_reading_legacy_goal_progress_does_not_mutate_state():
+@pytest.mark.parametrize("prefix", ["", "/api"])
+def test_legacy_analysis_routes_are_removed(prefix):
     client = app.test_client()
-    result = client.post("/goals", json={
-        "type": "health", "target_value": 50, "title": "Saved goal", "target_date": "2099-01-03",
-    })
-    assert result.status_code == 201
-    with db.get_connection() as conn:
-        conn.execute("INSERT INTO score_history (date, health_score, productivity_score) VALUES ('2099-01-01', 80, 20)")
-    path = f'/goals/{result.json["goal"]["id"]}/progress'
-    assert client.get(path).json["progress"]["current_value"] == 80
-    assert client.get("/goals").json["goals"][0]["current_value"] == 0
-    assert client.post(path, headers={"Origin": "https://unexpected.invalid"}).status_code == 403
-    assert client.post(path).status_code == 200
-    assert not client.get("/goals").json["goals"]
+    for path in ("/health-score", "/productivity-score", "/scores/history", "/goals", "/insights"):
+        assert client.get(prefix + path).status_code == 404
+    for path in ("/score-impact", "/scores/record", "/scores/backfill", "/goals", "/insights/refresh"):
+        assert client.post(prefix + path, json={}).status_code == 404

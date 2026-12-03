@@ -64,23 +64,3 @@ def test_failed_time_updates_do_not_create_undo_entries():
         assert connection.execute(
             "SELECT COUNT(*) FROM event_history"
         ).fetchone()[0] == 0
-
-
-def test_score_impact_accepts_full_iso_event_datetime():
-    client = app.test_client()
-    response = client.post(
-        "/score-impact",
-        json={
-            "event": {
-                "title": "Browser edit",
-                "start": "2026-12-02T11:15:00",
-                "end": "2026-12-02T12:15:00",
-                "category": "Work",
-                "priority": "medium",
-            },
-            "context": "edit",
-            "exclude_id": 999,
-        },
-    )
-    assert response.status_code == 200
-    assert "health_delta" in response.get_json()

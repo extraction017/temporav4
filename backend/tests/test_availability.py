@@ -78,6 +78,7 @@ def test_capacity_counts_elapsed_minutes_in_split_windows_across_dst():
 
 def test_initialization_adds_the_new_profile_alongside_existing_calendar_data():
     with db.get_connection() as conn:
+        conn.execute("PRAGMA user_version = 0")
         conn.execute("DROP TABLE scheduling_preferences")
         conn.execute("CREATE TABLE user_preferences (work_start TEXT, work_end TEXT)")
         conn.execute("INSERT INTO user_preferences VALUES ('03:00', '04:00')")
@@ -92,3 +93,4 @@ def test_initialization_adds_the_new_profile_alongside_existing_calendar_data():
     assert client.get("/preferences").get_json()["availability"][0] == [["09:00", "17:00"]]
     assert [task["title"] for task in client.get("/tasks").get_json()] == ["Existing task"]
     assert [event["title"] for event in client.get("/events").get_json()] == ["Existing event"]
+    assert client.get("/backup").status_code == 200

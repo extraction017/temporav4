@@ -2,21 +2,20 @@ from pathlib import Path
 from secrets import token_urlsafe
 
 from flask import Flask, g, request, send_from_directory
+from flask.json.provider import DefaultJSONProvider
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
-from werkzeug.exceptions import BadRequest, Forbidden, HTTPException, RequestEntityTooLarge, UnsupportedMediaType
+from werkzeug.exceptions import BadRequest, Forbidden, HTTPException, NotFound, RequestEntityTooLarge, UnsupportedMediaType
 from flask_cors import CORS
 from backup import BACKUP_LIMIT
 from calendar_files import CALENDAR_FILE_LIMIT
+from utils.json_data import SQLITE_INTEGER_LIMIT, load_json
 
 # Import route registration functions (each registers related endpoints)
 from routes.event_routes import register_event_routes
 from routes.preference_routes import register_preference_routes
-from routes.score_routes import register_score_routes
 from routes.statistics_routes import register_statistics_routes
 from routes.search_routes import search_bp
 from routes.history_routes import history_bp
-from routes.insights_routes import insights_bp
-from routes.history_scores_routes import history_scores_bp
 from routes.template_routes import template_bp
 from routes.planning_routes import planning_bp
 from routes.personalization_routes import personalization_bp
@@ -27,7 +26,13 @@ from routes.backup_routes import backup_bp
 from routes.calendar_file_routes import calendar_files_bp
 
 # Create Flask app
+class LocalJSONProvider(DefaultJSONProvider):
+    def loads(self, data, **kwargs):
+        return super().loads(data, **kwargs) if kwargs else load_json(data)
+
+
 app = Flask(__name__)
+app.json = LocalJSONProvider(app)
 app.config.update(
     TRUSTED_HOSTS=["localhost", "127.0.0.1"],
     MAX_CONTENT_LENGTH=256 * 1024,
@@ -43,6 +48,7 @@ CORS(
     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "If-Match"],
     expose_headers=["Content-Disposition"],
+    always_send=False,
 )
 
 
@@ -55,6 +61,8 @@ def enforce_local_request():
         raise Forbidden("This browser origin is not allowed")
     if len(request.query_string) > 4096:
         raise BadRequest("Request query is too large")
+    if any(type(value) is int and value > SQLITE_INTEGER_LIMIT for value in (request.view_args or {}).values()):
+        raise NotFound()
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     if origin is None and request.headers.get("Sec-Fetch-Site") == "cross-site":
@@ -67,20 +75,21 @@ def enforce_local_request():
         request.max_content_length = CALENDAR_FILE_LIMIT
     if request.content_length is not None and request.content_length > request.max_content_length:
         raise RequestEntityTooLarge()
+    if is_calendar and request.mimetype != "text/calendar":
+        raise UnsupportedMediaType("Send a text/calendar file")
+    if is_backup and not request.is_json:
+        raise UnsupportedMediaType("Send an application/json request")
     if request.get_data(cache=True):
-        if is_calendar:
-            if request.mimetype != "text/calendar":
-                raise UnsupportedMediaType("Send a text/calendar file")
+        if is_calendar or is_backup:
             return
         if not request.is_json:
             raise UnsupportedMediaType("Send an application/json request")
-        if not is_backup:
-            try:
-                data = request.get_json()
-            except (RecursionError, ValueError):
-                raise BadRequest("Invalid JSON request") from None
-            if not isinstance(data, dict):
-                raise BadRequest("Request body must be an object")
+        try:
+            data = request.get_json()
+        except RecursionError:
+            raise BadRequest("JSON request is nested too deeply") from None
+        if not isinstance(data, dict):
+            raise BadRequest("Request body must be an object")
 
 
 @app.after_request
@@ -115,14 +124,11 @@ def http_error(error):
 # Each function registers related endpoints with the Flask app
 register_event_routes(app)
 register_preference_routes(app)
-register_score_routes(app)
 register_statistics_routes(app)
 
 # Register blueprint routes
 app.register_blueprint(search_bp)
 app.register_blueprint(history_bp)
-app.register_blueprint(insights_bp)
-app.register_blueprint(history_scores_bp)
 app.register_blueprint(template_bp)
 app.register_blueprint(planning_bp)
 app.register_blueprint(personalization_bp)
