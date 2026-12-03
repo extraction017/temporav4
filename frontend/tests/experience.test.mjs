@@ -10,8 +10,22 @@ import { test } from 'node:test';
 import react from '@vitejs/plugin-react';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { captureSuggestion } from '../src/utils/quickCapture.js';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
+
+test('capture date shortcuts use the supplied Berlin calendar date', () => {
+  const suggest = title => captureSuggestion({ title }, '2026-03-28')?.change;
+  assert.deepEqual(suggest('Study 90m tomorrow'), {
+    title: 'Study', duration: '90', earliest_start: '2026-03-29T00:00',
+  });
+  assert.deepEqual(suggest('Finish report by Sunday'), {
+    title: 'Finish report', deadline: '2026-03-30T00:00',
+  });
+  assert.equal(suggest('Prepare presentation in 2h'), undefined);
+  assert.equal(suggest('Buy groceries Saturday'), undefined);
+  assert.equal(suggest('Review 30m').duration, '30');
+});
 
 function portWhenReady(backend) {
   const lines = createInterface({ input: backend.stdout });
@@ -39,7 +53,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
   const backend = spawn(python, [join(root, 'frontend', 'tests', 'serve_experience.py')], {
     cwd: root,
-    env: { ...process.env, TEMPORA_DB_PATH: join(temporary, 'calendar.sqlite3') },
+    env: { ...process.env, TEMPORA_DB_PATH: join(temporary, 'calendar.sqlite3'), TEMPORA_DATA_DIR: temporary },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   t.after(async () => {
@@ -67,7 +81,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   });
   await front.listen();
   const origin = `http://127.0.0.1:${front.httpServer.address().port}`;
-  browser = await chromium.launch();
+  browser = await chromium.launch({ env: { ...process.env, TEMP: temporary, TMP: temporary } });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: 'America/New_York' });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
@@ -391,7 +405,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   const project = await createdProject.json();
   await button('Review recovered work', lane).click();
   await taskDialog.getByText('Scheduling options').click();
-  await taskDialog.getByLabel(/^Project:$/).selectOption(String(project.id));
+  await taskDialog.getByLabel('Project', { exact: true }).selectOption(String(project.id));
   await taskDialog.getByLabel('Project milestone').check();
   await button('Save task', taskDialog).click();
   await taskDialog.waitFor({ state: 'hidden' });
@@ -408,7 +422,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   const repeatEditor = page.getByRole('dialog', { name: 'New repeating task' });
   await repeatEditor.getByLabel('Title').fill('Monthly paperwork');
   await repeatEditor.getByLabel('First date').fill(personalizedDay);
-  await repeatEditor.getByLabel(/^Repeat:$/).selectOption('monthly');
+  await repeatEditor.getByLabel('Repeat', { exact: true }).selectOption('monthly');
   const [recurrenceResponse] = await Promise.all([post('/task-recurrences'), button('Save repeating task', repeatEditor).click()]);
   assert.equal(recurrenceResponse.status(), 201);
   await repeatEditor.waitFor({ state: 'hidden' });
@@ -545,7 +559,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   await backups.getByLabel('Tempora backup file').setInputFiles(file);
   await button('Validate backup', backups).click();
   await backups.getByText('Replace your current calendar with this backup?', { exact: false }).waitFor();
-  await backups.getByText(/Backup version 3/).waitFor();
+  await backups.getByText(/Backup version 4/).waitFor();
   assert.ok(await task('After backup'));
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha6-backup-light.png') });
   const [backupRestored] = await Promise.all([post('/backup/restore'), button('Restore this backup', backups).click()]);
@@ -557,6 +571,31 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   await button('Reload calendar', backups).click();
   await button(splitRepair, lane).waitFor();
   assert.equal(await task('After backup'), undefined);
+  await input.fill('Focus practice 30m by tomorrow');
+  await lane.getByRole('button', { name: /Set duration to 30 min · Due by end/ }).click();
+  await input.press('Enter');
+  await button('Focus practice', lane).click();
+  await button('Focus on task').click();
+  const focusDialog = page.getByRole('dialog', { name: 'Focus' });
+  await button('Start focus', focusDialog).click();
+  await button('Pause', focusDialog).click();
+  await focusDialog.getByRole('status').getByText('Paused').waitFor();
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.getByLabel('More actions').click();
+  await button('Current focus session').click();
+  await button('Resume', focusDialog).click();
+  await button('Finish session', focusDialog).click();
+  await focusDialog.getByLabel('Actual minutes', { exact: true }).fill('26');
+  await focusDialog.getByLabel('Updated remaining minutes (optional)').fill('31');
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha7-focus-desktop-light.png') });
+  await button('Confirm effort', focusDialog).click();
+  await focusDialog.waitFor({ state: 'hidden' });
+  assert.equal((await task('Focus practice')).recorded_actual_minutes, 26);
+  await page.getByLabel('More actions').click();
+  await button('Daily review').click();
+  const daily = page.getByRole('dialog', { name: 'Daily review' });
+  await daily.getByText(/26 min actual/).waitFor();
+  await button('Close dialog', daily).click();
   assert.deepEqual(errors, []);
 
   if (process.env.TEMPORA_TEST_BUILT_UI) {
@@ -672,7 +711,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     const mobileBackup = mobile.getByRole('dialog', { name: 'Backup and restore' });
     await mobileBackup.getByLabel('Tempora backup file').setInputFiles(file);
     await button('Validate backup', mobileBackup).tap();
-    await mobileBackup.getByText(/Backup version 3/).waitFor();
+    await mobileBackup.getByText(/Backup version 4/).waitFor();
     assert.ok(await mobileBackup.evaluate(el => el.scrollWidth <= el.clientWidth));
     await mobile.keyboard.press('Escape');
     await mobileBackup.waitFor({ state: 'hidden' });
@@ -693,6 +732,12 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     await button('Select tasks', mobileLane).tap();
     await mobileLane.getByRole('checkbox', { name: 'Select Flexible review' }).check();
     await mobileLane.getByRole('checkbox', { name: 'Select Overloaded review' }).check();
+    await mobileLane.getByLabel('Selected task priority').selectOption('high');
+    await button('Apply priority to 2', mobileLane).tap();
+    await button('Select tasks', mobileLane).tap();
+    assert.equal((await task('Flexible review')).priority, 'high');
+    await mobileLane.getByRole('checkbox', { name: 'Select Flexible review' }).check();
+    await mobileLane.getByRole('checkbox', { name: 'Select Overloaded review' }).check();
     await button('Plan selected (2)', mobileLane).tap();
     const [selectedPreview] = await Promise.all([
       mobile.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/api/planning/preview')),
@@ -700,10 +745,32 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     ]);
     assert.equal(selectedPreview.status(), 200);
     assert.equal(selectedPreview.request().postDataJSON().task_ids.length, 2);
+    await mobile.getByLabel('More actions').tap();
+    await button('Reminders', mobile).tap();
+    const reminders = mobile.getByRole('dialog', { name: 'Reminders' });
+    await reminders.getByLabel('Enable reminders').check();
+    await reminders.getByLabel('Lead time in minutes').fill('25');
+    for (const [width, height] of [[320, 720], [360, 800], [390, 844], [430, 844], [768, 1024]]) {
+      await mobile.setViewportSize({ width, height });
+      assert.ok(await reminders.evaluate(el => el.scrollWidth <= el.clientWidth));
+      const bounds = await reminders.boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
+    }
+    await mobile.setViewportSize({ width: 320, height: 720 });
+    if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha7-reminders-mobile-dark.png') });
+    await button('Save reminders', reminders).tap();
+    await reminders.waitFor({ state: 'hidden' });
+    assert.equal((await (await mobile.request.get(`${backendUrl}/api/workspace/settings`)).json()).lead_minutes, 25);
+    await mobile.getByLabel('More actions').tap();
+    await button('Daily review', mobile).tap();
+    const mobileDaily = mobile.getByRole('dialog', { name: 'Daily review' });
+    await mobileDaily.getByRole('button', { name: 'Calendar check-in' }).waitFor();
+    if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha7-daily-mobile-dark.png') });
+    await mobile.keyboard.press('Escape');
     const offline = route => route.abort('failed');
     await mobile.route('**/api/**', offline);
     await mobile.reload({ waitUntil: 'domcontentloaded' });
-    await mobileMain.getByRole('alert').getByText('Events could not be loaded.').waitFor();
+    await mobileMain.getByRole('alert').getByText(/Tempora could not reach the local server/).waitFor();
     await mobile.unroute('**/api/**', offline);
     await button('Retry', mobileMain).tap();
     await mobileMain.getByText('Calendar check-in', { exact: true }).waitFor({ state: 'visible' });
@@ -722,13 +789,26 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     const newUser = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     await newUser.goto(built);
     const intro = newUser.getByRole('region', { name: 'Getting started' });
-    await button('Set availability', intro).tap();
+    await button('Set up Tempora', intro).tap();
+    const setup = newUser.getByRole('dialog', { name: 'Set up Tempora' });
+    await button('Configure preferences', setup).tap();
     await newUser.getByRole('dialog', { name: 'Preferences' }).getByText('Learn from effort reports and time choices').waitFor();
     await newUser.keyboard.press('Escape');
-    await button('Dismiss', intro).tap();
+    await button('Skip for now', intro).tap();
+    await intro.waitFor({ state: 'hidden' });
     await newUser.reload({ waitUntil: 'domcontentloaded' });
     await newUser.getByText('Nothing scheduled in this period.').waitFor();
     assert.equal(await intro.count(), 0);
+    await newUser.getByLabel('More actions').tap();
+    await button('Preferences', newUser).tap();
+    await button('Set up Tempora', newUser.getByRole('dialog', { name: 'Preferences' })).tap();
+    await button('Configure preferences', setup).tap();
+    const setupPreferences = newUser.getByRole('dialog', { name: 'Preferences' });
+    await setupPreferences.getByLabel('Daily work limit (minutes)').fill('120');
+    await button('Save preferences', setupPreferences).tap();
+    await setupPreferences.waitFor({ state: 'hidden' });
+    const userSettings = await newUser.request.get(`${backendUrl}/api/workspace/settings`);
+    assert.equal((await userSettings.json()).onboarding, 'complete');
     await newUser.close();
   }
 });

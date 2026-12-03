@@ -30,6 +30,7 @@ def test_weekly_statistics_do_not_double_count_work_or_infer_unreported_effort(m
         "unattributed_minutes": 95, "inconsistent_task_reports": 0,
         "completed_blocks": 2, "missed_blocks": 0, "actual_task_reports": 1, "actual_block_reports": 2,
         "estimate_comparisons": 1, "mean_absolute_error_minutes": 30, "mean_estimate_difference_minutes": 30,
+        "unconfirmed_blocks": 0, "unplanned_reports": 0,
     }
     assert summary["open_work"] == {"remaining_minutes": 60, "allocated_minutes": 0,
                                     "unallocated_minutes": 60, "unresolved_tasks": 1}

@@ -13,12 +13,13 @@ const FormField = ({
   required = false,
   placeholder = '',
   min,
+  max,
   options = [] // For select inputs: [{ value: 'high', label: 'High' }, ...]
 }) => {
   const id = useId();
   return (
     <div className="form-group">
-      <label htmlFor={id}>{label}:</label>
+      <label htmlFor={id}>{label}</label>
       {type === 'select' ? (
         <select 
           id={id}
@@ -43,6 +44,7 @@ const FormField = ({
           required={required}
           placeholder={placeholder}
           min={min}
+          max={max}
         />
       )}
     </div>

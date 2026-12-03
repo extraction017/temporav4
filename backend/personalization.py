@@ -48,6 +48,10 @@ def read_observations(conn):
                WHERE t.status = 'completed' AND t.actual_duration IS NOT NULL AND t.original_duration IS NOT NULL
                  AND t.completed_at > ? AND t.actual_duration >= COALESCE((
                      SELECT SUM(e.work_actual_minutes) FROM events e WHERE e.task_id = t.id
+                 ), 0) + COALESCE((
+                     SELECT SUM(json_extract(snapshot, '$.unplanned_effort.minutes'))
+                     FROM task_history WHERE task_id = t.id AND undone_at IS NULL
+                       AND json_extract(snapshot, '$.unplanned_effort') IS NOT NULL
                  ), 0)
                ORDER BY t.completed_at, t.id""",
             (boundary,),

@@ -105,9 +105,13 @@ def _task_row(conn, task_id, now=None, dependency_problems=None, *, state=None, 
     task["future_allocated_minutes"] = sum(block["planned_minutes"] for block in task["allocations"] if block["active"])
     task["unallocated_minutes"] = max(0, task["remaining_minutes"] - task["future_allocated_minutes"])
     actual = [block["actual_minutes"] for block in task["allocations"] if block["actual_minutes"] is not None]
+    reports = unplanned_effort(conn, task_id)
+    if reports:
+        task["unplanned_effort"] = reports
+        actual.extend(report["minutes"] for report in reports)
     task["recorded_actual_minutes"] = task["actual_duration"] or (sum(actual) if actual else None)
     if task["actual_duration"] is not None and task["actual_duration"] < sum(actual):
-        task["actual_effort_issue"] = "The task total is lower than its work block reports."
+        task["actual_effort_issue"] = "The task total is lower than its dated work reports."
     task["scheduled"] = bool(active_ids)
     project_id = task["project_id"]
     project = (get_project(conn, project_id) if projects is None else projects.get(project_id)) if project_id else None
@@ -647,6 +651,37 @@ def update_task(task_id, data):
     return mutate_task_and_allocation(task_id, data)
 
 
+def set_task_priorities(selection, priority):
+    validate_metadata({"priority": priority})
+    if not isinstance(selection, list) or not 1 <= len(selection) <= 100:
+        raise ValueError("Select between 1 and 100 tasks.")
+    versions = {}
+    for item in selection:
+        if not isinstance(item, dict) or item.keys() != {"id", "updated_at"} or not isinstance(item["updated_at"], str):
+            raise ValueError("Select tasks from the current task list.")
+        identity = positive_integer(item["id"], "task ID")
+        versions[identity] = item["updated_at"]
+    if len(versions) != len(selection):
+        raise ValueError("Task selection contains duplicates.")
+    with db.get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        changes, facts = [], []
+        for identity, expected in versions.items():
+            before = task_state(conn, identity)
+            task = before["task"]
+            if not task or task["status"] != "open" or task["updated_at"] != expected:
+                raise EventConflictError("A selected task changed. Refresh the task list and try again.")
+            if task["priority"] == priority:
+                continue
+            conn.execute("UPDATE tasks SET priority=?, updated_at=? WHERE id=?", (
+                priority, datetime.now().isoformat(timespec="microseconds"), identity,
+            ))
+            facts.append(record_task_fact(conn, identity, "update", before))
+            changes.append({"before": before, "after": task_state(conn, identity)})
+        record_task_operation(conn, "update", "Selected task priorities", changes, facts)
+        return len(changes)
+
+
 def unschedule_task(task_id, allocation_id=None):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -736,42 +771,49 @@ def report_work(task_id, block_id, data):
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         before = task_state(conn, task_id)
-        task = before["task"]
-        block = next((block for block in before["allocations"] if block["id"] == block_id), None)
-        if not task or not block:
-            return None
         now = schedule_now(preserve_instant=True)
-        if resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) > resolve_local_datetime(now).astimezone(timezone.utc):
-            raise ValueError("Work can be reported once its block has started")
-        outcome = data.get("outcome", block["work_outcome"])
-        actual = data.get("actual_minutes", block["work_actual_minutes"])
-        if outcome not in ("completed", "missed"):
-            raise ValueError("Report the block as completed or missed")
-        if block["work_outcome"] != "planned" and outcome != block["work_outcome"]:
-            raise ValueError("Undo the original report before changing its outcome")
-        if actual is not None:
-            if outcome != "completed":
-                raise ValueError("Actual effort requires completed work")
-            actual = positive_integer(actual, "actual_minutes")
-        if "remaining_minutes" in data and (task["status"] != "open" or outcome != "completed"):
-            raise ValueError("Update remaining effort on an open task when reporting completed work")
-        version = datetime.now().isoformat(timespec="microseconds")
-        conn.execute("UPDATE events SET work_outcome = ?, work_actual_minutes = ?, updated_at = ? WHERE id = ?",
-                     (outcome, actual, version, block_id))
-        facts = []
-        if "remaining_minutes" in data:
-            remaining = positive_integer(data["remaining_minutes"], "remaining_minutes")
-            facts.extend(_reconcile_future_work(conn, {**task, "remaining_minutes": remaining}, now))
-            conn.execute("UPDATE tasks SET remaining_minutes = ?, updated_at = ? WHERE id = ?",
-                         (remaining, version, task_id))
-        facts.append(record_task_fact(conn, task_id, "update", {
-            "event_id": block_id, "outcome": outcome, "actual_minutes": actual,
-            **({"block_learning_at": utc_stamp(now), "category": task["category"]}
-               if block["work_outcome"] == "planned" and actual is not None
-               and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0] else {}),
-        }))
+        facts = _apply_work_report(conn, before, task_id, block_id, data, now)
+        if not facts:
+            return None
         _record_change(conn, task_id, "report_work", before, facts)
         return _task_row(conn, task_id, now)
+
+
+def _apply_work_report(conn, before, task_id, block_id, data, now):
+    task = before["task"]
+    block = next((block for block in before["allocations"] if block["id"] == block_id), None)
+    if not task or not block:
+        return []
+    if resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) > resolve_local_datetime(now).astimezone(timezone.utc):
+        raise ValueError("Work can be reported once its block has started")
+    outcome = data.get("outcome", block["work_outcome"])
+    actual = data.get("actual_minutes", block["work_actual_minutes"])
+    if outcome not in ("completed", "missed"):
+        raise ValueError("Report the block as completed or missed")
+    if block["work_outcome"] != "planned" and outcome != block["work_outcome"]:
+        raise ValueError("Undo the original report before changing its outcome")
+    if actual is not None:
+        if outcome != "completed":
+            raise ValueError("Actual effort requires completed work")
+        actual = positive_integer(actual, "actual_minutes")
+    if "remaining_minutes" in data and (task["status"] != "open" or outcome != "completed"):
+        raise ValueError("Update remaining effort on an open task when reporting completed work")
+    version = datetime.now().isoformat(timespec="microseconds")
+    conn.execute("UPDATE events SET work_outcome = ?, work_actual_minutes = ?, updated_at = ? WHERE id = ?",
+                 (outcome, actual, version, block_id))
+    facts = []
+    if "remaining_minutes" in data:
+        remaining = positive_integer(data["remaining_minutes"], "remaining_minutes")
+        facts.extend(_reconcile_future_work(conn, {**task, "remaining_minutes": remaining}, now))
+        conn.execute("UPDATE tasks SET remaining_minutes = ?, updated_at = ? WHERE id = ?",
+                     (remaining, version, task_id))
+    facts.append(record_task_fact(conn, task_id, "update", {
+        "event_id": block_id, "outcome": outcome, "actual_minutes": actual,
+        **({"block_learning_at": utc_stamp(now), "category": task["category"]}
+           if block["work_outcome"] == "planned" and actual is not None
+           and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0] else {}),
+    }))
+    return facts
 
 
 def transition_task(task_id, status, actual_duration=None):
@@ -779,43 +821,92 @@ def transition_task(task_id, status, actual_duration=None):
         raise ValueError("Invalid lifecycle transition")
     with db.get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        task = _task_row(conn, task_id)
-        if not task:
-            return None
-        if task["status"] == status:
-            return task
         before = task_state(conn, task_id)
-        now = resolve_local_datetime(schedule_now(preserve_instant=True)).astimezone(timezone.utc)
-        future = [
-            block for block in before["allocations"]
-            if block["work_outcome"] == "planned"
-            and resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) >= now
-        ]
-        if status in {"completed", "cancelled"} and any(block["locked"] for block in future):
-            raise ValueError("Locked allocations must be unlocked before this action")
-        if status == "open" and task["status"] != "completed":
-            raise ValueError("Only completed tasks can be reopened")
-        if status == "open":
-            _validate_project_membership(conn, {**task, "status": status})
-        if status != "open" and task["status"] != "open":
-            raise ValueError("Only open tasks can be completed or cancelled")
-        operation = "reopen" if status == "open" else (
-            "complete" if status == "completed" else "cancel"
-        )
-        completed_at = utc_stamp(now) if status == "completed" else None
-        evidence = {}
-        if (completed_at and actual_duration is not None and task["original_duration"] == task["duration"]
-                and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
-            evidence["effort_learning_at"] = completed_at
-        fact_id = record_task_fact(conn, task_id, operation, {**task, **evidence})
-        if status in {"completed", "cancelled"}:
-            conn.executemany("DELETE FROM events WHERE id = ?", [(block["id"],) for block in future])
-        conn.execute(
-            "UPDATE tasks SET status = ?, completed_at = ?, actual_duration = ?, updated_at = ? WHERE id = ?",
-            (status, completed_at, actual_duration, datetime.now().isoformat(timespec="microseconds"), task_id),
-        )
+        task = before["task"]
+        if not task or task["status"] == status:
+            return _task_row(conn, task_id)
+        now = schedule_now(preserve_instant=True)
+        operation, fact_id = _apply_task_transition(conn, before, task_id, status, actual_duration, now)
         _record_change(conn, task_id, operation, before, [fact_id])
         return _task_row(conn, task_id)
+
+
+def _apply_task_transition(conn, before, task_id, status, actual_duration, now):
+    task = before["task"]
+    now = resolve_local_datetime(now).astimezone(timezone.utc)
+    future = [
+        block for block in before["allocations"]
+        if block["work_outcome"] == "planned"
+        and resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) >= now
+    ]
+    if status in {"completed", "cancelled"} and any(block["locked"] for block in future):
+        raise ValueError("Locked allocations must be unlocked before this action")
+    if status == "open" and task["status"] != "completed":
+        raise ValueError("Only completed tasks can be reopened")
+    if status == "open":
+        _validate_project_membership(conn, {**task, "status": status})
+    if status != "open" and task["status"] != "open":
+        raise ValueError("Only open tasks can be completed or cancelled")
+    operation = "reopen" if status == "open" else (
+        "complete" if status == "completed" else "cancel"
+    )
+    completed_at = utc_stamp(now) if status == "completed" else None
+    evidence = {}
+    if (completed_at and actual_duration is not None and task["original_duration"] == task["duration"]
+            and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
+        evidence["effort_learning_at"] = completed_at
+    fact_id = record_task_fact(conn, task_id, operation, {**task, **evidence})
+    if status in {"completed", "cancelled"}:
+        conn.executemany("DELETE FROM events WHERE id = ?", [(block["id"],) for block in future])
+    conn.execute(
+        "UPDATE tasks SET status = ?, completed_at = ?, actual_duration = ?, updated_at = ? WHERE id = ?",
+        (status, completed_at, actual_duration, datetime.now().isoformat(timespec="microseconds"), task_id),
+    )
+    return operation, fact_id
+
+
+def confirm_focus_effort(conn, session, actual, remaining, complete, total, now):
+    task_id, block_id = session["task_id"], session["block_id"]
+    before = task_state(conn, task_id)
+    task = before["task"]
+    if not task or task["status"] != "open":
+        raise ValueError("The task must still be open to report focus time")
+    if block_id is not None:
+        block = next((block for block in before["allocations"] if block["id"] == block_id), None)
+        if not block or block["work_outcome"] != "planned" or block["updated_at"] != session["block_revision"]:
+            raise ValueError("The work block changed. Discard this session and review the block.")
+        report = {"outcome": "completed", "actual_minutes": actual}
+        if remaining is not None:
+            report["remaining_minutes"] = remaining
+        facts = _apply_work_report(conn, before, task_id, block_id, report, now)
+    else:
+        facts = [record_task_fact(conn, task_id, "update", {"unplanned_effort": {
+            "at": utc_stamp(datetime.fromtimestamp(session["started_at"], timezone.utc)), "minutes": actual,
+        }})]
+        if remaining is not None:
+            facts.extend(_reconcile_future_work(conn, {**task, "remaining_minutes": remaining}, now))
+        conn.execute("UPDATE tasks SET remaining_minutes = ?, updated_at = ? WHERE id = ?", (
+            remaining if remaining is not None else task["remaining_minutes"],
+            datetime.now().isoformat(timespec="microseconds"), task_id,
+        ))
+    if complete:
+        after_report = task_state(conn, task_id)
+        dated_minutes = sum(block["work_actual_minutes"] or 0 for block in after_report["allocations"])
+        dated_minutes += sum(report["minutes"] for report in unplanned_effort(conn, task_id))
+        if total is not None and total < dated_minutes:
+            raise ValueError("Total effort must cover all confirmed work for this task")
+        _, fact_id = _apply_task_transition(conn, after_report, task_id, "completed", total, now)
+        facts.append(fact_id)
+    _record_change(conn, task_id, "report_work", before, facts)
+
+
+def unplanned_effort(conn, task_id):
+    return [json.loads(row[0]) for row in conn.execute(
+        """SELECT json_extract(snapshot, '$.unplanned_effort') FROM task_history
+           WHERE task_id = ? AND undone_at IS NULL
+           AND json_extract(snapshot, '$.unplanned_effort') IS NOT NULL ORDER BY id""",
+        (task_id,),
+    )]
 
 
 def correct_actual_effort(task_id, actual_duration):

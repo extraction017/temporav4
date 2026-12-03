@@ -16,6 +16,8 @@ if (
     or path.name != "calendar.sqlite3"
     or path.exists()
     or path.is_symlink()
+    or Path(os.environ["TEMPORA_DATA_DIR"]).resolve() != directory
+    or directory == (Path(os.environ.get("LOCALAPPDATA", root)) / "Tempora").resolve()
 ):
     raise RuntimeError("The browser test requires a fresh disposable database")
 

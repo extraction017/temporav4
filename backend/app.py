@@ -5,10 +5,10 @@ from flask import Flask, g, request, send_from_directory
 from flask.json.provider import DefaultJSONProvider
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from werkzeug.exceptions import BadRequest, Forbidden, HTTPException, NotFound, RequestEntityTooLarge, UnsupportedMediaType
-from flask_cors import CORS
 from backup import BACKUP_LIMIT
 from calendar_files import CALENDAR_FILE_LIMIT
 from utils.json_data import SQLITE_INTEGER_LIMIT, load_json
+from version import VERSION
 
 # Import route registration functions (each registers related endpoints)
 from routes.event_routes import register_event_routes
@@ -24,6 +24,8 @@ from routes.task_routes import tasks_bp
 from routes.task_recurrence_routes import task_recurrences_bp
 from routes.backup_routes import backup_bp
 from routes.calendar_file_routes import calendar_files_bp
+from routes.focus_routes import focus_bp
+from routes.workspace_routes import workspace_bp
 
 # Create Flask app
 class LocalJSONProvider(DefaultJSONProvider):
@@ -42,14 +44,6 @@ DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 app.wsgi_app = DispatcherMiddleware(app.wsgi_app, {"/api": app.wsgi_app})
 
 FRONTEND_ORIGINS = [f"http://{host}:{port}" for host in ("localhost", "127.0.0.1") for port in (5173, 5174)]
-CORS(
-    app,
-    origins=FRONTEND_ORIGINS,
-    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "If-Match"],
-    expose_headers=["Content-Disposition"],
-    always_send=False,
-)
 
 
 @app.before_request
@@ -57,7 +51,10 @@ def enforce_local_request():
     # Resolve the trusted host before custom request checks or any database work.
     own_origin = request.host_url.rstrip("/")
     origin = request.headers.get("Origin")
-    if origin is not None and origin != own_origin and origin not in FRONTEND_ORIGINS:
+    release_origin = app.config.get("RELEASE_ORIGIN")
+    if release_origin and own_origin != release_origin:
+        raise BadRequest("Unexpected Tempora workspace address")
+    if origin is not None and origin != own_origin and (release_origin or origin not in FRONTEND_ORIGINS):
         raise Forbidden("This browser origin is not allowed")
     if len(request.query_string) > 4096:
         raise BadRequest("Request query is too large")
@@ -65,7 +62,8 @@ def enforce_local_request():
         raise NotFound()
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
-    if origin is None and request.headers.get("Sec-Fetch-Site") == "cross-site":
+    fetch_site = request.headers.get("Sec-Fetch-Site")
+    if origin is None and (fetch_site == "cross-site" or (release_origin and fetch_site != "same-origin")):
         raise Forbidden("Cross-site requests are not allowed")
     is_backup = request.endpoint in {"backup.validate", "backup.restore"}
     is_calendar = request.endpoint == "calendar_files.upload_calendar"
@@ -99,6 +97,15 @@ def security_headers(response):
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    if app.config.get("RELEASE_ORIGIN"):
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    elif (origin := request.headers.get("Origin")) in FRONTEND_ORIGINS:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Expose-Headers"] = "Content-Disposition"
+        response.vary.add("Origin")
+        if request.method == "OPTIONS":
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, If-Match"
     if request.endpoint == "workspace" and response.status_code in {200, 304}:
         # FullCalendar sizes elements with style attributes. The toast library inserts
         # style elements using the matching nonce supplied to its CSS runtime.
@@ -137,22 +144,30 @@ app.register_blueprint(tasks_bp)
 app.register_blueprint(task_recurrences_bp)
 app.register_blueprint(backup_bp)
 app.register_blueprint(calendar_files_bp)
+app.register_blueprint(focus_bp)
+app.register_blueprint(workspace_bp)
 
 
 @app.get("/app")
 def workspace():
     try:
-        page = (DIST / "index.html").read_text(encoding="utf-8")
+        page = (app.config.get("FRONTEND_DIST", DIST) / "index.html").read_text(encoding="utf-8")
     except FileNotFoundError:
         raise BadRequest("Build the frontend with npm run build before opening this workspace") from None
     g.style_nonce = token_urlsafe(24)
-    script = f'<script nonce="{g.style_nonce}">window.__nonce__=document.currentScript.nonce</script>'
+    release_flag = ";window.temporaRelease=true" if app.config.get("RELEASE_ORIGIN") else ""
+    script = f'<script nonce="{g.style_nonce}">window.__nonce__=document.currentScript.nonce{release_flag}</script>'
     return page.replace("</head>", script + "\n</head>", 1)
 
 
 @app.get("/assets/<path:name>")
 def workspace_asset(name):
-    return send_from_directory(DIST / "assets", name)
+    return send_from_directory(app.config.get("FRONTEND_DIST", DIST) / "assets", name)
+
+
+@app.get("/app-icon.ico")
+def workspace_icon():
+    return send_from_directory(app.config.get("FRONTEND_DIST", DIST), "app-icon.ico")
 
 
 # Health check endpoint
@@ -161,7 +176,7 @@ def index():
     """Simple health check endpoint to verify server is running."""
     return {
         "status": "running",
-        "version": "4.0-alpha.6-dev",
+        "version": VERSION,
         "message": "Tempora Backend API",
     }
 

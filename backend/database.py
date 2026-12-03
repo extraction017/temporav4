@@ -20,7 +20,7 @@ from utils.scheduling_validation import positive_integer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _active_test_database = ContextVar("tempora_test_database", default=None)
 
 
@@ -109,7 +109,7 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, SCHEMA_VERSION):
+            if version not in (0, 1, 2, 3, SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported Tempora database schema version {version}")
             if version == SCHEMA_VERSION:
                 return
@@ -118,6 +118,12 @@ class DatabaseManager:
             ).fetchone()
             if conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1").fetchone():
                 self.save_snapshot("migration")
+            if version == 3:
+                # Apply the additive schema without rewriting accepted calendar timestamps.
+                self._apply_schema(conn, schema_sql)
+                conn.execute("DELETE FROM planning_previews")
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                return
             # Earlier releases shared an idempotent migration, and version 2 could
             # be stamped before all its required columns and indexes were present.
             if table_exists:
@@ -198,14 +204,7 @@ class DatabaseManager:
                         AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'task_history');
                     DROP TABLE old_task_history;
                 """
-            statement = ""
-            for line in (before_schema + schema_sql + after_schema).splitlines(keepends=True):
-                statement += line
-                if sqlite3.complete_statement(statement):
-                    conn.execute(statement)
-                    statement = ""
-            if statement.strip():
-                raise RuntimeError("Incomplete database schema statement")
+            self._apply_schema(conn, before_schema + schema_sql + after_schema)
             self._migrate_legacy_floating_tasks(conn)
             if table_exists:
                 self._normalize_event_timestamps(conn)
@@ -214,6 +213,17 @@ class DatabaseManager:
             conn.execute("DROP TABLE IF EXISTS goals")
             conn.execute("DELETE FROM planning_previews")
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _apply_schema(conn, script):
+        statement = ""
+        for line in script.splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+        if statement.strip():
+            raise RuntimeError("Incomplete database schema statement")
 
     @staticmethod
     def _normalize_event_timestamps(conn):
