@@ -27,6 +27,7 @@ import TemplateLibrary from './components/TemplateLibrary';
 import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
 import SettingsModal from './components/SettingsModal';
+import BackupDialog from './components/BackupDialog';
 import EventSearch from './components/EventSearch';
 import ConfirmDialog from './components/ConfirmDialog';
 import PlanningPanel from './components/PlanningPanel';
@@ -115,6 +116,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [statsError, setStatsError] = useState('');
   const statsRequest = useRef(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [showBackup, setShowBackup] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
@@ -558,6 +560,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         busy={preferencesLoading}
         onClose={() => { discardChanges(); setShowSettings(false); }}
       />
+      {showBackup && <BackupDialog onClose={() => setShowBackup(false)} />}
 
       {/* Event Search */}
       {showSearch && (
@@ -678,6 +681,7 @@ const Calendar = ({ theme, onThemeChange }) => {
               </button>
               <div className="menu-divider" />
               <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
+              <button type="button" onClick={runMoreAction(() => setShowBackup(true))}>Backup and restore</button>
               <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
               <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Weekly statistics</button>
               <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Keyboard shortcuts</button>

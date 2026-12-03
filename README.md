@@ -28,6 +28,8 @@ npm run dev -- --strictPort
 
 On macOS or Linux, use `python3` and `backend/venv/bin/python`. The backend listens on `127.0.0.1:5000` and initializes `backend/events.db` on first launch. Set `TEMPORA_DB_PATH` before startup to use a different local database. If a port is busy, stop the conflicting service or use frontend port 5174. Set `VITE_API_URL` to override the frontend API address during local development.
 
+After `npm run build`, you can open http://127.0.0.1:5000/app with only Flask running. Use **More actions → Backup and restore** to download a full backup or validate and restore one. Tempora saves a recovery copy alongside the database before restoring.
+
 ## Verify
 
 ```powershell

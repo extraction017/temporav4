@@ -27,17 +27,13 @@ def later_start(explicit_start, occurrence_start):
     return explicit_start or occurrence_start
 
 
-def save_recurrence(conn, data, recurrence_id=None):
+def normalize_recurrence(data):
     defaults = {"title": "", "start_date": "", "frequency": "weekly", "interval": 1,
                 "weekdays": [], "sessions": 1, "enabled": True, "duration": 60,
                 "category": "Work", "priority": "medium", "max_blocks": 1, "min_block_minutes": 30}
     if data.keys() - defaults.keys():
         raise ValueError("Unsupported recurrence fields")
-    row = conn.execute("SELECT settings FROM task_recurrences WHERE id = ?", (recurrence_id,)).fetchone()
-    if recurrence_id is not None and row is None:
-        return None
-    before = json.loads(row["settings"]) if row else None
-    settings = {**defaults, **(before or {}), **data}
+    settings = {**defaults, **data}
     validate_metadata(settings)
     try:
         start = date.fromisoformat(settings["start_date"])
@@ -61,6 +57,16 @@ def save_recurrence(conn, data, recurrence_id=None):
     if weekdays and settings["sessions"] != 1:
         raise ValueError("Choose weekly sessions or select weekdays")
     settings["weekdays"] = sorted(weekdays)
+    return settings
+
+
+def save_recurrence(conn, data, recurrence_id=None):
+    row = conn.execute("SELECT settings FROM task_recurrences WHERE id = ?", (recurrence_id,)).fetchone()
+    if recurrence_id is not None and row is None:
+        return None
+    before = json.loads(row["settings"]) if row else None
+    settings = normalize_recurrence({**(before or {}), **data})
+    start = date.fromisoformat(settings["start_date"])
     if before and any(before[field] != settings[field] for field in ("start_date", "frequency", "interval", "sessions", "weekdays")):
         latest_end = conn.execute("SELECT MAX(occurrence_end) FROM tasks WHERE recurrence_id = ?", (recurrence_id,)).fetchone()[0]
         if latest_end and start < datetime.fromisoformat(latest_end).date():

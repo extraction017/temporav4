@@ -9,8 +9,9 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timedelta
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from scheduling.availability import normalize_availability
 from utils.datetime_utils import allocation_endpoint, elapsed_minutes, parse_datetime, parse_time_string
 from utils.scheduling_validation import positive_integer
@@ -19,6 +20,7 @@ from utils.scheduling_validation import positive_integer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
+SCHEMA_VERSION = 1
 _active_test_database = ContextVar("tempora_test_database", default=None)
 
 
@@ -106,10 +108,16 @@ class DatabaseManager:
         
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, SCHEMA_VERSION):
+                raise RuntimeError(f"Unsupported Tempora database schema version {version}")
             table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
             ).fetchone()
+            if version == SCHEMA_VERSION and table_exists and self._schema_current(conn):
+                return
             if table_exists:
+                self._save_before_migration()
                 columns = {
                     row["name"] for row in conn.execute("PRAGMA table_info(events)")
                 }
@@ -186,6 +194,33 @@ class DatabaseManager:
             if statement.strip():
                 raise RuntimeError("Incomplete database schema statement")
             self._migrate_legacy_floating_tasks(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _schema_current(conn):
+        return (
+            conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'scheduling_preferences'").fetchone()
+            and any(row["name"] == "undone_at" for row in conn.execute("PRAGMA table_info(task_history)"))
+            and not conn.execute("PRAGMA foreign_key_list(task_history)").fetchone()
+            and not conn.execute("SELECT 1 FROM events WHERE type = 'floating' AND task_id IS NULL LIMIT 1").fetchone()
+        )
+
+    def _save_before_migration(self):
+        path = Path(self.db_path).resolve()
+        # The migration transaction has reserved the write lock. Read the committed state
+        # through a second connection so SQLite never backs up its own write transaction.
+        with tempfile.NamedTemporaryFile(prefix="tempora-before-migration-", suffix=".sqlite3",
+                                         dir=path.parent, delete=False) as file:
+            target = Path(file.name)
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source, \
+                    closing(sqlite3.connect(target)) as backup:
+                source.backup(backup)
+                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise RuntimeError("The pre-migration SQLite backup failed its integrity check")
+        except Exception:
+            target.unlink()
+            raise
 
     def _migrate_legacy_floating_tasks(self, conn):
         """Create durable tasks for legacy floating events without duplicating them."""

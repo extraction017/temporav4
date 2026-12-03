@@ -50,4 +50,10 @@ Effort uses 3-, 7-, 30- and 60-day half-lives. Time choices use 14-, 30- and 90-
 
 Startup executes schema changes and legacy floating-task conversion in one write transaction. Each database connection enables foreign keys. Fixed event batches and history changes commit together. Historical task reports survive normal changes to calendar reservations. Transient planning previews are separate from task and event history.
 
+SQLite's `user_version` identifies the schema. Before migrating an existing calendar, the online backup API saves a verified SQLite snapshot beside the database. Repeat startup skips an already applied migration.
+
+User backups are checksummed, versioned JSON archives read from one SQLite transaction. They contain calendar and task data, preferences, templates, undo history and durable learning evidence. Restore loads only the current schema's known tables through parameterized inserts, checks integrity and relationships in a separate database, and saves a verified recovery archive before replacing the active data in a write transaction. It retains record ID high-water marks and invalidates outstanding planning previews. The JSON archive excludes ephemeral previews and browser-only preferences.
+
+The browser uses the same-origin `/api` path through Vite's loopback proxy or Flask's built frontend at `/app`. Flask validates the request host and browser origin, limits request sizes and serves private API responses with caching disabled. The local process boundary trusts other programs already running on the same machine.
+
 See [README.md](README.md) for startup and verification commands. The benchmark also supports `--weekday-defaults`, `--profile-broad` and `--profile-advanced`.

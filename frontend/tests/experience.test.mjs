@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
@@ -528,5 +528,25 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   assert.equal(repairUndone.status(), 200);
   await lane.getByText('An accepted work block falls inside a transition buffer.').first().waitFor();
   assert.deepEqual((await task(splitRepair)).allocations, [anchor, movable]);
+
+  await page.getByLabel('More actions').click();
+  await button('Backup and restore').click();
+  const backups = page.getByRole('dialog', { name: 'Backup and restore' });
+  const [backupDownload] = await Promise.all([page.waitForEvent('download'), button('Download backup', backups).click()]);
+  assert.match(backupDownload.suggestedFilename(), /^tempora-backup-.*\.json$/);
+  const file = join(temporary, 'calendar-backup.json');
+  await backupDownload.saveAs(file);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).format, 'tempora-backup');
+  assert.equal((await page.request.post(`${origin}/api/tasks`, { data: { title: 'After backup' } })).status(), 201);
+  await backups.getByLabel('Tempora backup file').setInputFiles(file);
+  await button('Validate backup', backups).click();
+  await backups.getByText('Replace your current calendar with this backup?', { exact: false }).waitFor();
+  assert.ok(await task('After backup'));
+  const [backupRestored] = await Promise.all([post('/backup/restore'), button('Restore this backup', backups).click()]);
+  assert.equal(backupRestored.status(), 200);
+  await backups.getByRole('status').getByText(/Calendar restored/).waitFor();
+  await button('Reload calendar', backups).click();
+  await button(splitRepair, lane).waitFor();
+  assert.equal(await task('After backup'), undefined);
   assert.deepEqual(errors, []);
 });
