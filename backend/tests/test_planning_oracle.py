@@ -141,6 +141,42 @@ def test_generated_small_schedules_match_independent_exhaustive_oracle():
     assert exhausted > 0 and complete > 0 and infeasible > 0 and alternatives > 0
 
 
+def test_split_groups_match_an_exhaustive_grid_oracle_on_fragmented_days():
+    now = START - timedelta(hours=1)
+    for shorten, long_minutes, short_minutes in product((False, True), (75, 90, 105, 120), (15, 30, 45)):
+        windows = [(0, 45), WINDOWS[1]] if shorten else WINDOWS
+        tasks = [
+            {**_event(0, long_minutes, 0, 1485, "medium"), "max_blocks": 2, "min_block_minutes": 30},
+            _event(1, short_minutes, 0, 1485, "medium"),
+        ]
+        events = tasks + ([{"id": 200, "type": "event", "start": _time(45), "end": _time(75)}] if shorten else [])
+
+        def intervals(minutes, window):
+            start, end = window
+            return [(first, first + minutes) for first in range(start, end - minutes + 1, 15)]
+
+        long_work = [(), *((slot,) for window in windows for slot in intervals(long_minutes, window))]
+        for minutes in range(30, long_minutes - 29):
+            long_work.extend(product(intervals(minutes, windows[0]), intervals(long_minutes - minutes, windows[1])))
+        short_work = [(), *((slot,) for window in windows for slot in intervals(short_minutes, window))]
+        feasible = {(large, small) for large, small in product(long_work, short_work)
+                    if not any(_overlaps(left, right) for left, right in product(large, small))}
+
+        def quality(assignment):
+            return (sum(bool(blocks) for blocks in assignment),
+                    sum(end - start for blocks in assignment for start, end in blocks),
+                    -sum(max(0, len(blocks) - 1) for blocks in assignment))
+
+        for budget in (8, 20_000):
+            plan = _build_plan(events, PREFERENCES, 2, now, search_limit=budget)
+            selected = tuple(tuple((_minute(block["new_start"]), _minute(block["new_end"]))
+                                   for block in plan["new_allocations"] if block["task_id"] == task["id"])
+                             for task in tasks)
+            assert selected in feasible
+            if budget == 20_000:
+                assert quality(selected) == max(map(quality, feasible))
+
+
 @pytest.mark.parametrize(("tasks", "expected"), [
     ([_event(0, 75, 0, None, "high"), _event(1, 15, 0, None, "medium"),
       _event(2, 15, 0, None, "medium")], {1, 2}),
@@ -166,3 +202,23 @@ def test_a_preferred_time_alone_does_not_move_an_accepted_allocation():
     assert plan["moves"] == []
     assert plan["metrics"]["kept_allocations"] == 1
     assert plan["metrics"]["preferred_starts"] == 0
+
+
+def test_split_search_reaches_later_windows_after_many_small_early_windows():
+    from datetime import date, timedelta
+    from itertools import combinations
+
+    from scheduling.availability import WeeklyAvailability
+    from scheduling.splitting import split_groups
+
+    availability = WeeklyAvailability({"availability": [
+        [["09:00", "09:30"], ["11:00", "11:30"], ["13:00", "13:30"]],
+    ] * 5 + [[["09:00", "10:30"]], [["09:00", "10:30"]]]})
+    monday = date(2027, 1, 11)
+    free = [window for offset in range(7) for window in availability.day(monday + timedelta(days=offset))]
+    assert len(free) == 17
+    feasible = [pair for pair in combinations(free, 2)
+                if sum((end - start).total_seconds() // 60 for start, end in pair) >= 180]
+    assert feasible == [tuple(free[-2:])]
+    groups = split_groups(free, availability, 5, 180, 30, 2)
+    assert any(tuple((block.start_utc, block.end_utc) for block in group) == feasible[0] for group in groups)

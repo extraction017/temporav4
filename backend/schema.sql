@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS events (
     -- Preferred time window (stored as JSON string)
     preferred_time TEXT,        -- JSON: {"enabled": bool, "start": "HH:MM", "end": "HH:MM"}
     task_id INTEGER,             -- Optional durable task identity for floating allocations
+    work_outcome TEXT NOT NULL DEFAULT 'planned'
+        CHECK(work_outcome IN ('planned', 'completed', 'missed')),
+    work_actual_minutes INTEGER CHECK(work_actual_minutes IS NULL OR
+        (work_actual_minutes > 0 AND work_outcome = 'completed')),
     
     -- Extra information field
     notes TEXT,                 -- Optional notes/extra info (max 200 chars enforced in app)
@@ -34,7 +38,8 @@ CREATE TABLE IF NOT EXISTS events (
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
     
     -- Foreign key for recurring instances
-    FOREIGN KEY (parent_id) REFERENCES events(id) ON DELETE CASCADE
+    FOREIGN KEY (parent_id) REFERENCES events(id) ON DELETE CASCADE,
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE RESTRICT
 );
 
 -- Critical indexes for performance (MVP - only 2 indexes)
@@ -50,10 +55,23 @@ CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);
 CREATE INDEX IF NOT EXISTS idx_category ON events(category);
 CREATE INDEX IF NOT EXISTS idx_priority ON events(priority);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_events_task_id
+CREATE INDEX IF NOT EXISTS idx_events_task_allocations
     ON events(task_id) WHERE task_id IS NOT NULL;
 
 -- Durable task identity is independent from calendar allocation.
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    deadline TEXT,
+    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'completed'))
+);
+
+CREATE TABLE IF NOT EXISTS task_recurrences (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    settings TEXT NOT NULL CHECK(json_valid(settings))
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     title TEXT NOT NULL,
@@ -63,8 +81,18 @@ CREATE TABLE IF NOT EXISTS tasks (
     category TEXT NOT NULL DEFAULT 'Personal'
         CHECK(category IN ('Work', 'Meeting', 'Personal', 'Recreational', 'Meal')),
     duration INTEGER NOT NULL CHECK(duration > 0),
+    original_duration INTEGER CHECK(original_duration IS NULL OR original_duration > 0),
+    remaining_minutes INTEGER CHECK(remaining_minutes IS NULL OR remaining_minutes > 0),
+    min_block_minutes INTEGER CHECK(min_block_minutes IS NULL OR min_block_minutes > 0),
+    max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12),
     earliest_start TEXT,
     deadline TEXT,
+    project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT,
+    is_milestone INTEGER NOT NULL DEFAULT 0 CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL)),
+    recurrence_id INTEGER REFERENCES task_recurrences(id) ON DELETE RESTRICT,
+    occurrence_key TEXT,
+    occurrence_start TEXT,
+    occurrence_end TEXT,
     preferred_time TEXT,
     status TEXT NOT NULL DEFAULT 'open'
         CHECK(status IN ('open', 'completed', 'cancelled')),
@@ -72,9 +100,22 @@ CREATE TABLE IF NOT EXISTS tasks (
     actual_duration INTEGER CHECK(actual_duration IS NULL OR actual_duration > 0),
     legacy_event_id INTEGER UNIQUE,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK((recurrence_id IS NULL AND occurrence_key IS NULL AND occurrence_start IS NULL AND occurrence_end IS NULL)
+       OR (recurrence_id IS NOT NULL AND occurrence_key IS NOT NULL AND occurrence_start IS NOT NULL AND occurrence_end IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status_deadline ON tasks(status, deadline);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id) WHERE project_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_occurrence_key ON tasks(occurrence_key) WHERE occurrence_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_recurrence_window ON tasks(recurrence_id, occurrence_end) WHERE recurrence_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    prerequisite_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE RESTRICT,
+    CHECK(task_id <> prerequisite_id),
+    PRIMARY KEY (task_id, prerequisite_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_prerequisite ON task_dependencies(prerequisite_id);
 
 CREATE TABLE IF NOT EXISTS task_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -85,6 +126,12 @@ CREATE TABLE IF NOT EXISTS task_history (
     timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_task_history_time_choice ON task_history(json_extract(snapshot, '$.time_choice.at'))
+    WHERE undone_at IS NULL AND json_extract(snapshot, '$.time_choice.at') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_history_block_learning ON task_history(json_extract(snapshot, '$.block_learning_at'))
+    WHERE undone_at IS NULL AND json_extract(snapshot, '$.block_learning_at') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_completed_effort ON tasks(completed_at)
+    WHERE status = 'completed' AND actual_duration IS NOT NULL AND original_duration IS NOT NULL;
 
 -- Event history table for undo functionality
 CREATE TABLE IF NOT EXISTS event_history (
@@ -124,10 +171,22 @@ CREATE TABLE IF NOT EXISTS scheduling_preferences (
     sleep_start TEXT NOT NULL DEFAULT '23:00',
     sleep_end TEXT NOT NULL DEFAULT '07:00',
     round_to_minutes INTEGER NOT NULL DEFAULT 5 CHECK(round_to_minutes IN (5, 10, 15, 30)),
+    daily_work_minutes INTEGER CHECK(daily_work_minutes BETWEEN 1 AND 1440),
+    transition_minutes INTEGER NOT NULL DEFAULT 0 CHECK(transition_minutes BETWEEN 0 AND 120),
+    group_context INTEGER NOT NULL DEFAULT 0 CHECK(group_context IN (0, 1)),
+    balance_workload INTEGER NOT NULL DEFAULT 0 CHECK(balance_workload IN (0, 1)),
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 INSERT OR IGNORE INTO scheduling_preferences (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS personalization (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+    reset_at TEXT
+);
+
+INSERT OR IGNORE INTO personalization (id) VALUES (1);
 
 -- Score history table for tracking trends over time
 CREATE TABLE IF NOT EXISTS score_history (

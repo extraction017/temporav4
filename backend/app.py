@@ -13,7 +13,10 @@ from routes.insights_routes import insights_bp
 from routes.history_scores_routes import history_scores_bp
 from routes.template_routes import template_bp
 from routes.planning_routes import planning_bp
+from routes.personalization_routes import personalization_bp
+from routes.project_routes import projects_bp
 from routes.task_routes import tasks_bp
+from routes.task_recurrence_routes import task_recurrences_bp
 
 # Create Flask app
 app = Flask(__name__)
@@ -52,7 +55,10 @@ app.register_blueprint(insights_bp)
 app.register_blueprint(history_scores_bp)
 app.register_blueprint(template_bp)
 app.register_blueprint(planning_bp)
+app.register_blueprint(personalization_bp)
+app.register_blueprint(projects_bp)
 app.register_blueprint(tasks_bp)
+app.register_blueprint(task_recurrences_bp)
 
 
 # Health check endpoint
@@ -61,7 +67,7 @@ def index():
     """Simple health check endpoint to verify server is running."""
     return {
         "status": "running",
-        "version": "4.0-alpha.4",
+        "version": "4.0-alpha.5-dev",
         "message": "Tempora Backend API",
         "endpoints": {
             "events": "/events",

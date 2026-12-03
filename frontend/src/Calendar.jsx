@@ -120,6 +120,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [showTemplates, setShowTemplates] = useState(false);
   const [pane, setPane] = useState(() => window.matchMedia('(min-width: 1050px)').matches ? 'tasks' : null);
   const [plan, setPlan] = useState(null);
+  const [recoveryIds, setRecoveryIds] = useState(null);
   const proposal = pane === 'plan' && plan?.events === events ? plan.result : null;
   const planPreview = proposal?.alternatives.find(option => option.plan_id === plan.selectedId) || proposal;
   const [navCollapsed, setNavCollapsed] = useState(() => window.matchMedia('(max-width: 760px)').matches);
@@ -128,7 +129,8 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [visibleDays, setVisibleDays] = useState(() => ({ date: getCurrentDateTime().slice(0, 10) }));
   const dismissPane = () => { setPlan(null); setPane(null); };
   const showTasks = () => { setPlan(null); setPane('tasks'); };
-  const showPlan = () => { setPlan(null); setPane('plan'); };
+  const showPlan = () => { setPlan(null); setRecoveryIds(null); setPane('plan'); };
+  const showRecovery = ids => { setPlan(null); setRecoveryIds(ids); setPane('plan'); setEditingTaskId(null); };
   const toggleTasks = () => pane === 'tasks' ? dismissPane() : showTasks();
   const [contextMenu, setContextMenu] = useState({
     visible: false,
@@ -392,6 +394,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   // ===== Memoized Values =====
   const modifiedEvents = useMemo(() => {
     const moving = new Set(planPreview?.moves.map(move => move.id) || []);
+    const now = getCurrentDateTime();
     return events.filter(event => !hiddenCategories.includes(event.category)).map(event => {
       const type = event.type || 'event';
       const className = type === 'floating'
@@ -401,7 +404,8 @@ const Calendar = ({ theme, onThemeChange }) => {
           : 'event-fixed';
       return {
         ...event,
-        editable: !event.locked,
+        editable: !event.locked && (!event.work_outcome || event.work_outcome === 'planned')
+          && (!event.task_status || (event.task_status === 'open' && event.start.slice(0, 16) > now)),
         durationEditable: !event.locked && type !== 'floating',
         interactive: true,
         color: `var(--event-${event.category.toLowerCase()}-surface, var(--event-fixed))`,
@@ -418,7 +422,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     ...(planPreview?.moves || []),
     ...(planPreview?.new_allocations || []),
   ].map(move => ({
-    id: move.id == null ? `proposal-task-${move.task_id}` : `proposal-event-${move.id}`,
+    id: move.id == null ? `proposal-task-${move.task_id}-${move.new_start}` : `proposal-event-${move.id}`,
     title: move.title,
     start: move.new_start,
     end: move.new_end,
@@ -782,6 +786,7 @@ const Calendar = ({ theme, onThemeChange }) => {
 
         {pane && <button type="button" className="task-lane-scrim" onClick={dismissPane} aria-label="Dismiss side panel" />}
         <PlanningPanel events={events} pane={pane} onClose={dismissPane} onTasks={showTasks}
+          recoveryIds={recoveryIds} onRecover={showRecovery}
           onRefresh={fetchEvents} proposal={proposal} preview={planPreview}
           onPreviewChange={setPlan} onSelectPlan={selectPlan}
           editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}

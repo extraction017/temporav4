@@ -14,7 +14,16 @@ def preview_plan():
     if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
         return jsonify({"error": "horizon_days must be an integer"}), 400
     horizon_days = max(1, min(30, horizon_days))
-    result = plan_tasks(horizon_days)
+    recovery_ids = data.get("task_ids", [data["task_id"]] if "task_id" in data else None)
+    if "task_id" in data and "task_ids" in data:
+        return jsonify({"error": "Supply a task or a list of tasks for recovery"}), 400
+    if recovery_ids is not None and (not isinstance(recovery_ids, list) or not recovery_ids
+                                     or any(type(value) is not int or value < 1 for value in recovery_ids)):
+        return jsonify({"error": "Recovery task IDs must be positive integers"}), 400
+    try:
+        result = plan_tasks(horizon_days, recovery_ids=recovery_ids)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
     return jsonify(result), 200
 
 
@@ -43,11 +52,12 @@ def apply_plan():
     for allocation in new_allocations:
         if (
             not isinstance(allocation, dict)
-            or type(allocation.get("task_id")) is not int
+            or not (type(allocation.get("task_id")) is int and "occurrence_key" not in allocation
+                    or allocation.get("task_id") is None and isinstance(allocation.get("occurrence_key"), str))
             or not isinstance(allocation.get("new_start"), str)
             or not isinstance(allocation.get("new_end"), str)
         ):
-            return jsonify({"error": "Each new allocation must contain a task_id and preview times"}), 400
+            return jsonify({"error": "Each allocation needs a task or occurrence and its preview times"}), 400
 
     try:
         applied = apply_schedule_plan(plan_id, moves, new_allocations)
@@ -63,5 +73,5 @@ def apply_plan():
         "success": True,
         "applied": applied,
         "rejected": [],
-        "message": f"Rescheduled {applied} flexible task{'s' if applied != 1 else ''}",
+        "message": f"Applied {applied} calendar change{'s' if applied != 1 else ''}",
     }), 200

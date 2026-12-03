@@ -117,6 +117,41 @@ class DatabaseManager:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
                 if "task_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+                if "work_outcome" not in columns:
+                    conn.execute(
+                        "ALTER TABLE events ADD COLUMN work_outcome TEXT NOT NULL DEFAULT 'planned' "
+                        "CHECK(work_outcome IN ('planned', 'completed', 'missed'))"
+                    )
+                    conn.execute(
+                        "ALTER TABLE events ADD COLUMN work_actual_minutes INTEGER "
+                        "CHECK(work_actual_minutes IS NULL OR (work_actual_minutes > 0 AND work_outcome = 'completed'))"
+                    )
+            task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
+            if task_columns and "original_duration" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN original_duration INTEGER CHECK(original_duration > 0)")
+                conn.execute("UPDATE tasks SET original_duration = duration")
+                conn.execute("ALTER TABLE tasks ADD COLUMN remaining_minutes INTEGER CHECK(remaining_minutes > 0)")
+                conn.execute("ALTER TABLE tasks ADD COLUMN min_block_minutes INTEGER CHECK(min_block_minutes > 0)")
+                conn.execute("ALTER TABLE tasks ADD COLUMN max_blocks INTEGER NOT NULL DEFAULT 1 CHECK(max_blocks BETWEEN 1 AND 12)")
+            if task_columns and "project_id" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE RESTRICT")
+                conn.execute("ALTER TABLE tasks ADD COLUMN is_milestone INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK(is_milestone IN (0, 1) AND (is_milestone = 0 OR project_id IS NOT NULL))")
+            if task_columns and "recurrence_id" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN recurrence_id INTEGER REFERENCES task_recurrences(id) ON DELETE RESTRICT")
+                for column in ("occurrence_key", "occurrence_start", "occurrence_end"):
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
+            preference_columns = {row["name"] for row in conn.execute("PRAGMA table_info(scheduling_preferences)")}
+            if preference_columns and "daily_work_minutes" not in preference_columns:
+                conn.execute("ALTER TABLE scheduling_preferences ADD COLUMN daily_work_minutes INTEGER "
+                             "CHECK(daily_work_minutes BETWEEN 1 AND 1440)")
+                conn.execute("ALTER TABLE scheduling_preferences ADD COLUMN transition_minutes INTEGER NOT NULL DEFAULT 0 "
+                             "CHECK(transition_minutes BETWEEN 0 AND 120)")
+                for column in ("group_context", "balance_workload"):
+                    conn.execute(f"ALTER TABLE scheduling_preferences ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0 "
+                                 f"CHECK({column} IN (0, 1))")
+            conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
+            conn.execute("DROP INDEX IF EXISTS idx_task_history_work_report")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
             ).fetchone()
@@ -132,6 +167,8 @@ class DatabaseManager:
                 before_schema += """
                     ALTER TABLE task_history RENAME TO old_task_history;
                     DROP INDEX IF EXISTS idx_task_history_task;
+                    DROP INDEX IF EXISTS idx_task_history_time_choice;
+                    DROP INDEX IF EXISTS idx_task_history_block_learning;
                 """
                 after_schema = """
                     INSERT INTO task_history
@@ -221,7 +258,8 @@ class DatabaseManager:
                 event for event in events
                 if parse_datetime(event["end"]) >= cutoff
             ]
-            return sorted(future, key=lambda event: parse_datetime(event["start"]))
+            return sorted((self._project_task_metadata(conn, event) for event in future),
+                          key=lambda event: parse_datetime(event["start"]))
     
     def get_event_by_id(self, event_id):
         """Retrieve a single event by ID."""
@@ -235,7 +273,7 @@ class DatabaseManager:
         if not event or not event.get("task_id"):
             return event
         task = conn.execute(
-            "SELECT title, notes, priority, category, duration, earliest_start, "
+            "SELECT title, notes, priority, category, earliest_start, "
             "deadline, preferred_time, status FROM tasks WHERE id = ?",
             (event["task_id"],),
         ).fetchone()
@@ -243,11 +281,10 @@ class DatabaseManager:
             return event
         if task["status"] != "open":
             event["task_status"] = task["status"]
-        for field in ("title", "notes", "priority", "category", "duration",
+        for field in ("title", "notes", "priority", "category",
                       "earliest_start", "deadline"):
             event[field] = task[field]
-        if task["preferred_time"] is not None:
-            event["preferred_time"] = json.loads(task["preferred_time"])
+        event["preferred_time"] = json.loads(task["preferred_time"]) if task["preferred_time"] else None
         return event
     
     def _insert_event(self, conn, event_dict, history_operation=None):
@@ -765,34 +802,36 @@ class DatabaseManager:
             event['preferred_time'] = json.loads(row['preferred_time'])
         if row['task_id'] is not None:
             event['task_id'] = row['task_id']
+            event['work_outcome'] = row['work_outcome']
+            event['work_actual_minutes'] = row['work_actual_minutes']
         
         return event
     
-    def get_events_in_range(self, start_date, end_date):
+    def get_events_in_range(self, start_date, end_date, *, conn=None):
         """Return events overlapping the half-open interval [start_date, end_date)."""
+        if conn is None:
+            with self.get_connection() as read_conn:
+                return self.get_events_in_range(start_date, end_date, conn=read_conn)
         start = parse_datetime(start_date)
         end = parse_datetime(end_date)
         if start is None or end is None or end <= start:
             raise ValueError("A valid date interval is required")
-        with self.get_connection() as conn:
-            events = (
-                self._row_to_dict(row)
-                for row in conn.execute("SELECT * FROM events")
-            )
-            matching = [
-                event for event in events
-                if parse_datetime(event["start"]) < end
-                and parse_datetime(event["end"]) > start
-            ]
-            return sorted(matching, key=lambda event: parse_datetime(event["start"]))
+        events = (self._row_to_dict(row) for row in conn.execute("SELECT * FROM events"))
+        matching = [event for event in events if parse_datetime(event["start"]) < end
+                    and parse_datetime(event["end"]) > start]
+        return sorted((self._project_task_metadata(conn, event) for event in matching),
+                      key=lambda event: parse_datetime(event["start"]))
     
     @staticmethod
     def _preferences(conn, *, versioned=False):
         preferences = dict(conn.execute(
-            "SELECT availability, sleep_start, sleep_end, round_to_minutes, updated_at "
+            "SELECT availability, sleep_start, sleep_end, round_to_minutes, updated_at, daily_work_minutes, "
+            "transition_minutes, group_context, balance_workload "
             "FROM scheduling_preferences WHERE id = 1"
         ).fetchone())
         preferences["availability"] = json.loads(preferences["availability"])
+        for key in ("group_context", "balance_workload"):
+            preferences[key] = bool(preferences[key])
         if not versioned:
             preferences.pop("updated_at")
         return preferences
@@ -814,11 +853,21 @@ class DatabaseManager:
             rounding = updated["round_to_minutes"]
             if type(rounding) is not int or rounding not in (5, 10, 15, 30):
                 raise ValueError("round_to_minutes must be 5, 10, 15, or 30")
+            cap = updated["daily_work_minutes"]
+            if cap is not None and (type(cap) is not int or not 1 <= cap <= 1440):
+                raise ValueError("Daily work limit must be between 1 and 1440 minutes")
+            transition = updated["transition_minutes"]
+            if type(transition) is not int or not 0 <= transition <= 120:
+                raise ValueError("Transition buffer must be between 0 and 120 minutes")
+            if any(type(updated[key]) is not bool for key in ("group_context", "balance_workload")):
+                raise ValueError("Workload and grouping preferences must be booleans")
             if saved == updated:
                 return saved
             conn.execute(
                 "UPDATE scheduling_preferences SET sleep_start = :sleep_start, sleep_end = :sleep_end, "
                 "availability = :availability, round_to_minutes = :round_to_minutes, "
+                "daily_work_minutes = :daily_work_minutes, transition_minutes = :transition_minutes, "
+                "group_context = :group_context, balance_workload = :balance_workload, "
                 "updated_at = :updated_at WHERE id = 1",
                 {**updated, "availability": json.dumps(updated["availability"]),
                  "updated_at": datetime.now().isoformat(timespec="microseconds")},

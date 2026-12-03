@@ -11,6 +11,7 @@ def test_fresh_profile_and_atomic_weekly_edits():
     assert initial == {
         "availability": [[["09:00", "17:00"]]] * 5 + [[], []],
         "sleep_start": "23:00", "sleep_end": "07:00", "round_to_minutes": 5,
+        "daily_work_minutes": None, "transition_minutes": 0, "group_context": False, "balance_workload": False,
     }
 
     week = [[["14:00", "17:00"], ["09:00", "11:00"]], [], [["10:00", "16:00"]], [], [], [], []]

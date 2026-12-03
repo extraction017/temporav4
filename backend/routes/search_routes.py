@@ -74,14 +74,11 @@ def search_events():
         # Execute query
         events = db.execute_query(query, params)
         task_results = list_tasks()
-        task_by_allocation = {
-            task["allocation"]["id"]: task
-            for task in task_results if task["allocation"]
-        }
+        by_id = {task["id"]: task for task in task_results}
         for event in events:
-            task = task_by_allocation.get(event["id"])
+            task = by_id.get(event.get("task_id"))
             if task:
-                for field in ("title", "notes", "priority", "category", "duration",
+                for field in ("title", "notes", "priority", "category",
                               "earliest_start", "deadline", "preferred_time"):
                     event[field] = task[field]
         if search_query:

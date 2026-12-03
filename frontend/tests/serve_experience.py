@@ -2,6 +2,7 @@ import os
 from datetime import timedelta
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 root = Path(__file__).resolve().parents[2]
@@ -58,6 +59,59 @@ create_task(
     deadline=date.replace(hour=11, minute=15).isoformat(),
 )
 
+def learn_from_history():
+    response = client.put("/personalization", json={"enabled": True})
+    if response.status_code != 200:
+        raise RuntimeError(response.get_json())
+    day = schedule_now().replace(hour=8, minute=0, second=0, microsecond=0)
+    for index in range(3):
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+        with patch("task_service.schedule_now", return_value=day):
+            work = create_task(title=f"Earlier design session {index + 1}")
+            result = client.post(f"/tasks/{work}/schedule", json={"start": day.replace(hour=10).isoformat()})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            event = result.get_json()["allocations"][0]["id"]
+            result = client.put(f"/events/{event}", json={"start": day.replace(hour=14).isoformat(),
+                                                         "end": day.replace(hour=15).isoformat()})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            with patch("task_service.schedule_now", return_value=day.replace(hour=16)):
+                result = client.post(f"/tasks/{work}/complete", json={"actual_duration": 95})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+    monday = schedule_now().replace(hour=8, minute=0, second=0, microsecond=0)
+    monday -= timedelta(days=monday.weekday() + 7)
+    for index in range(3):
+        week = monday - timedelta(weeks=index)
+        with patch("task_service.schedule_now", return_value=week):
+            work = create_task(title=f"Earlier weekday choice {index + 1}", category="Personal")
+            result = client.post(f"/tasks/{work}/schedule", json={"start": week.replace(hour=10).isoformat()})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            event = result.get_json()["allocations"][0]["id"]
+            friday = week + timedelta(days=4)
+            result = client.put(f"/events/{event}", json={"start": friday.replace(hour=10).isoformat(),
+                                                         "end": friday.replace(hour=11).isoformat()})
+            if result.status_code != 200 or client.post(f"/tasks/{work}/complete").status_code != 200:
+                raise RuntimeError(result.get_json())
+            split = create_task(title=f"Earlier split report {index + 1}", duration=120, max_blocks=2)
+            result = client.post(f"/tasks/{split}/schedule", json={"start": week.replace(hour=11).isoformat(), "planned_minutes": 60})
+            if result.status_code != 200:
+                raise RuntimeError(result.get_json())
+            block = result.get_json()["allocations"][0]["id"]
+            with patch("task_service.schedule_now", return_value=week.replace(hour=12)):
+                report = client.put(f"/tasks/{split}/allocations/{block}/report", json={"outcome": "completed", "actual_minutes": 65})
+                if report.status_code != 200 or client.post(f"/tasks/{split}/complete").status_code != 200:
+                    raise RuntimeError(report.get_json())
+    response = client.put("/personalization", json={"enabled": False})
+    if response.status_code != 200:
+        raise RuntimeError(response.get_json())
+
+
+learn_from_history()
 server = make_server("127.0.0.1", 0, app, threaded=True)
 print(f"READY {server.server_port}", flush=True)
 server.serve_forever()
