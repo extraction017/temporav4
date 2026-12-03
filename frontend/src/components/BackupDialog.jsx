@@ -20,7 +20,10 @@ export default function BackupDialog({ onClose }) {
     try {
       await action();
     } catch (failure) {
-      const detail = failure.response?.data;
+      let detail = failure.response?.data;
+      if (detail instanceof Blob && detail.type.includes('application/json')) {
+        detail = await detail.text().then(JSON.parse).catch(() => null);
+      }
       setError(typeof detail?.error === 'string' ? detail.error : message);
     } finally {
       setBusy(false);
@@ -44,7 +47,7 @@ export default function BackupDialog({ onClose }) {
     setError('');
     if (!chosen) return;
     if (chosen.size > maxBytes) {
-      setError('Choose a Tempora backup smaller than 16 MB.');
+      setError('Choose a Tempora backup up to 16 MiB.');
       return;
     }
     setFile(chosen);
@@ -69,7 +72,7 @@ export default function BackupDialog({ onClose }) {
   };
 
   return <Dialog title="Backup and restore" onClose={close}>
-    <div className="work-form settings-form" aria-busy={busy}>
+    <div className="work-form settings-form file-exchange" aria-busy={busy}>
       {recovery ? <>
         <p role="status">Calendar restored. Your previous calendar was saved next to the database as <strong>{recovery}</strong>.</p>
         <button type="button" className="primary-button" onClick={close}>Reload calendar</button>
@@ -86,7 +89,8 @@ export default function BackupDialog({ onClose }) {
             <input type="file" accept=".json,application/json" onChange={choose} disabled={busy} />
           </label>
           {summary ? <>
-            <p>{new Date(summary.created_at).toLocaleString()} · Schema {summary.schema_version}</p>
+            <p>{new Date(summary.created_at).toLocaleString()} · Backup version {summary.schema_version}</p>
+            {summary.schema_version === 2 && <p>Legacy score and goal records are skipped. The original file keeps them.</p>}
             <p>{summary.tasks} tasks · {summary.events} calendar blocks and events · {summary.projects} projects</p>
             <p>Replace your current calendar with this backup? Tempora saves a recovery copy first.</p>
             <button type="button" className="primary-button" onClick={restore} disabled={busy}>Restore this backup</button>

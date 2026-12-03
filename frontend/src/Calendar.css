@@ -706,6 +706,10 @@ button:disabled { opacity: .55; cursor: default; }
 .settings-form .theme-choice button[aria-pressed="true"] { color: var(--accent-ink); background: var(--cobalt-soft); }
 .settings-form .settings-section { background: transparent; padding: 0 0 6px; margin-bottom: 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
 .settings-form .settings-section h3 { font-size: 13px; margin: 0 0 7px; }
+.file-exchange .settings-section { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px; padding-bottom: 12px; }
+.file-exchange .settings-section :is(h3, p, .form-field, .form-group) { margin: 0; }
+.file-exchange .settings-section > button { justify-self: start; min-height: 42px; }
+.file-exchange > p { overflow-wrap: anywhere; }
 .settings-dialog { width: min(590px, calc(100vw - 28px)); }
 .settings-form .availability-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 7px 14px; }
 .availability-settings h3 { align-self: center; }

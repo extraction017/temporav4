@@ -28,7 +28,20 @@ npm.cmd run dev
 
 On macOS or Linux, use `python3`, `backend/venv/bin/python` and `npm`. Flask listens on `127.0.0.1:5000` and initializes `backend/events.db` on first launch. Set `TEMPORA_DB_PATH` before startup to use a different local database. If Vite's port is busy, use `npm.cmd run dev -- --port 5174`.
 
-After building the frontend, open http://127.0.0.1:5000/app with only Flask running. **More actions** contains the backup and restore workflow and the iCalendar importer and exporter. Tempora saves a recovery copy alongside the database before restoring.
+After building the frontend, open http://127.0.0.1:5000/app with only Flask running. **More actions** contains backup, restore, and iCalendar exchange.
+
+## Backups and recovery
+
+- **Download backup** produces a JSON archive with the calendar, tasks, preferences, templates and learning history. Upload and download each have a 16 MiB limit. A larger calendar needs a SQLite backup. Stop Tempora and copy the database when no journal, WAL or SHM sidecar remains, or use SQLite's backup API to capture a consistent copy. [SQLite backup API](https://sqlite.org/backup.html)
+- Before changing an existing database's schema, Tempora saves a verified `tempora-before-migration-*.sqlite3` file alongside it. Before applying a JSON restore, it saves a separate `tempora-before-restore-*.sqlite3` file there. These SQLite copies include the full calendar and have no JSON size limit. They require free disk space.
+- Downloadable archives from Alpha.6 backup version 2 still restore calendar and learning data. Import skips the retired health scores, productivity scores and goals. The original JSON and any pre-migration SQLite copy retain those records. Keep either file if you want to inspect them later.
+
+To recover when Tempora cannot start, stop its backend and keep the original database and any sidecars together. Copy the appropriate SQLite snapshot to a new filename and start Tempora against that copy. If the migration still fails, use the Tempora revision that could open the snapshot, such as `4b92b27` for a version 2 database. The commands below assume you have already copied the snapshot to `backend/events-recovered.sqlite3`.
+
+```powershell
+$env:TEMPORA_DB_PATH = (Resolve-Path backend/events-recovered.sqlite3).Path
+backend/venv/Scripts/python.exe backend/app.py
+```
 
 ## Verify
 
@@ -36,6 +49,8 @@ After building the frontend, open http://127.0.0.1:5000/app with only Flask runn
 # Repository root
 backend/venv/Scripts/python.exe -m pytest
 backend/venv/Scripts/python.exe scripts/benchmark_planning.py --advanced-only
+# Run pip-audit from the backend environment if installed.
+backend/venv/Scripts/python.exe -m pip_audit
 
 # Frontend
 cd frontend

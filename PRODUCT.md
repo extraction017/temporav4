@@ -10,8 +10,8 @@ Tempora helps one person fit flexible work around real commitments. The calendar
 - Plan remaining work as one block or allow splitting. Choose a planning window or select specific tasks. Inspect placements, moves, alternatives and unresolved work in the calendar and planning review. Apply a proposal explicitly. Locked and historical work keeps its time.
 - Report completed or missed blocks and optionally record actual effort. Edit remaining work or recover a disrupted plan. An elapsed block without a report stays unconfirmed.
 - View weekly planned, completed and actual effort. Enable local personalization to get estimate suggestions and refine placement preferences when eligible evidence exists.
-- Download a calendar backup and validate it before restoring. Restore saves the previous calendar alongside the active database.
-- Export commitments and work blocks to iCalendar by date range. Preview imported appointments, all-day events and supported recurrence before applying. An import with overlapping events must be resolved first.
+- Download and validate a JSON calendar backup up to 16 MiB. Restore saves the previous calendar as a SQLite copy alongside the active database. See [Backups and recovery](README.md#backups-and-recovery).
+- Export commitments and work blocks to iCalendar by date range. Preview imported appointments, all-day events and supported recurrence before applying. An import with overlapping events or conflicting copies of the same event must be resolved first.
 
 ## Boundaries and next work
 

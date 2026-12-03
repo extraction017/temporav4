@@ -529,6 +529,10 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   await lane.getByText('An accepted work block falls inside a transition buffer.').first().waitFor();
   assert.deepEqual((await task(splitRepair)).allocations, [anchor, movable]);
 
+  await button('Preferences').click();
+  await button('Light', settings).click();
+  await button('Cancel', settings).click();
+  await page.locator('.App[data-theme="light"]').waitFor();
   await page.getByLabel('More actions').click();
   await button('Backup and restore').click();
   const backups = page.getByRole('dialog', { name: 'Backup and restore' });
@@ -541,10 +545,15 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
   await backups.getByLabel('Tempora backup file').setInputFiles(file);
   await button('Validate backup', backups).click();
   await backups.getByText('Replace your current calendar with this backup?', { exact: false }).waitFor();
+  await backups.getByText(/Backup version 3/).waitFor();
   assert.ok(await task('After backup'));
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha6-backup-light.png') });
   const [backupRestored] = await Promise.all([post('/backup/restore'), button('Restore this backup', backups).click()]);
   assert.equal(backupRestored.status(), 200);
-  await backups.getByRole('status').getByText(/Calendar restored/).waitFor();
+  const restoreStatus = backups.getByRole('status').filter({ hasText: 'Calendar restored' });
+  const recoveryFile = await restoreStatus.locator('strong').textContent();
+  assert.match(recoveryFile, /^tempora-before-restore-[\w-]+\.sqlite3$/);
+  assert.equal((await readFile(join(temporary, recoveryFile))).subarray(0, 15).toString(), 'SQLite format 3');
   await button('Reload calendar', backups).click();
   await button(splitRepair, lane).waitFor();
   assert.equal(await task('After backup'), undefined);
@@ -631,10 +640,18 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
       name: 'calendar.ics', mimeType: 'text/calendar',
       buffer: Buffer.from(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN', 'BEGIN:VEVENT',
         'UID:check-in-alpha6', 'SUMMARY:Imported commitment', 'DTSTART;VALUE=DATE:20990317',
-        'DTEND;VALUE=DATE:20990318', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n')),
+        'DTEND;VALUE=DATE:20990318', 'END:VEVENT', 'BEGIN:VEVENT',
+        'UID:duration-alpha6', 'SUMMARY:Duration-only event', 'DTSTART:20990318T100000Z',
+        'DURATION:PT1H', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n')),
     });
     await button('Preview import', files).tap();
     await files.getByText('Imported commitment', { exact: true }).waitFor();
+    await files.getByText(/Duration-only event.*explicit end/).waitFor();
+    const summaryBounds = await files.getByRole('status').boundingBox();
+    const previewBounds = await files.getByRole('list', { name: 'Import preview' }).boundingBox();
+    assert.ok(summaryBounds && previewBounds && summaryBounds.y + summaryBounds.height <= previewBounds.y);
+    assert.ok(await files.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha6-import-dark.png') });
     const backendUrl = new URL(built).origin;
     const getEvents = async () => (await (await mobile.request.get(`${backendUrl}/api/events`)).json());
     assert.ok(!(await getEvents()).some(event => event.title === 'Imported commitment'));
@@ -650,6 +667,15 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     await mobile.keyboard.press('Escape');
     await files.waitFor({ state: 'hidden' });
     assert.equal(await mobile.getByLabel('More actions').evaluate(el => el === document.activeElement), true);
+    await mobile.getByLabel('More actions').tap();
+    await button('Backup and restore', mobile).tap();
+    const mobileBackup = mobile.getByRole('dialog', { name: 'Backup and restore' });
+    await mobileBackup.getByLabel('Tempora backup file').setInputFiles(file);
+    await button('Validate backup', mobileBackup).tap();
+    await mobileBackup.getByText(/Backup version 3/).waitFor();
+    assert.ok(await mobileBackup.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await mobile.keyboard.press('Escape');
+    await mobileBackup.waitFor({ state: 'hidden' });
     await mobile.keyboard.press('Control+k');
     const search = mobile.getByRole('dialog', { name: 'Search calendar and tasks' });
     await search.getByRole('searchbox').fill('Imported commitment');

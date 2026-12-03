@@ -44,7 +44,7 @@ export default function CalendarFilesDialog({ initialStart, initialEnd, onClose,
   };
 
   return <Dialog title="Calendar files" onClose={() => !busy && onClose()}>
-    <div className="work-form settings-form calendar-files" aria-busy={busy}>
+    <div className="work-form settings-form file-exchange" aria-busy={busy}>
       <form className="settings-section" onSubmit={event => {
         event.preventDefault();
         void run(async () => {
