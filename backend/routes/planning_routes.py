@@ -20,6 +20,8 @@ def preview_plan():
     if recovery_ids is not None and (not isinstance(recovery_ids, list) or not recovery_ids
                                      or any(type(value) is not int or value < 1 for value in recovery_ids)):
         return jsonify({"error": "Recovery task IDs must be positive integers"}), 400
+    if recovery_ids is not None and len(recovery_ids) > 256:
+        return jsonify({"error": "Select at most 256 tasks for a planning proposal"}), 400
     try:
         result = plan_tasks(horizon_days, recovery_ids=recovery_ids)
     except ValueError as error:

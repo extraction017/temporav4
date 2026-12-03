@@ -67,8 +67,7 @@ const EditEventModal = ({
       toast.success('Template saved successfully!');
       setShowTemplateName(false);
       setTemplateName('');
-    } catch (error) {
-      console.error('Error saving template:', error);
+    } catch {
       toast.error('Failed to save template');
     } finally {
       setSavingTemplate(false);

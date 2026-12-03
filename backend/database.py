@@ -9,8 +9,9 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timedelta
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from scheduling.availability import normalize_availability
 from utils.datetime_utils import allocation_endpoint, elapsed_minutes, parse_datetime, parse_time_string
 from utils.scheduling_validation import positive_integer
@@ -19,6 +20,7 @@ from utils.scheduling_validation import positive_integer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
+SCHEMA_VERSION = 3
 _active_test_database = ContextVar("tempora_test_database", default=None)
 
 
@@ -106,9 +108,18 @@ class DatabaseManager:
         
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1, 2, SCHEMA_VERSION):
+                raise RuntimeError(f"Unsupported Tempora database schema version {version}")
+            if version == SCHEMA_VERSION:
+                return
             table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
             ).fetchone()
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' LIMIT 1").fetchone():
+                self.save_snapshot("migration")
+            # Earlier releases shared an idempotent migration, and version 2 could
+            # be stamped before all its required columns and indexes were present.
             if table_exists:
                 columns = {
                     row["name"] for row in conn.execute("PRAGMA table_info(events)")
@@ -116,7 +127,7 @@ class DatabaseManager:
                 if "series_id" not in columns:
                     conn.execute("ALTER TABLE events ADD COLUMN series_id TEXT")
                 if "task_id" not in columns:
-                    conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER")
+                    conn.execute("ALTER TABLE events ADD COLUMN task_id INTEGER REFERENCES tasks(id) ON DELETE RESTRICT")
                 if "work_outcome" not in columns:
                     conn.execute(
                         "ALTER TABLE events ADD COLUMN work_outcome TEXT NOT NULL DEFAULT 'planned' "
@@ -126,6 +137,10 @@ class DatabaseManager:
                         "ALTER TABLE events ADD COLUMN work_actual_minutes INTEGER "
                         "CHECK(work_actual_minutes IS NULL OR (work_actual_minutes > 0 AND work_outcome = 'completed'))"
                     )
+                if "all_day" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0 CHECK(all_day IN (0, 1))")
+                if "import_key" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN import_key TEXT")
             task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
             if task_columns and "original_duration" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN original_duration INTEGER CHECK(original_duration > 0)")
@@ -175,6 +190,12 @@ class DatabaseManager:
                         (id, task_id, operation, snapshot, undone_at, timestamp)
                     SELECT id, task_id, operation, snapshot, undone_at, timestamp
                     FROM old_task_history;
+                    UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE(
+                        (SELECT seq FROM sqlite_sequence WHERE name = 'old_task_history'), 0
+                    )) WHERE name = 'task_history';
+                    INSERT INTO sqlite_sequence (name, seq)
+                    SELECT 'task_history', seq FROM sqlite_sequence WHERE name = 'old_task_history'
+                        AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'task_history');
                     DROP TABLE old_task_history;
                 """
             statement = ""
@@ -186,6 +207,44 @@ class DatabaseManager:
             if statement.strip():
                 raise RuntimeError("Incomplete database schema statement")
             self._migrate_legacy_floating_tasks(conn)
+            if table_exists:
+                self._normalize_event_timestamps(conn)
+            # Version 3 retires scores and goals. The snapshot above retains both.
+            conn.execute("DROP TABLE IF EXISTS score_history")
+            conn.execute("DROP TABLE IF EXISTS goals")
+            conn.execute("DELETE FROM planning_previews")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @staticmethod
+    def _normalize_event_timestamps(conn):
+        events = conn.execute("SELECT id, start_time, end_time FROM events").fetchall()
+        for event in events:
+            original = (event["start_time"], event["end_time"])
+            start, end = (allocation_endpoint(value)[1].isoformat() for value in original)
+            if original != (start, end):
+                conn.execute("UPDATE events SET start_time = ?, end_time = ? WHERE id = ?", (start, end, event["id"]))
+
+    def save_snapshot(self, reason):
+        """Save the committed calendar while the caller holds its write reservation."""
+        path = Path(self.db_path).resolve()
+        # A separate read connection avoids backing up the open write transaction.
+        with tempfile.NamedTemporaryFile(prefix=f"tempora-before-{reason}-", suffix=".tmp",
+                                         dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+        target = temporary.with_suffix(".sqlite3")
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source, \
+                    closing(sqlite3.connect(temporary)) as backup:
+                source.backup(backup)
+                if backup.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise sqlite3.DatabaseError("The SQLite copy failed its integrity check")
+                backup.execute("PRAGMA journal_mode = DELETE")
+            with temporary.open("rb+") as file:
+                os.fsync(file.fileno())
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return target
 
     def _migrate_legacy_floating_tasks(self, conn):
         """Create durable tasks for legacy floating events without duplicating them."""
@@ -297,8 +356,8 @@ class DatabaseManager:
             INSERT INTO events (
                 title, priority, type, category, start_time, end_time, locked,
                 parent_id, series_id, duration, frequency, earliest_start, deadline,
-                preferred_time, notes, task_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preferred_time, notes, task_id, all_day, import_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         start = event_dict.get("start", event_dict.get("start_time"))
         end = event_dict.get("end", event_dict.get("end_time"))
@@ -325,6 +384,8 @@ class DatabaseManager:
             preferred_time,
             event_dict.get('notes', ''),
             event_dict.get('task_id'),
+            int(event_dict.get('all_day', False)),
+            event_dict.get('import_key'),
         )
         if self._has_conflict(conn, start, end):
             raise EventConflictError("Time slot is occupied")
@@ -609,6 +670,8 @@ class DatabaseManager:
                 normalized_updates["end_time"] = end
             if interval_changed and current["type"] in ("recurring", "recurring_instance"):
                 normalized_updates["duration"] = int((end_dt - start_dt).total_seconds() / 60)
+            if interval_changed and current["all_day"] and (start_dt.time() != datetime.min.time() or end_dt.time() != datetime.min.time()):
+                normalized_updates["all_day"] = 0
             set_clauses = [f"{key} = ?" for key in normalized_updates]
             values = list(normalized_updates.values())
             set_clauses.append("updated_at = ?")
@@ -784,6 +847,8 @@ class DatabaseManager:
         }
         
         event['notes'] = row['notes'] or ''
+        if row['all_day']:
+            event['all_day'] = True
         
         # Add optional fields only if they're not NULL
         if row['parent_id'] is not None:

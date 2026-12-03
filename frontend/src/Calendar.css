@@ -514,7 +514,7 @@ textarea.form-input {
   border-bottom: 1px solid var(--line);
   padding-right: 14px;
   background: var(--paper);
-  z-index: 4;
+  z-index: 8;
 }
 .wordmark {
   display: flex;
@@ -554,6 +554,7 @@ textarea.form-input {
 .chevron-icon { width: 15px; height: 15px; }
 .chevron-left { rotate: 180deg; }
 .view-switch { display: flex; gap: 2px; padding: 2px; background: var(--canvas); border: 1px solid var(--line); border-radius: 7px; }
+.mobile-view-switch { display: none; }
 .view-switch button { min-height: 28px; }
 .view-switch button[aria-pressed="true"],
 .header-tasks[aria-expanded="true"] { background: var(--cobalt-soft); color: var(--accent-ink); }
@@ -605,6 +606,16 @@ textarea.form-input {
 .calendar-status { position: absolute; z-index: 2; right: 12px; top: 4px; font-size: 11px; color: var(--muted); pointer-events: none; }
 .calendar-error { display: flex; gap: 10px; align-items: center; padding: 8px 14px; color: var(--danger-ink); background: var(--danger-surface); font-size: 13px; }
 .calendar-canvas { flex: 1; min-height: 0; min-width: 0; overflow: hidden; padding: 7px 8px 8px; }
+.agenda-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 9px 13px 3px; }
+.agenda-actions, .agenda-availability { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; }
+.agenda-availability { font-size: 13px; color: var(--ink-soft); }
+.agenda-availability time { font-variant-numeric: tabular-nums; }
+.agenda-next { overflow-wrap: anywhere; text-align: left; }
+.calendar-import-preview { max-height: 220px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.calendar-import-preview li { display: grid; gap: 3px; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }
+.calendar-import-preview span { color: var(--ink-soft); }
+.intro { border-bottom: 1px solid var(--line); padding-bottom: 8px; font-size: 13px; }
+.intro p { margin: 0; }
 .tempora-calendar {
   width: 100%; min-height: 0; font-family: var(--font-ui);
   --fc-monarch-background: var(--paper);
@@ -657,16 +668,31 @@ button:disabled { opacity: .55; cursor: default; }
   .workspace-grid > .task-lane { position: absolute; inset: 0 0 0 auto; width: min(328px, 92vw); z-index: 5; box-shadow: var(--shadow); }
 }
 @media (max-width: 760px) {
-  .workspace-header { grid-template-columns: auto minmax(0, 1fr); gap: 0; grid-template-rows: auto auto; padding: 5px 9px; }
+  .workspace-header { grid-template-columns: minmax(0, 1fr) auto; gap: 3px 6px; padding: 4px 8px; }
   .tempora-workspace { grid-template-rows: auto minmax(0, 1fr); }
-  .header-actions { grid-column: 1 / -1; justify-content: space-between; width: 100%; }
-  .period-controls { padding-left: 4px; gap: 6px; }
+  .header-actions { grid-column: 1 / -1; justify-content: space-between; gap: 3px; width: 100%; }
+  .period-controls { display: contents; }
+  .date-navigation { justify-content: end; }
+  .calendar-title { grid-column: 1 / -1; padding-inline: 5px; }
+  .view-switch { display: none; }
+  .mobile-view-switch { display: block; min-width: 0; max-width: 107px; min-height: 42px; padding: 0 3px; background: var(--control-surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: 6px; font-size: 14px; }
+  .header-actions > button, .header-actions summary, .date-navigation button, .nav-toggle,
+  .agenda-bar button, .menu-popover button { min-height: 42px; }
+  .plan-button, .new-menu > summary { gap: 4px; padding-inline: 7px; }
+  .header-tasks { padding-inline: 5px; }
   .wordmark { padding: 0; font-size: 16px; }
   .wordmark .brand-mark { display: none; }
   .workspace-grid, .workspace-grid.planning-open { grid-template-columns: minmax(0, 1fr); }
   .workspace-grid > .app-sidebar { position: absolute; inset: 0 auto 0 0; width: 174px; z-index: 3; box-shadow: var(--shadow); }
+  .workspace-grid > .task-lane { width: min(390px, 100%); }
   .calendar-canvas { padding-inline: 3px; }
   .form-row.three-cols { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 360px) {
+  .plan-button .work-icon, .new-menu > summary svg { display: none; }
+}
+@media (max-height: 480px) and (max-width: 920px) {
+  .workspace-dialog { max-height: calc(100dvh - 16px); }
 }
 .scope-options { display: grid; gap: 7px; }
 .scope-options > button { border: 1px solid var(--line); background: var(--control-surface); color: var(--ink); text-align: left; min-height: 39px; padding: 8px 11px; border-radius: 6px; font-size: 13px; font-weight: 650; }
@@ -680,6 +706,10 @@ button:disabled { opacity: .55; cursor: default; }
 .settings-form .theme-choice button[aria-pressed="true"] { color: var(--accent-ink); background: var(--cobalt-soft); }
 .settings-form .settings-section { background: transparent; padding: 0 0 6px; margin-bottom: 12px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
 .settings-form .settings-section h3 { font-size: 13px; margin: 0 0 7px; }
+.file-exchange .settings-section { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px; padding-bottom: 12px; }
+.file-exchange .settings-section :is(h3, p, .form-field, .form-group) { margin: 0; }
+.file-exchange .settings-section > button { justify-self: start; min-height: 42px; }
+.file-exchange > p { overflow-wrap: anywhere; }
 .settings-dialog { width: min(590px, calc(100vw - 28px)); }
 .settings-form .availability-settings { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 7px 14px; }
 .availability-settings h3 { align-self: center; }

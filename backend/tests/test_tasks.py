@@ -78,6 +78,7 @@ def test_task_allocation_can_be_removed_without_removing_task():
 
 def test_legacy_floating_event_is_migrated_once(isolated_database):
     with isolated_database.get_connection() as conn:
+        conn.execute("PRAGMA user_version = 2")
         conn.execute(
             """
             INSERT INTO events (
@@ -517,6 +518,7 @@ def test_upgrade_preserves_existing_lifecycle_facts_when_a_task_is_deleted(isola
             SELECT id, task_id, operation, snapshot, timestamp FROM new_task_history;
             DROP TABLE new_task_history;
             DELETE FROM event_history;
+            PRAGMA user_version = 2;
         """)
     isolated_database.init_db()
     isolated_database.init_db()

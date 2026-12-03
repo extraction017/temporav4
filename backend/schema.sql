@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS events (
         CHECK(work_outcome IN ('planned', 'completed', 'missed')),
     work_actual_minutes INTEGER CHECK(work_actual_minutes IS NULL OR
         (work_actual_minutes > 0 AND work_outcome = 'completed')),
+    all_day INTEGER NOT NULL DEFAULT 0 CHECK(all_day IN (0, 1)),
+    import_key TEXT,
     
     -- Extra information field
     notes TEXT,                 -- Optional notes/extra info (max 200 chars enforced in app)
@@ -50,6 +52,8 @@ CREATE INDEX IF NOT EXISTS idx_time_range ON events(start_time, end_time);
 CREATE INDEX IF NOT EXISTS idx_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
     WHERE series_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_import_key ON events(import_key)
+    WHERE import_key IS NOT NULL;
 
 -- Search indexes for event search functionality
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);
@@ -187,55 +191,6 @@ CREATE TABLE IF NOT EXISTS personalization (
 );
 
 INSERT OR IGNORE INTO personalization (id) VALUES (1);
-
--- Score history table for tracking trends over time
-CREATE TABLE IF NOT EXISTS score_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date TEXT NOT NULL UNIQUE,           -- Date in YYYY-MM-DD format
-    health_score INTEGER NOT NULL,       -- Health score (0-100)
-    productivity_score INTEGER NOT NULL, -- Productivity score (0-100)
-    
-    -- Score components for detailed analysis
-    health_breakdown TEXT,               -- JSON with score breakdown
-    productivity_breakdown TEXT,         -- JSON with score breakdown
-    
-    -- Metadata
-    recorded_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    
-    -- Index for date lookups
-    CHECK(health_score >= 0 AND health_score <= 100),
-    CHECK(productivity_score >= 0 AND productivity_score <= 100)
-);
-
-CREATE INDEX IF NOT EXISTS idx_score_date ON score_history(date DESC);
-
--- Goals table for user-defined targets
-CREATE TABLE IF NOT EXISTS goals (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER DEFAULT 1,
-    
-    -- Goal details
-    type TEXT NOT NULL CHECK(type IN ('health', 'productivity', 'custom')),
-    target_value INTEGER NOT NULL,       -- Target score (0-100)
-    current_value INTEGER,               -- Current progress
-    
-    -- Time frame
-    start_date TEXT NOT NULL,
-    target_date TEXT NOT NULL,
-    
-    -- Goal metadata
-    title TEXT NOT NULL,
-    description TEXT,
-    achieved INTEGER DEFAULT 0,          -- Boolean: 0 = in progress, 1 = achieved
-    achieved_at TEXT,
-    
-    -- Timestamps
-    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id, achieved);
-CREATE INDEX IF NOT EXISTS idx_goals_date ON goals(target_date);
 
 -- Event templates table for quick event creation
 CREATE TABLE IF NOT EXISTS event_templates (

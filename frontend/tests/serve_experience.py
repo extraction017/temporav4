@@ -28,6 +28,10 @@ from werkzeug.serving import make_server
 if Path(db.db_path).resolve() != path.resolve() or path.resolve() == Path(DB_FILE).resolve():
     raise RuntimeError("Unexpected database path")
 db.init_db()
+if os.environ.get("TEMPORA_TEST_BUILT_UI"):
+    from backup import create_backup
+
+    (directory / "empty-backup.json").write_bytes(create_backup())
 
 client = app.test_client()
 date = (schedule_now() + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)

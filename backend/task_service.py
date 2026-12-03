@@ -31,7 +31,7 @@ def dependency_state(conn, now, *, edges=None, preferences=None, events=None):
     return DependencyState(conn, edges, now, (preferences or db._preferences(conn)) if edges else None, events=events)
 
 
-def _validate_payload(data, partial=False):
+def validate_task_fields(data, partial=False):
     if not isinstance(data, dict):
         raise ValueError("Request body must be an object")
     if not partial and "title" not in data:
@@ -316,6 +316,9 @@ def restore_task_operation(conn, changes, fact_ids):
 
 
 def _restore_row(conn, table, row):
+    allowed = {column["name"] for column in conn.execute(f"PRAGMA table_info({table})")}
+    if "id" not in row or not row.keys() <= allowed:
+        raise ValueError("The previous record has unsupported fields")
     columns = ", ".join(row)
     placeholders = ", ".join("?" for _ in row)
     assignments = ", ".join(f"{key} = excluded.{key}" for key in row if key != "id")
@@ -404,7 +407,7 @@ def insert_task(conn, data, *, occurrence=None):
 
 
 def create_task(data, auto_allocate=False):
-    data = _validate_payload(data)
+    data = validate_task_fields(data)
     if "status" in data:
         raise ValueError("Use a task lifecycle action to change status")
     with db.get_connection() as conn:
@@ -448,7 +451,7 @@ def create_task(data, auto_allocate=False):
 
 
 def _normalize_task_changes(data):
-    changes = _validate_payload(data, partial=True)
+    changes = validate_task_fields(data, partial=True)
     allowed = {
         "title", "notes", "priority", "category", "duration",
         "earliest_start", "deadline", "preferred_time",
@@ -538,8 +541,8 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                 raise LockedEventError("Locked allocations cannot be moved or resized")
 
         projected = {**current, **changes}
-        _validate_payload({**projected, "preferred_time": json.loads(projected["preferred_time"])
-                           if projected["preferred_time"] else None}, partial=True)
+        preferred = projected["preferred_time"]
+        validate_task_fields({**projected, "preferred_time": json.loads(preferred) if preferred else None}, partial=True)
         if {"project_id", "is_milestone"} & changes.keys():
             _validate_project_membership(conn, projected)
         dependency_edit = "prerequisite_ids" in data and data["prerequisite_ids"] != before.get("prerequisite_ids", [])
