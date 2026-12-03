@@ -72,6 +72,33 @@ def validate_workload(start, end, preferences, events):
             raise ValueError("This block would exceed the daily work limit")
 
 
+def accepted_workload_issues(events, preferences, now):
+    """Report retained work affected by policy or commitment changes."""
+    cap = preferences.get("daily_work_minutes")
+    transition = preferences.get("transition_minutes")
+    if not (cap or transition):
+        return {}
+    intervals = sorted(
+        ((local_datetime_to_utc(event["start"]), local_datetime_to_utc(event["end"]), event)
+         for event in events if not event.get("_unscheduled")),
+        key=lambda item: (item[0], item[1]),
+    )
+    usage = reserved_work(event for _, _, event in intervals) if cap else {}
+    issues = {}
+    previous_end = None
+    gap = timedelta(minutes=transition or 0)
+    for index, (start, end, event) in enumerate(intervals):
+        if (start >= now and event["type"] == "floating" and event.get("work_outcome", "planned") == "planned"
+                and event.get("task_status", "open") == "open"):
+            if cap and any(usage[day] > cap * 60 for day, _ in seconds_by_day(start, end)):
+                issues[event["id"]] = "An accepted work block exceeds the daily work limit."
+            elif transition and ((previous_end is not None and start < previous_end + gap)
+                                 or (index + 1 < len(intervals) and intervals[index + 1][0] < end + gap)):
+                issues[event["id"]] = "An accepted work block falls inside a transition buffer."
+        previous_end = max(previous_end, end) if previous_end else end
+    return issues
+
+
 def _context(task):
     if task["type"] != "floating":
         return None
@@ -131,14 +158,7 @@ def refine_work_style(tasks, events, chosen, preferences, dependency_tasks, work
         if option:
             calendar[key] = [(block.start_utc, block.end_utc, _context(item.task)) for block in option.blocks]
 
-    reasons = {}
-    max_candidates = max(1, budget // len(chosen))
-    for item in tasks:
-        key = item.task["id"]
-        original = chosen.get(key)
-        if not original or not item.task.get("_unscheduled") or item.task.get("task_id") in dependency_tasks:
-            continue
-        context = _context(item.task)
+    def neighborhood(key):
         nearby, booked = {}, Counter()
         for other, intervals in calendar.items():
             if other == key:
@@ -151,12 +171,22 @@ def refine_work_style(tasks, events, chosen, preferences, dependency_tasks, work
                         booked[day] += seconds
         for day in nearby.values():
             day.sort(key=lambda event: event[0])
+        return nearby, booked
+
+    changed = {}
+    max_candidates = max(1, budget // len(chosen))
+    for item in tasks:
+        key = item.task["id"]
+        original = chosen.get(key)
+        if not original or not item.task.get("_unscheduled") or item.task.get("task_id") in dependency_tasks:
+            continue
+        context = _context(item.task)
+        nearby, booked = neighborhood(key)
         others = occupied ^ original.mask
         work = workload.load(tuple(block for other, option in chosen.items() if other != key
                                    for block in option.blocks)) if workload else None
         best = original
         score = _work_style_score(original.blocks, context, nearby, booked, group, balance, zone)
-        baseline = score
         stride = max(1, (len(item.options) + max_candidates - 1) // max_candidates)
         for index in range(0, len(item.options), stride):
             option = item.options[index]
@@ -169,6 +199,17 @@ def refine_work_style(tasks, events, chosen, preferences, dependency_tasks, work
             chosen[key] = best
             occupied = others | best.mask
             calendar[key] = [(block.start_utc, block.end_utc, context) for block in best.blocks]
-            reasons[key] = ("grouped_context", "Groups related work on the calendar.") if score[:3] > baseline[:3] else (
-                "balanced_workload", "Spreads planned work across available days.")
+            changed[key] = (context, original)
+    reasons = {}
+    for key, (context, original) in changed.items():
+        final = chosen[key]
+        if original.mask & (occupied ^ final.mask):
+            continue
+        nearby, booked = neighborhood(key)
+        before = _work_style_score(original.blocks, context, nearby, booked, group, balance, zone)
+        after = _work_style_score(final.blocks, context, nearby, booked, group, balance, zone)
+        if after[:3] > before[:3]:
+            reasons[key] = ("grouped_context", "Groups related work on the calendar.")
+        elif after > before:
+            reasons[key] = ("balanced_workload", "Spreads planned work across available days.")
     return reasons

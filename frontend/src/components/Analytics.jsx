@@ -14,7 +14,11 @@ function WorkStatistics({ work, openWork, projects }) {
     <h3>Work this week</h3>
     <dl className="stats-metrics">
       <div><dt>Planned work</dt><dd>{duration(work.planned_minutes)}</dd></div>
-      <div><dt>Reported actual effort</dt><dd>{work.actual_minutes == null ? 'Unreported' : duration(work.actual_minutes)}</dd></div>
+      <div><dt>Actual effort dated to this week</dt><dd>{work.actual_minutes == null ? 'Unreported' : duration(work.actual_minutes)}</dd></div>
+      {work.unattributed_minutes > 0 && <div><dt>Undated effort from this week’s completions</dt>
+        <dd>{duration(work.unattributed_minutes)}</dd></div>}
+      {work.inconsistent_task_reports > 0 && <div><dt>Task totals below their block reports</dt>
+        <dd>{work.inconsistent_task_reports}</dd></div>}
       <div><dt>Tasks completed</dt><dd>{work.completed_tasks}</dd></div>
       <div><dt>Blocks reported completed</dt><dd>{work.completed_blocks}</dd></div>
       {work.missed_blocks > 0 && <div><dt>Blocks reported missed</dt><dd>{work.missed_blocks}</dd></div>}

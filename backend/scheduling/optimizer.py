@@ -72,6 +72,7 @@ class TaskOptions:
     chronological: bool = False
     prerequisites: tuple = ()
     final_kept: datetime | None = None
+    counts_task: bool = True
 
 
 def _add(left, right):
@@ -103,6 +104,8 @@ def prepare_options(tasks, horizon_end, *, transition=0):
         rank = deadline_points.get(item.deadline, 0)
         due_days = ((high << width) + 1) << day_shifts[item.deadline.astimezone(zone).date()] if rank else 0
         base = Score(due_days, 1, high, int(priority == "medium"), deadline_rank=rank, minutes=item.duration)
+        if not item.counts_task:
+            base = Score(minutes=item.duration)
         window = _preferred_window(item.task.get("preferred_time"))
         preferred = base._replace(preferred=1)
         item.chronological = item.old is None and window is None and not item.groups
@@ -115,13 +118,13 @@ def prepare_options(tasks, horizon_end, *, transition=0):
         old_date = item.old.start.date() if item.old else None
         old_start = item.old.start_utc if item.old else None
         for placement in item.placements:
-            move = item.old is not None and placement != item.old
             score = preferred if window and matches_preferred_time(placement.start, window) else base
-            if move:
+            if old_start is not None and placement.start_utc != old_start:
                 score = Score(
-                    due_days, 1, high, base.medium, -int(placement.start.date() != old_date), -1,
+                    base.due_days, base.tasks, base.high, base.medium,
+                    -int(placement.start.date() != old_date), -1,
                     -abs((placement.start_utc - old_start).total_seconds()),
-                    rank, item.duration, preferred=score.preferred,
+                    base.deadline_rank, base.minutes, preferred=score.preferred,
                 )
             options.append(Option(placement, score, *coordinates[id(placement)]))
         for blocks in item.groups:
@@ -183,7 +186,7 @@ def _prerequisite_finish(item, selected, final_kept):
     return finish
 
 
-def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
+def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None, required=()):
     """Find a feasible incumbent, then improve it within a deterministic evaluation budget."""
     scarce_first = sorted(tasks, key=lambda item: (len(item.options), PRIORITY[item.task["priority"]]))
     priority_first = sorted(scarce_first, key=lambda item: PRIORITY[item.task["priority"]])
@@ -208,29 +211,37 @@ def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
             blockers.update(other.task["id"] for other in covering)
     # Let flexible blockers try another time before committing the only available slot.
     due_first.sort(key=lambda item: item.task["id"] not in blockers)
+    split_first = sorted(due_first, key=lambda item: (
+        -(item.options[0].score.due_days if item.options else 0), -item.duration,
+    )) if any(item.groups for item in tasks) else None
     final_kept = {item.task["id"]: item.final_kept for item in tasks if item.final_kept}
     if any(item.prerequisites for item in tasks):
         due_first, priority_first, scarce_first, existing_first = map(
             _dependency_order, (due_first, priority_first, scarce_first, existing_first),
         )
+        if split_first is not None:
+            split_first = _dependency_order(split_first)
     option_offset = attrgetter("offset")
 
     best = {}
-    best_score = ZERO
+    best_score = None if required else ZERO
     remaining = limit
     seen_orders = set()
-    # Leave at least a quarter of the budget for revisiting seed decisions.
-    for ordered, quota, reservations in (
+    seeds = [
         (due_first, limit // 2, reservation_mask), (priority_first, limit // 8, 0),
         (scarce_first, limit // 16, 0), (existing_first, limit // 16, 0),
-    ):
+    ]
+    if split_first is not None:
+        seeds.append((split_first, limit // 16, 0))
+    for ordered, quota, reservations in seeds:
         order = (reservations, tuple(item.task["id"] for item in ordered))
         if order in seen_orders:
             continue
         seen_orders.add(order)
         suffix = [0] * (len(ordered) + 1)
         for index in range(len(ordered) - 1, -1, -1):
-            suffix[index] = suffix[index + 1] | ordered[index].retained_mask
+            item = ordered[index]
+            suffix[index] = suffix[index + 1] | (0 if item.task["id"] in required else item.retained_mask)
         selected = {}
         booked = {}
         occupied = 0
@@ -275,7 +286,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
                 break
             if not accepted:
                 occupied |= item.retained_mask
-        if score > best_score:
+        if all(key in selected for key in required) and (best_score is None or score > best_score):
             best, best_score = selected, score
 
     ordered = scarce_first
@@ -298,7 +309,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
         item = ordered[index]
         task_id = item.task["id"]
         score, placed, retained, booked, choices = stack[-1]
-        if _add(score, bounds[index]) <= best_score:
+        if best_score is not None and _add(score, bounds[index]) <= best_score:
             stack.pop()
             selected.pop(task_id, None)
             continue
@@ -311,7 +322,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
             return best, True
         remaining -= 1
         if choice is None:
-            if placed & item.retained_mask:
+            if task_id in required or placed & item.retained_mask:
                 continue
             selected.pop(task_id, None)
             retained |= item.retained_mask
@@ -331,7 +342,7 @@ def optimize(tasks, *, limit=SEARCH_LIMIT, workload=None):
             score = _add(score, choice.score)
             placed |= mask
         if index + 1 == len(ordered):
-            if score > best_score:
+            if best_score is None or score > best_score:
                 best, best_score = dict(selected), score
         else:
             stack.append((score, placed, retained, booked, iter(chain(ordered[index + 1].options, (None,)))))

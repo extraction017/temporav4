@@ -41,8 +41,9 @@ function PersonalizationSettings() {
     <label className="check-label">
       <input type="checkbox" checked={Boolean(profile?.enabled)} disabled={pending || !profile}
         onChange={event => void update({ enabled: event.target.checked })} />
-      Use past effort reports and time choices
+      Learn from effort reports and time choices
     </label>
+    <p className="task-meta">Learns from new reports and choices while enabled. Turning it off pauses learning and suggestions.</p>
     {profile?.enabled && <>
       <p className="task-meta">{profile.duration_reports} effort reports · {profile.time_choices} time choices</p>
       {profile.block_reports > 0 && <p className="task-meta">{profile.block_reports} manually sized work blocks reported</p>}

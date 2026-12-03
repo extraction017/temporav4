@@ -58,20 +58,24 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock })
       {minutesLabel(task.remaining_minutes)} remaining · {minutesLabel(task.future_allocated_minutes)} allocated
       {task.recorded_actual_minutes != null && ` · ${minutesLabel(task.recorded_actual_minutes)} reported`}
     </p>
+    {task.allocation_issue && <p className="work-error">{task.allocation_issue}</p>}
+    {task.actual_effort_issue && <p className="work-error">{task.actual_effort_issue}</p>}
     {task.allocations.length > 0 && <ul className="task-rows">
       {task.allocations.map(block => <li key={block.id} className="work-block">
         <button type="button" className="task-title" onClick={() => onLocate(block.start)}>{formatWindow(block.start, block.end)}</button>
         <span className="task-meta">
           {block.outcome === 'completed'
             ? block.actual_minutes == null ? 'Work reported · duration unknown' : `Work reported · ${minutesLabel(block.actual_minutes)}`
-            : block.outcome === 'missed' ? 'Missed' : block.active ? 'Planned' : 'Outcome unknown'}
+            : block.outcome === 'missed' ? 'Missed' : block.active
+              ? wallInput(block.start) <= now ? 'In progress' : 'Planned'
+              : 'Outcome unknown'}
         </span>
         <div className="work-block-actions">
           {block.active && <>
             <button type="button" className="quiet-button" disabled={busy}
               onClick={() => submit(`/events/${block.id}/lock`, 'post', {})}>{block.locked ? 'Unlock' : 'Lock'}</button>
-            <button type="button" className="quiet-button" disabled={busy || block.locked}
-              onClick={() => submit(`/events/${block.id}`, 'delete')}>Remove block</button>
+            {wallInput(block.start) > now && <button type="button" className="quiet-button" disabled={busy || block.locked}
+              onClick={() => submit(`/events/${block.id}`, 'delete')}>Remove block</button>}
           </>}
           {wallInput(block.start) <= now && block.outcome !== 'missed' && <button type="button" className="quiet-button"
             disabled={busy} onClick={() => setReport({
@@ -120,7 +124,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock })
         <button type="submit" className="primary-button" disabled={busy}>Schedule block</button>
       </form>
     </details>}
-    {task.status === 'open' && task.unallocated_minutes > 0 && task.allocations.length > 0 &&
+    {task.status === 'open' && (task.unallocated_minutes > 0 || task.dependency_issue || task.allocation_issue) && task.allocations.length > 0 &&
       <button type="button" className="quiet-button" disabled={busy} onClick={() => onRecover([task.id])}>
         Plan remaining work
       </button>}
@@ -205,9 +209,9 @@ function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, o
       delete change.min_block_minutes;
     }
     try {
-      await mutate(creating ? '/tasks' : `/tasks/${task.id}`, creating ? 'post' : 'put', change);
+      const saved = await mutate(creating ? '/tasks' : `/tasks/${task.id}`, creating ? 'post' : 'put', change);
       onClose();
-      toast.success(creating ? 'Added to inbox' : 'Task updated');
+      toast.success(creating ? 'Added to inbox' : saved?.allocation_removed ? 'Task updated and invalid work blocks released' : 'Task updated');
     } catch (failure) {
       setError(failure.response?.data?.error || 'Could not save this task.');
     }
@@ -302,6 +306,8 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
   const active = task.allocations.filter(block => block.active);
   const upcoming = active[0];
   const locked = active.some(block => block.locked);
+  const now = getCurrentDateTime();
+  const upcomingLock = active.some(block => block.locked && wallInput(block.start) > now);
   const closeMenu = action => event => {
     const menu = event.currentTarget.closest('details');
     menu.open = false;
@@ -312,8 +318,8 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
     <li className={`task-row category-${task.category.toLowerCase()}`}>
       <button type="button" className="task-check"
         aria-label={`${completed ? 'Reopen' : 'Complete'} ${task.title}`}
-        title={locked ? 'Unlock the time block before completing' : undefined}
-        disabled={busy || locked} onClick={() => onAction(completed ? 'reopen' : 'complete', task)}>
+        title={upcomingLock ? 'Unlock upcoming work blocks before completing' : undefined}
+        disabled={busy || upcomingLock} onClick={() => onAction(completed ? 'reopen' : 'complete', task)}>
         {completed ? '✓' : ''}
       </button>
       <div className="task-row-content">
@@ -322,8 +328,10 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
           {upcoming ? (active.length > 1 ? `${active.length} work blocks` : formatTime(upcoming.start))
             : task.effective_deadline && !completed ? `Due ${formatTime(task.effective_deadline)}` : minutesLabel(task.duration)}
           {locked && ' · Locked'}
+          {upcoming && task.unallocated_minutes > 0 && ` · ${minutesLabel(task.unallocated_minutes)} to place`}
         </span>
         {task.dependency_issue && <span className="task-meta">{task.dependency_issue}</span>}
+        {task.allocation_issue && <span className="task-meta">{task.allocation_issue}</span>}
       </div>
       {(task.effective_deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
       {!completed && <details className="action-menu row-actions" name="workspace-actions">
@@ -333,9 +341,10 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
           {upcoming && <button type="button" onClick={closeMenu(() => onLocate(upcoming.start))}>Show in calendar</button>}
           {active.length === 1 && <>
             <button type="button" disabled={busy} onClick={closeMenu(() => onAction('lock', task, upcoming))}>{locked ? 'Unlock block' : 'Lock block'}</button>
-            <button type="button" disabled={busy || locked} onClick={closeMenu(() => onAction('unschedule', task, upcoming))}>Remove time block</button>
+            {wallInput(upcoming.start) > now && <button type="button" disabled={busy || locked}
+              onClick={closeMenu(() => onAction('unschedule', task, upcoming))}>Remove time block</button>}
           </>}
-          <button type="button" className="task-danger" disabled={busy || locked}
+          <button type="button" className="task-danger" disabled={busy || upcomingLock}
             onClick={closeMenu(() => onAction('cancel', task))}>Cancel task</button>
         </div>
       </details>}
@@ -481,7 +490,7 @@ function PlanOptions({ proposal, preview, onSelect, busy }) {
           <span>{option.label}<small>
             {option.metrics.scheduled_tasks} fit · {option.metrics.changed_allocations} {option.metrics.changed_allocations === 1 ? 'move' : 'moves'}
             {option.metrics.movement_minutes >= 1 && ` (${minutesLabel(Math.floor(option.metrics.movement_minutes))})`}
-            {' · '}{option.metrics.deadlines_met} due tasks fit
+            {' · '}{option.metrics.deadlines_met} due {option.metrics.deadlines_met === 1 ? 'task fits' : 'tasks fit'}
           </small></span>
         </label>
       ))}
@@ -515,8 +524,9 @@ export default function PlanningPanel({
   const inbox = tasks.filter(task => task.status === 'open' && !task.scheduled && !task.expired);
   const scheduled = tasks.filter(task => task.status === 'open' && task.scheduled && !task.expired);
   const completed = tasks.filter(task => task.status === 'completed');
-  const interrupted = [...inbox, ...scheduled].filter(task => task.unallocated_minutes > 0 &&
-    task.allocations.some(block => !block.active));
+  const interrupted = [...inbox, ...scheduled].filter(task => task.allocation_issue ||
+    (task.dependency_issue && task.scheduled) ||
+    (task.unallocated_minutes > 0 && task.allocations.some(block => !block.active)));
   const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
 
   useEffect(() => {

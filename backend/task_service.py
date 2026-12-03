@@ -4,14 +4,16 @@ from datetime import datetime, timedelta, timezone
 from database import EventConflictError, LockedEventError, db
 from personalization import derive_profile, duration_recommendation, read_observations, time_comparison, utc_stamp
 from project_service import earlier_deadline, get_project, project_placement, read_projects
+from scheduling.availability import WeeklyAvailability
 from scheduling.core import (
-    ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds, wall_datetime, within_availability,
+    accepted_interval_issue, ceil_to_interval, find_candidate_slots, overlaps_events, task_time_bounds,
+    wall_datetime, within_availability,
 )
-from scheduling.workload import pad_intervals, validate_workload
+from scheduling.workload import accepted_workload_issues, pad_intervals, validate_workload
 from task_dependencies import DependencyState, read_dependencies, replace_dependencies
 from task_recurrences import get_recurrences, later_start, pending_occurrences
 from utils.datetime_utils import (
-    allocation_endpoint, elapsed_minutes, resolve_local_datetime, schedule_now,
+    allocation_endpoint, elapsed_minutes, local_datetime_to_utc, resolve_local_datetime, schedule_now,
 )
 
 
@@ -24,9 +26,9 @@ _STATUSES = {"open", "completed", "cancelled"}
 MAX_WORK_BLOCKS = 12
 
 
-def dependency_state(conn, now, *, edges=None, preferences=None):
+def dependency_state(conn, now, *, edges=None, preferences=None, events=None):
     edges = read_dependencies(conn) if edges is None else edges
-    return DependencyState(conn, edges, now, (preferences or db._preferences(conn)) if edges else None)
+    return DependencyState(conn, edges, now, (preferences or db._preferences(conn)) if edges else None, events=events)
 
 
 def _validate_payload(data, partial=False):
@@ -39,11 +41,10 @@ def _validate_payload(data, partial=False):
         raise ValueError("Project ID must be a positive integer")
     if "is_milestone" in data and (not isinstance(data["is_milestone"], int) or data["is_milestone"] not in (0, 1)):
         raise ValueError("Milestone must be a boolean")
-    if "duration" in data:
-        positive_integer(data["duration"], "duration")
-    for field in ("remaining_minutes", "min_block_minutes"):
-        if field in data and data[field] is not None:
-            positive_integer(data[field], field)
+    normalized = dict(data)
+    for field in ("duration", "remaining_minutes", "min_block_minutes"):
+        if field in data and (field == "duration" or data[field] is not None):
+            normalized[field] = positive_integer(data[field], field)
     if "max_blocks" in data and (type(data["max_blocks"]) is not int or not 1 <= data["max_blocks"] <= MAX_WORK_BLOCKS):
         raise ValueError(f"Maximum work blocks must be between 1 and {MAX_WORK_BLOCKS}")
     if "preferred_time" in data:
@@ -57,6 +58,7 @@ def _validate_payload(data, partial=False):
             raise ValueError("deadline must be after earliest_start")
     if "status" in data and data["status"] not in ("open", "completed", "cancelled"):
         raise ValueError("Invalid task status")
+    return normalized
 
 
 def effort_remaining(task):
@@ -75,7 +77,11 @@ def _future_work(allocations, now):
     ]
 
 
-def _task_row(conn, task_id, now=None, dependency_problems=None, *, state=None, projects=None):
+def _has_started(block, now):
+    return resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) <= now.astimezone(timezone.utc)
+
+
+def _task_row(conn, task_id, now=None, dependency_problems=None, *, state=None, projects=None, calendar_policy=None):
     state = task_state(conn, task_id) if state is None else state
     task = state["task"]
     if not task:
@@ -100,12 +106,29 @@ def _task_row(conn, task_id, now=None, dependency_problems=None, *, state=None, 
     task["unallocated_minutes"] = max(0, task["remaining_minutes"] - task["future_allocated_minutes"])
     actual = [block["actual_minutes"] for block in task["allocations"] if block["actual_minutes"] is not None]
     task["recorded_actual_minutes"] = task["actual_duration"] or (sum(actual) if actual else None)
+    if task["actual_duration"] is not None and task["actual_duration"] < sum(actual):
+        task["actual_effort_issue"] = "The task total is lower than its work block reports."
     task["scheduled"] = bool(active_ids)
     project_id = task["project_id"]
     project = (get_project(conn, project_id) if projects is None else projects.get(project_id)) if project_id else None
     task["effective_deadline"] = earlier_deadline(
         earlier_deadline(task["deadline"], task["occurrence_end"]), project["deadline"] if project else None,
     )
+    if active_ids:
+        if calendar_policy is None:
+            calendar_policy = _calendar_policy(conn, now)
+        availability, workload = calendar_policy
+        earliest = later_start(task["earliest_start"], task["occurrence_start"])
+        instant = local_datetime_to_utc(now)
+        for block in task["allocations"]:
+            if block["active"]:
+                issue = workload.get(block["id"]) or accepted_interval_issue(
+                    local_datetime_to_utc(block["start"]), local_datetime_to_utc(block["end"]),
+                    earliest, task["effective_deadline"], instant, availability,
+                )
+                if issue:
+                    task["allocation_issue"] = issue
+                    break
     if task["occurrence_key"]:
         task["expired"] = task["status"] == "open" and resolve_local_datetime(task["occurrence_end"]) <= resolve_local_datetime(now)
     task["is_milestone"] = bool(task["is_milestone"])
@@ -210,7 +233,7 @@ def _record_change(conn, task_id, operation, before, fact_ids):
 
 def restore_task_operation(conn, changes, fact_ids):
     now = schedule_now(preserve_instant=True)
-    dependencies = dependency_state(conn, now)
+    dependencies = read_dependencies(conn)
     pairs = [(change["before"], change["after"]) for change in changes]
     replaced_ids = set()
     for before, after in pairs:
@@ -248,6 +271,10 @@ def restore_task_operation(conn, changes, fact_ids):
     ]
     for before, after in pairs:
         task = before["task"]
+        if task:
+            _validate_project_membership(conn, task)
+            if task["status"] == "open":
+                check_block_budget(task, [_allocation_minutes(block) for block in _future_work(before["allocations"], now)])
         current = {block["id"] for block in after["allocations"]}
         for block in before["allocations"]:
             if block["id"] not in current and conn.execute(
@@ -274,7 +301,7 @@ def restore_task_operation(conn, changes, fact_ids):
         if before["task"]:
             _restore_row(conn, "tasks", before["task"])
         elif after["task"]:
-            if any(after["task"]["id"] in ids for ids in dependencies.edges.values()):
+            if any(after["task"]["id"] in ids for ids in dependencies.values()):
                 raise EventConflictError("This task is a prerequisite for another task")
             conn.execute("DELETE FROM tasks WHERE id = ?", (after["task"]["id"],))
         for block in before["allocations"]:
@@ -282,7 +309,6 @@ def restore_task_operation(conn, changes, fact_ids):
     for before, after in pairs:
         if before["task"] and before.get("prerequisite_ids") != after.get("prerequisite_ids"):
             replace_dependencies(conn, before["task"]["id"], before.get("prerequisite_ids", []))
-    dependencies.validate_changes(dependency_state(conn, now))
     conn.executemany(
         "UPDATE task_history SET undone_at = CURRENT_TIMESTAMP WHERE id = ?",
         [(fact_id,) for fact_id in fact_ids],
@@ -323,7 +349,9 @@ def list_tasks(status=None, *, conn=None, now=None, projects=None):
     projects = read_projects(conn) if projects is None else projects
     for task_id in edges.keys() & states.keys():
         states[task_id]["prerequisite_ids"] = edges[task_id]
-    return [_task_row(conn, task_id, now, problems, state=state, projects=projects) for task_id, state in states.items()]
+    policy = _calendar_policy(conn, now)
+    return [_task_row(conn, task_id, now, problems, state=state, projects=projects, calendar_policy=policy)
+            for task_id, state in states.items()]
 
 
 def _validate_project_membership(conn, task):
@@ -376,7 +404,7 @@ def insert_task(conn, data, *, occurrence=None):
 
 
 def create_task(data, auto_allocate=False):
-    _validate_payload(data)
+    data = _validate_payload(data)
     if "status" in data:
         raise ValueError("Use a task lifecycle action to change status")
     with db.get_connection() as conn:
@@ -389,14 +417,19 @@ def create_task(data, auto_allocate=False):
         fact_ids = [record_task_fact(conn, task_id, "create", snapshot)]
         if auto_allocate and not snapshot.get("dependency_issue"):
             schedule_start = schedule_now(preserve_instant=True)
-            earliest = wall_datetime(snapshot["earliest_start"]) or wall_datetime(schedule_start)
+            earliest = snapshot["earliest_start"]
+            if prerequisites := snapshot.get("prerequisite_ids"):
+                finished, _ = dependency_state(conn, schedule_start).project()
+                for prerequisite in prerequisites:
+                    earliest = later_start(earliest, finished[prerequisite])
+            earliest = wall_datetime(earliest) or wall_datetime(schedule_start)
             horizon_start = max(earliest, wall_datetime(schedule_start))
             horizon = timedelta(days=30)
             horizon_end = min(horizon_start, datetime.max - horizon) + horizon
             events, preferences = _calendar_intervals(conn), db._preferences(conn)
             candidates = find_candidate_slots(
                 {**snapshot, "duration": effort_remaining(snapshot)}, pad_intervals(events, preferences["transition_minutes"]), preferences,
-                snapshot["earliest_start"], snapshot["effective_deadline"],
+                earliest, snapshot["effective_deadline"],
                 schedule_start, horizon_end,
             )
             for _, start, end in candidates:
@@ -415,7 +448,7 @@ def create_task(data, auto_allocate=False):
 
 
 def _normalize_task_changes(data):
-    _validate_payload(data, partial=True)
+    changes = _validate_payload(data, partial=True)
     allowed = {
         "title", "notes", "priority", "category", "duration",
         "earliest_start", "deadline", "preferred_time",
@@ -425,13 +458,10 @@ def _normalize_task_changes(data):
     invalid = set(data) - allowed
     if invalid:
         raise ValueError(f"Unsupported task fields: {sorted(invalid)}")
-    changes = dict(data)
     if "project_id" in changes and changes["project_id"] is None:
         changes.setdefault("is_milestone", False)
     if "title" in changes:
         changes["title"] = str(changes["title"]).strip()
-    if "duration" in changes:
-        changes["duration"] = int(changes["duration"])
     if isinstance(changes.get("preferred_time"), dict):
         changes["preferred_time"] = json.dumps(changes["preferred_time"])
     return changes
@@ -439,8 +469,17 @@ def _normalize_task_changes(data):
 
 def _calendar_intervals(conn, excluding=None):
     return [dict(row) for row in conn.execute(
-        "SELECT start_time AS start, end_time AS end, type, work_outcome FROM events WHERE id IS NOT ?", (excluding,)
+        """SELECT e.id, start_time AS start, end_time AS end, e.type, work_outcome, t.status AS task_status
+           FROM events e LEFT JOIN tasks t ON e.task_id = t.id WHERE e.id IS NOT ?""", (excluding,)
     )]
+
+
+def _calendar_policy(conn, now):
+    preferences = db._preferences(conn)
+    workload = accepted_workload_issues(_calendar_intervals(conn), preferences, local_datetime_to_utc(now)) if (
+        preferences.get("daily_work_minutes") or preferences.get("transition_minutes")
+    ) else {}
+    return WeeklyAvailability(preferences), workload
 
 
 def check_block_budget(task, lengths):
@@ -483,8 +522,9 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
             locked = not allocation["locked"]
         if (times_requested or locked is not None) and not allocation:
             raise ValueError("Select the work block to edit")
-        if times_requested and allocation["work_outcome"] != "planned":
-            raise ValueError("Reported work blocks retain their historical times")
+        now = resolve_local_datetime(schedule_now(preserve_instant=True))
+        if times_requested and (allocation["work_outcome"] != "planned" or _has_started(allocation, now)):
+            raise ValueError("Work blocks retain their calendar times once they start")
         proposed_start = start if start is not None else (allocation or {}).get("start_time")
         proposed_end = end if end is not None else (allocation or {}).get("end_time")
         if allocation and allocation["locked"]:
@@ -502,7 +542,6 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
                            if projected["preferred_time"] else None}, partial=True)
         if {"project_id", "is_milestone"} & changes.keys():
             _validate_project_membership(conn, projected)
-        now = schedule_now(preserve_instant=True)
         dependency_edit = "prerequisite_ids" in data and data["prerequisite_ids"] != before.get("prerequisite_ids", [])
         if dependency_edit and current["status"] != "open":
             raise ValueError("Only open tasks can change their prerequisites")
@@ -515,8 +554,9 @@ def mutate_task_and_allocation(task_id, data, start=None, end=None, locked=None,
         fact_ids = []
         evidence = None
         if times_requested:
-            length = (_allocation_minutes(allocation) if projected["max_blocks"] > 1
-                      else effort_remaining(projected))
+            length = _allocation_minutes(allocation)
+            if elapsed_minutes(proposed_start, proposed_end) != length:
+                raise ValueError("Work blocks cannot be resized. Edit the task or replace the block.")
             occupied = _calendar_intervals(conn, allocation_id)
             start_wall, end_wall = _allocation_bounds(
                 {**project_placement(conn, projected), "duration": length}, proposed_start, proposed_end,
@@ -574,10 +614,9 @@ def _reconcile_future_work(conn, task, now, preserve_id=None):
     if project:
         task = {**task, "deadline": earlier_deadline(task["deadline"], project["deadline"])}
     active = _future_work(task_state(conn, task_id)["allocations"], now)
-    instant = resolve_local_datetime(now).astimezone(timezone.utc)
+    instant = resolve_local_datetime(now)
     protected = {block["id"] for block in active if block["locked"] or block["id"] == preserve_id
-                 or resolve_local_datetime(block["start_time"]).astimezone(timezone.utc) <= instant}
-    preferences = db._preferences(conn)
+                 or _has_started(block, instant)}
     # Locks and the block explicitly moved by this edit must survive or reject the edit.
     active.sort(key=lambda block: block["id"] not in protected)
     lengths = []
@@ -588,8 +627,8 @@ def _reconcile_future_work(conn, task, now, preserve_id=None):
         try:
             check_block_budget(task, [*lengths, length])
             _allocation_bounds(
-                {**task, "duration": length}, begin, end, preferences, (),
-                check_now=False,
+                {**task, "duration": length}, begin, end, None, (),
+                check_now=False, restoring=True,
             )
         except ValueError:
             if block["id"] in protected:
@@ -611,20 +650,22 @@ def unschedule_task(task_id, allocation_id=None):
         before = task_state(conn, task_id)
         if not before["task"]:
             return None
+        now = resolve_local_datetime(schedule_now(preserve_instant=True))
         blocks = [block for block in before["allocations"] if (
-            block["id"] == allocation_id if allocation_id is not None else block["work_outcome"] == "planned"
+            block["id"] == allocation_id if allocation_id is not None
+            else block["work_outcome"] == "planned" and not _has_started(block, now)
         )]
         if allocation_id is not None and not blocks:
             raise EventConflictError("Task allocation has changed")
-        if any(block["locked"] or block["work_outcome"] != "planned" for block in blocks):
-            raise ValueError("Locked or reported work blocks cannot be removed")
+        if any(block["locked"] or block["work_outcome"] != "planned" or _has_started(block, now) for block in blocks):
+            raise ValueError("Only upcoming, unlocked work blocks can be removed")
         fact_ids = []
         for block in blocks:
             fact_ids.append(record_task_fact(conn, task_id, "unschedule", block))
             conn.execute("DELETE FROM events WHERE id = ?", (block["id"],))
         if fact_ids:
             _record_change(conn, task_id, "unschedule", before, fact_ids)
-        return _task_row(conn, task_id)
+        return _task_row(conn, task_id, now)
 
 
 def schedule_task(task_id, start, end=None, locked=False, planned_minutes=None):
@@ -722,7 +763,9 @@ def report_work(task_id, block_id, data):
                          (remaining, version, task_id))
         facts.append(record_task_fact(conn, task_id, "update", {
             "event_id": block_id, "outcome": outcome, "actual_minutes": actual,
-            "work_report_at": utc_stamp(now),
+            **({"block_learning_at": utc_stamp(now), "category": task["category"]}
+               if block["work_outcome"] == "planned" and actual is not None
+               and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0] else {}),
         }))
         _record_change(conn, task_id, "report_work", before, facts)
         return _task_row(conn, task_id, now)
@@ -756,10 +799,14 @@ def transition_task(task_id, status, actual_duration=None):
         operation = "reopen" if status == "open" else (
             "complete" if status == "completed" else "cancel"
         )
-        fact_id = record_task_fact(conn, task_id, operation, task)
+        completed_at = utc_stamp(now) if status == "completed" else None
+        evidence = {}
+        if (completed_at and actual_duration is not None and task["original_duration"] == task["duration"]
+                and conn.execute("SELECT enabled FROM personalization WHERE id = 1").fetchone()[0]):
+            evidence["effort_learning_at"] = completed_at
+        fact_id = record_task_fact(conn, task_id, operation, {**task, **evidence})
         if status in {"completed", "cancelled"}:
             conn.executemany("DELETE FROM events WHERE id = ?", [(block["id"],) for block in future])
-        completed_at = utc_stamp(now) if status == "completed" else None
         conn.execute(
             "UPDATE tasks SET status = ?, completed_at = ?, actual_duration = ?, updated_at = ? WHERE id = ?",
             (status, completed_at, actual_duration, datetime.now().isoformat(timespec="microseconds"), task_id),

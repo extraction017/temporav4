@@ -78,3 +78,52 @@ def test_dependency_change_invalidates_an_unchanged_calendar_preview(client):
     assert client.put(f"/tasks/{second}", json={"prerequisite_ids": [first]}).status_code == 200
     payload = {field: preview[field] for field in ("plan_id", "moves", "new_allocations")}
     assert client.post("/planning/apply", json=payload).status_code == 409
+
+
+def test_recovery_moves_an_existing_chain_after_a_missed_prerequisite(client, monkeypatch):
+    clock = [datetime(2027, 1, 11, 8)]
+    for module in ("task_service", "planning_engine"):
+        monkeypatch.setattr(f"{module}.schedule_now", lambda **_: clock[0])
+    first = create(client, "Research")
+    second = create(client, "Draft", prerequisite_ids=[first])
+    third = create(client, "Review", prerequisite_ids=[second])
+    ids = {identity: schedule(client, identity, start).get_json()["allocations"][0]["id"]
+           for identity, start in ((first, "09:00"), (second, "10:00"), (third, "11:00"))}
+    clock[0] = datetime(2027, 1, 11, 9, 55)
+    assert client.put(f"/tasks/{first}/allocations/{ids[first]}/report", json={"outcome": "missed"}).status_code == 200
+    assert "Waiting for Research" in client.get(f"/tasks/{second}").get_json()["dependency_issue"]
+    assert "Waiting for Draft" in client.get(f"/tasks/{third}").get_json()["dependency_issue"]
+    plan = client.post("/planning/preview", json={"task_id": first, "horizon_days": 1}).get_json()
+    moves = {move["task_id"]: move for move in plan["moves"]}
+    new, = plan["new_allocations"]
+    assert set(moves) == {second, third}
+    assert (new["new_end"] <= moves[second]["new_start"]
+            and moves[second]["new_end"] <= moves[third]["new_start"])
+    assert client.post("/planning/apply", json={field: plan[field] for field in
+                       ("plan_id", "moves", "new_allocations")}).status_code == 200
+    assert client.get(f"/tasks/{third}").get_json()["dependency_issue"] is None
+    assert client.post("/undo").status_code == 200
+    assert "Waiting for Draft" in client.get(f"/tasks/{third}").get_json()["dependency_issue"]
+    assert client.get(f"/tasks/{first}").get_json()["allocations"][0]["outcome"] == "missed"
+
+
+def test_urgent_window_reorganizes_accepted_tasks_across_project_boundaries(client):
+    assert client.put("/preferences", json={"availability": [[["08:00", "12:00"]]] * 7}).status_code == 200
+    project = client.post("/projects", json={"title": "Design", "deadline": "2027-01-11T12:00"}).get_json()["id"]
+    delivery = client.post("/projects", json={"title": "Ship", "deadline": "2027-01-11T12:00"}).get_json()["id"]
+    prerequisite = create(client, "Research", project_id=project)
+    successor = create(client, "Review", project_id=delivery, prerequisite_ids=[prerequisite])
+    other = create(client, "Confirm inputs")
+    assert client.post(f"/tasks/{other}/complete").status_code == 200
+    assert client.put(f"/tasks/{successor}", json={"prerequisite_ids": [prerequisite, other]}).status_code == 200
+    assert schedule(client, prerequisite, "09:00").status_code == 200
+    assert schedule(client, successor, "10:00").status_code == 200
+    urgent = create(client, "Urgent", duration=120, priority="high", earliest_start="2027-01-11T09:00",
+                    deadline="2027-01-11T11:00")
+    plan = client.post("/planning/preview", json={"horizon_days": 1}).get_json()
+    assert {move["task_id"]: move["new_start"] for move in plan["moves"]} == {
+        prerequisite: "2027-01-11T08:00:00", successor: "2027-01-11T11:00:00",
+    }
+    assert [block["task_id"] for block in plan["new_allocations"]] == [urgent]
+    assert client.post("/planning/apply", json={field: plan[field] for field in
+                       ("plan_id", "moves", "new_allocations")}).status_code == 200

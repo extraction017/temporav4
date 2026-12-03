@@ -151,6 +151,7 @@ class DatabaseManager:
                     conn.execute(f"ALTER TABLE scheduling_preferences ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0 "
                                  f"CHECK({column} IN (0, 1))")
             conn.execute("DROP INDEX IF EXISTS idx_events_task_id")
+            conn.execute("DROP INDEX IF EXISTS idx_task_history_work_report")
             task_history_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_history'"
             ).fetchone()
@@ -167,7 +168,7 @@ class DatabaseManager:
                     ALTER TABLE task_history RENAME TO old_task_history;
                     DROP INDEX IF EXISTS idx_task_history_task;
                     DROP INDEX IF EXISTS idx_task_history_time_choice;
-                    DROP INDEX IF EXISTS idx_task_history_work_report;
+                    DROP INDEX IF EXISTS idx_task_history_block_learning;
                 """
                 after_schema = """
                     INSERT INTO task_history

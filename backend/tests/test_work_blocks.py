@@ -173,3 +173,80 @@ def test_split_search_rejects_tiny_fragments_and_preserves_partial_locked_work(p
     assert failure["existing_kept"] and failure["code"] == "split_unplaced"
     assert client.get(url).get_json()["allocations"] == original["allocations"]
     assert original["unallocated_minutes"] == 45
+
+
+def test_effort_edits_normalize_integer_strings_before_reconciling(planning_day):
+    client, _ = planning_day
+    task = client.post("/tasks", json={"title": "Field notes", "duration": "120",
+                                      "max_blocks": 3, "min_block_minutes": "30"}).get_json()
+    url = f"/tasks/{task['id']}"
+    scheduled = client.post(f"{url}/schedule", json={"start": "2027-01-11T09:00", "planned_minutes": "45"})
+    assert scheduled.status_code == 200
+    updated = client.put(url, json={"remaining_minutes": "90", "min_block_minutes": "35"})
+    assert updated.status_code == 200
+    assert updated.get_json()["remaining_minutes"] == 90
+    assert updated.get_json()["future_allocated_minutes"] == 45
+    assert updated.get_json()["original_duration"] == 120
+
+
+def test_calendar_removal_preserves_elapsed_and_in_progress_work(planning_day):
+    client, clock = planning_day
+    task = client.post("/tasks", json={"title": "Field notes", "duration": 120, "max_blocks": 3}).get_json()
+    url = f"/tasks/{task['id']}"
+    for start in ("09:00", "10:00", "14:00"):
+        response = client.post(f"{url}/schedule", json={"start": f"2027-01-11T{start}", "planned_minutes": 40})
+        assert response.status_code == 200
+    elapsed, ongoing, upcoming = response.get_json()["allocations"]
+    clock[0] = datetime(2027, 1, 11, 10, 15)
+    for block in (elapsed, ongoing):
+        assert client.delete(f"/events/{block['id']}").status_code == 409
+        assert client.put(f"/events/{block['id']}", json={
+            "start": "2027-01-11T15:00", "end": "2027-01-11T15:40",
+        }).status_code == 400
+    assert client.post(f"{url}/unschedule").get_json()["allocations"] == [
+        {**elapsed, "active": False}, ongoing,
+    ]
+    assert client.post("/undo").status_code == 200
+    assert client.get(url).get_json()["allocations"][-1] == upcoming
+
+
+def test_calendar_resize_cannot_change_split_effort_or_original_estimate(planning_day):
+    client, _ = planning_day
+    task = client.post("/tasks", json={"title": "Field notes", "duration": 120, "max_blocks": 3}).get_json()
+    url = f"/tasks/{task['id']}"
+    response = client.post(f"{url}/schedule", json={"start": "2027-01-11T09:00", "planned_minutes": 45})
+    block, = response.get_json()["allocations"]
+    resized = client.put(f"/events/{block['id']}", json={
+        "start": "2027-01-11T09:00", "end": "2027-01-11T10:00", "duration": 60,
+    })
+    assert resized.status_code == 400
+    assert "cannot be resized" in resized.get_json()["error"]
+    after = client.get(url).get_json()
+    assert after["allocations"] == [block]
+    assert after["original_duration"] == after["duration"] == 120
+
+
+def test_urgent_work_can_displace_one_split_block_without_moving_a_lock(planning_day):
+    client, _ = planning_day
+    task = client.post("/tasks", json={"title": "Field notes", "duration": 120, "max_blocks": 2}).get_json()
+    url = f"/tasks/{task['id']}"
+    for start, locked in (("09:00", False), ("14:00", True)):
+        response = client.post(f"{url}/schedule", json={
+            "start": f"2027-01-11T{start}", "planned_minutes": 60, "locked": locked,
+        })
+        assert response.status_code == 200
+    first, locked = response.get_json()["allocations"]
+    urgent = client.post("/tasks", json={
+        "title": "Deadline handoff", "duration": 60, "priority": "high",
+        "earliest_start": "2027-01-11T09:00", "deadline": "2027-01-11T10:00",
+    }).get_json()
+    plan = client.post("/planning/preview", json={"horizon_days": 1}).get_json()
+    move, = plan["moves"]
+    new, = plan["new_allocations"]
+    assert move["id"] == first["id"] and new["task_id"] == urgent["id"]
+    assert client.post("/planning/apply", json={field: plan[field] for field in
+                       ("plan_id", "moves", "new_allocations")}).status_code == 200
+    assert locked in client.get(url).get_json()["allocations"]
+    assert client.get(url).get_json()["unallocated_minutes"] == 0
+    assert client.post("/undo").status_code == 200
+    assert client.get(url).get_json()["allocations"] == [first, locked]

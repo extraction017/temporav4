@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import product
 
 import pytest
@@ -137,4 +137,116 @@ def test_dependency_and_workload_placements_match_independent_small_oracle(calen
     placement = tuple(scheduled.get(identity) for identity in (first, successor, independent))
     assert valid(placement)
     assert quality(placement) == maximum
+    assert apply(client, plan).status_code == 200
+
+
+def test_daily_limit_repair_redistributes_accepted_work_to_fit_a_tight_deadline(calendar):
+    client, _ = calendar
+    held = create(client, "Held hour", earliest_start="2027-01-11T09:00")
+    block, = book(client, held, "09:00").get_json()["allocations"]
+    urgent = create(client, "Urgent", duration=60, priority="high", earliest_start="2027-01-11T10:00",
+                    deadline="2027-01-11T11:00")
+    assert client.put("/preferences", json={"daily_work_minutes": 60}).status_code == 200
+    plan = client.post("/planning/preview", json={"horizon_days": 2}).get_json()
+    move, = plan["moves"]
+    new, = plan["new_allocations"]
+    assert move["id"] == block["id"] and move["new_start"].startswith("2027-01-12")
+    assert new["task_id"] == urgent and new["new_start"] == "2027-01-11T10:00:00"
+    assert plan["alternatives"][0]["comparison_only"]
+    assert apply(client, plan).status_code == 200
+    assert client.post("/undo").status_code == 200
+    assert client.get(f"/tasks/{held}").get_json()["allocations"] == [block]
+
+
+def test_commitment_buffer_conflict_is_visible_and_repaired(calendar):
+    client, _ = calendar
+    held = create(client, "Accepted work")
+    block, = book(client, held, "09:00").get_json()["allocations"]
+    assert client.put("/preferences", json={"transition_minutes": 15}).status_code == 200
+    assert client.post("/events", json={"title": "New commitment", "type": "event", "priority": "medium",
+                                       "start": "2027-01-11T10:05", "end": "2027-01-11T11:00"}).status_code == 201
+    assert "transition buffer" in client.get(f"/tasks/{held}").get_json()["allocation_issue"]
+    plan = client.post("/planning/preview", json={"task_id": held}).get_json()
+    move, = plan["moves"]
+    assert move["id"] == block["id"] and move["new_start"] == "2027-01-11T11:15:00"
+    assert apply(client, plan).status_code == 200
+    assert "allocation_issue" not in client.get(f"/tasks/{held}").get_json()
+    assert client.post("/undo").status_code == 200
+    assert "transition buffer" in client.get(f"/tasks/{held}").get_json()["allocation_issue"]
+
+
+@pytest.mark.parametrize("policy, message", [
+    ({"daily_work_minutes": 60}, "daily work limit"), ({"transition_minutes": 15}, "transition buffer"),
+])
+def test_apply_revalidates_moves_together_with_new_blocks(calendar, monkeypatch, policy, message):
+    client, _ = calendar
+    held = create(client, "Held hour")
+    block, = book(client, held, "09:00").get_json()["allocations"]
+    new = create(client, "Unscheduled hour")
+    assert client.put("/preferences", json=policy).status_code == 200
+    unsigned_changes = {
+        "horizon_end": "2027-01-13T08:00:00",
+        "moves": [{"id": block["id"], "old_start": block["start"], "old_end": block["end"],
+                   "new_start": "2027-01-12T09:00", "new_end": "2027-01-12T10:00"}],
+        "new_allocations": [{"task_id": new, "new_start": "2027-01-12T10:00", "new_end": "2027-01-12T11:00"}],
+        "alternatives": [],
+    }
+    monkeypatch.setattr("planning_engine._build_plan", lambda *args, **kwargs: unsigned_changes)
+    proposal = client.post("/planning/preview").get_json()
+    rejected = apply(client, proposal)
+    assert rejected.status_code == 409 and message in rejected.get_json()["error"]
+    assert client.get(f"/tasks/{held}").get_json()["allocations"] == [block]
+    assert not client.get(f"/tasks/{new}").get_json()["allocations"]
+
+
+@pytest.mark.parametrize("start, end, seconds", [
+    ("2027-03-27T23:30", "2027-03-28T03:30", (1800, 9000)),
+    ("2027-10-30T23:30", "2027-10-31T03:30", (1800, 16200)),
+])
+def test_daily_load_splits_at_local_midnight_with_elapsed_dst_time(start, end, seconds):
+    from scheduling.workload import reserved_work
+
+    counted = reserved_work([{"type": "floating", "start": start, "end": end}])
+    assert tuple(counted.values()) == seconds
+
+
+@pytest.mark.parametrize("cap", [60, 90, 120])
+def test_accepted_split_and_locked_prerequisite_match_independent_small_oracle(calendar, cap):
+    client, _ = calendar
+    monday = datetime(2027, 1, 11, 9)
+    assert client.put("/preferences", json={"availability": [[["09:00", "12:00"]]] * 2 + [[]] * 5,
+                                           "round_to_minutes": 5}).status_code == 200
+    project = client.post("/projects", json={"title": "Design", "deadline": "2027-01-12T12:00"}).get_json()["id"]
+    lead = create(client, "Research", duration=60, max_blocks=2, project_id=project)
+    movable, = book(client, lead, "09:00", planned_minutes=30).get_json()["allocations"]
+    assert book(client, lead, "10:30", planned_minutes=30, locked=True).status_code == 200
+    required = create(client, "Review", duration=30, prerequisite_ids=[lead], deadline="2027-01-11T12:00")
+    urgent = create(client, "Urgent", duration=30, priority="high", earliest_start="2027-01-11T09:00",
+                    deadline="2027-01-11T09:30")
+    assert client.put("/preferences", json={"daily_work_minutes": cap, "transition_minutes": 10}).status_code == 200
+
+    def feasible(assignment):
+        movable, successor, urgent = assignment
+        if successor is not None and successor < max(movable, 90) + 40:
+            return False
+        intervals = sorted(start for start in (movable, 90, successor, urgent) if start is not None)
+        return (all(right >= left + 40 for left, right in zip(intervals, intervals[1:]))
+                and sum(start < 1440 for start in intervals) * 30 <= cap
+                and sum(start >= 1440 for start in intervals) * 30 <= cap)
+
+    def value(assignment):
+        movable, successor, urgent = assignment
+        return urgent is not None, successor is not None, movable < 1440, -abs(movable)
+
+    starts = list(range(0, 151, 5))
+    choices = product([*starts, *(start + 1440 for start in starts)], [None, *starts], [None, 0])
+    maximum = max(map(value, filter(feasible, choices)))
+    plan = client.post("/planning/preview", json={"horizon_days": 2}).get_json()
+    new = {item["task_id"]: datetime.fromisoformat(item["new_start"]) for item in plan["new_allocations"]}
+    moves = {item["id"]: datetime.fromisoformat(item["new_start"]) for item in plan["moves"]}
+    actual = (int((moves.get(movable["id"], monday) - monday) / timedelta(minutes=1)),
+              int((new[required] - monday) / timedelta(minutes=1)) if required in new else None,
+              int((new[urgent] - monday) / timedelta(minutes=1)) if urgent in new else None)
+    assert feasible(actual)
+    assert value(actual) == maximum
     assert apply(client, plan).status_code == 200

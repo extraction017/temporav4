@@ -16,11 +16,12 @@ from utils.datetime_utils import (
 from scheduling.availability import WeeklyAvailability, interval_minutes
 from scheduling.capacity import PlanningCapacity, deadline_capacity
 from scheduling.core import (
-    Placement, ScheduleIntervals, _preferred_window, candidate_placements, matches_preferred_time, task_time_bounds,
+    Placement, ScheduleIntervals, _preferred_window, accepted_interval_issue, candidate_placements,
+    matches_preferred_time, task_time_bounds,
 )
 from scheduling.optimizer import SEARCH_LIMIT, TaskOptions, optimize, prepare_options
 from scheduling.splitting import split_groups
-from scheduling.workload import DailyWorkload, pad_intervals, refine_work_style
+from scheduling.workload import DailyWorkload, accepted_workload_issues, pad_intervals, refine_work_style, validate_workload
 from task_recurrences import later_start, pending_occurrences, recurrence_context
 from task_service import (
     _allocation_bounds, _allocation_minutes, _future_work, check_block_budget, dependency_state, effort_remaining,
@@ -32,6 +33,9 @@ class PlanRejected(Exception):
     def __init__(self, message, rejected):
         super().__init__(message)
         self.rejected = rejected
+
+
+REPAIR_BLOCK_LIMIT = 8
 
 
 def _read_schedule(conn, now=None):
@@ -137,13 +141,15 @@ def _allocation_timestamp(value):
 
 
 
-def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None, dependencies=None):
+def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None, dependencies=None, released=()):
     now_utc = _schedule_instant(now)
     availability = WeeklyAvailability(preferences)
     active = defaultdict(list)
-    invalid_kept = set()
+    invalid_kept = {}
+    released_tasks = defaultdict(list)
     dependency_tasks = dependencies.tasks if dependencies else {}
     hard_workload = preferences.get("daily_work_minutes") or preferences.get("transition_minutes")
+    workload_issues = accepted_workload_issues([event for event in events if event["id"] not in released], preferences, now_utc)
     for event in events:
         if event.get("work_outcome") != "planned" or event.get("task_status") != "open":
             continue
@@ -155,12 +161,14 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
         if last > now_utc:
             task_id = event["task_id"]
             active[task_id].append(_minutes(first, last))
-            if first >= now_utc and (event.get("_managed_block") or event.get("locked") or task_id in dependency_tasks):
-                deadline = event.get("deadline")
-                if (deadline and last > _schedule_instant(deadline)) or not availability.contains(
-                    first, last, first.astimezone(get_schedule_timezone()).date(),
-                ):
-                    invalid_kept.add(task_id)
+            if event["id"] in released:
+                released_tasks[task_id].append(event["id"])
+            elif (event.get("_managed_block") or event.get("locked") or task_id in dependency_tasks or hard_workload):
+                issue = workload_issues.get(event["id"]) or accepted_interval_issue(
+                    first, last, event.get("earliest_start"), event.get("deadline"), now_utc, availability,
+                )
+                if issue:
+                    invalid_kept[task_id] = issue
     anchors = []
     tasks = []
     for event in events:
@@ -178,7 +186,7 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
                 continue
             minimum = min(event.get("min_block_minutes") or 30, event["duration"])
             event = {**event, "duration": max(0, outstanding), "_minimum_block": minimum,
-                     "_protected_outside_availability": task_id in invalid_kept,
+                     "_retained_issue": invalid_kept.get(task_id),
                      "_existing_blocks": len(lengths),
                      "_available_blocks": event["max_blocks"] - len(lengths)}
         old = None
@@ -195,10 +203,9 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
         if (
             event["type"] != "floating" or event.get("locked")
             or event.get("task_status", "open") != "open"
-            or event.get("_managed_block")
-            or old and hard_workload
+            or old and (event.get("_managed_block") or hard_workload or event.get("task_id") in dependency_tasks)
+            and event["id"] not in released
             or old and event.get("_project", {}).get("status", "active") != "active"
-            or old and event.get("task_id") in dependency_tasks
             or ("work_outcome" in event and (event["work_outcome"] != "planned" or old.end_utc <= now_utc))
             or old and (old.start_utc <= now_utc < old.end_utc or old.start_utc >= horizon_end)
         ):
@@ -210,8 +217,11 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
             earliest, deadline = None, None
         if earliest is not None and earliest >= horizon_end and not old:
             continue
-        duration = event.get("duration") or (_minutes(old.start_utc, old.end_utc) if old else 0)
-        tasks.append(TaskOptions(event, old, earliest, deadline, duration))
+        duration = _minutes(old.start_utc, old.end_utc) if old else event["duration"]
+        counts = (event["id"] not in released or (
+            event["id"] == released_tasks[event["task_id"]][0] and event["duration"] == sum(active[event["task_id"]])
+        ))
+        tasks.append(TaskOptions(event, old, earliest, deadline, duration, counts_task=counts))
 
     maximum = preferences.get("daily_work_minutes")
     workload = DailyWorkload(maximum, anchors) if maximum else None
@@ -220,11 +230,15 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
     occupied = ScheduleIntervals(anchors)
     geometry = {}
     group_geometry = {}
-    rules = dependencies.planning_rules({item.task["task_id"] for item in tasks if item.task.get("_unscheduled")},
-                                        invalid_kept) if dependency_tasks else {}
+    decisions = defaultdict(list)
+    if dependency_tasks:
+        for item in tasks:
+            if item.task.get("task_id") in dependency_tasks:
+                decisions[item.task["task_id"]].append(item.task["id"])
+    rules = dependencies.planning_rules(decisions, invalid_kept) if dependency_tasks else {}
     for item in tasks:
         task = item.task
-        if task.get("_protected_outside_availability"):
+        if task.get("_retained_issue"):
             continue
         if task.get("_project", {}).get("status", "active") != "active":
             continue
@@ -235,9 +249,9 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
                 continue
             if earliest and item.earliest:
                 item.earliest = max(earliest, item.earliest)
-            item.prerequisites = tuple((f"task:{other}", until) for other, until in required.items())
+            item.prerequisites = tuple((key, until) for other, until in required.items() for key in decisions[other])
             item.final_kept = max((end for _, end in dependencies.blocks[task_id]), default=None)
-        if item.earliest is not None and (task.get("max_blocks", 1) == 1
+        if item.earliest is not None and (item.old or task.get("max_blocks", 1) == 1
                                          or (task["_available_blocks"] > 0 and item.duration >= task["_minimum_block"])):
             latest = min(item.deadline or horizon_end, horizon_end)
             key = (item.duration, item.earliest, latest)
@@ -255,7 +269,8 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
                     group_geometry[group_key] = tuple(split_groups(
                         capacity.free_between(item.earliest, latest), capacity.availability,
                         preferences["round_to_minutes"], item.duration, task["_minimum_block"],
-                        task["_available_blocks"],
+                        task["_available_blocks"], workload=workload,
+                        transition=preferences.get("transition_minutes", 0),
                     ))
                 item.groups = group_geometry[group_key]
         old = item.old
@@ -268,7 +283,8 @@ def _planning_inputs(events, preferences, now, horizon_end, *, recovery_ids=None
                 )
             except ValueError:
                 continue
-            if not occupied.overlaps(old.start_utc, old.end_utc):
+            if (not occupied.overlaps(old.start_utc, old.end_utc)
+                    and (not item.earliest or old.start_utc >= item.earliest)):
                 item.placements = (old, *item.placements)
     return tasks, capacity
 
@@ -280,8 +296,8 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
     longest = max((interval_minutes([window]) for window in windows), default=0)
     if not capacity.valid:
         code, reason = "invalid_occupancy", "An existing calendar interval could not be validated."
-    elif item.task.get("_protected_outside_availability"):
-        code, reason = "invalid_kept_blocks", "An accepted work block falls outside current availability or its deadline."
+    elif problem := item.task.get("_retained_issue"):
+        code, reason = "invalid_kept_blocks", problem
     elif item.task.get("_project", {}).get("status", "active") != "active":
         project = item.task["_project"]
         code, reason = "project_inactive", f"{project['title']} is {project['status']}."
@@ -325,7 +341,8 @@ def _explain_failure(item, capacity, horizon_end, short_tasks, exhausted, existi
 
 
 def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
-                  *, pinned=False, comparison_only=False, personalized=None, dependencies=None, recovery_ids=None):
+                  *, pinned=False, comparison_only=False, personalized=None, dependencies=None, recovery_ids=None,
+                  released=()):
     now_utc = _schedule_instant(now)
     short_tasks = {
         task_id for risk in risks if risk["additional_minutes_lower_bound"] > 0
@@ -340,9 +357,10 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     preference_count = preference_matches = 0
     issues = {}
     if dependencies and dependencies.edges:
-        proposed = {item.task["task_id"]: [(block.start_utc, block.end_utc) for block in selected.blocks]
-                    for item in tasks if item.task.get("task_id") in dependencies.tasks
-                    and (selected := chosen.get(item.task["id"]))}
+        proposed = defaultdict(list)
+        for item in tasks:
+            if item.task.get("task_id") in dependencies.tasks and (selected := chosen.get(item.task["id"])):
+                proposed[item.task["task_id"]].extend((block.start_utc, block.end_utc) for block in selected.blocks)
         issues = dependencies.project(proposed)[1]
     for item in tasks:
         task = item.task
@@ -361,7 +379,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
             if issue:
                 failure.update(code="unresolved_prerequisite", reason=issue,
                                existing_kept=existing_kept or bool(dependencies.blocks[task["task_id"]]))
-            if task.get("_protected_outside_availability"):
+            if task.get("_retained_issue"):
                 failure["existing_kept"] = True
             if key := task.get("occurrence_key"):
                 failure.update(occurrence_key=key, recurrence_id=task["recurrence_id"])
@@ -369,7 +387,7 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
             continue
         placement = selected.placement
         scheduled_minutes += item.duration
-        due = item.deadline is not None and item.deadline <= horizon_end
+        due = item.counts_task and item.deadline is not None and item.deadline <= horizon_end
         deadlines += due
         high_deadlines += due and task["priority"] == "high"
         has_preference = _preferred_window(task.get("preferred_time")) is not None
@@ -440,13 +458,14 @@ def _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end,
     summary["deadline_demand_minutes"] = sum(
         item.duration for item in demand if item.deadline is not None and item.deadline <= horizon_end
     )
-    if recovery_ids is not None or capacity.workload or capacity.transition:
+    if not released and (recovery_ids is not None or capacity.workload or capacity.transition):
         summary["protects_accepted_work"] = True
     return {
         "moves": moves, "new_allocations": allocations, "infeasible": failures,
         "capacity": summary, "search_budget_exhausted": exhausted, "comparison_only": comparison_only,
         "metrics": {
-            "scheduled_tasks": len(chosen), "unscheduled_tasks": len(failures),
+            "scheduled_tasks": sum(item.counts_task and item.task["id"] in chosen for item in tasks),
+            "unscheduled_tasks": len(failures),
             "scheduled_minutes": scheduled_minutes, "deadlines_met": deadlines,
             "high_priority_deadlines_met": high_deadlines, "kept_allocations": kept,
             "changed_allocations": len(moves), "movement_minutes": movement_seconds / 60,
@@ -506,6 +525,123 @@ def _prefer_learned_times(tasks, chosen, preferences, dependency_tasks, workload
     return personalized
 
 
+def _repair_candidates(events, preferences, result, dependencies, now, horizon_end, recovery_ids):
+    problems = {issue["id"] for issue in result["infeasible"]}
+    if not problems:
+        return set()
+    targets = [event for event in events if event["id"] in problems and event.get("_unscheduled")]
+    windows = [(
+        max(now, _schedule_instant(task["earliest_start"])) if task.get("earliest_start") else now,
+        min(horizon_end, _schedule_instant(task["deadline"])) if task.get("deadline") else horizon_end,
+    ) for task in targets if task.get("_project", {}).get("status", "active") == "active"]
+    affected = {issue.get("task_id") for issue in result["infeasible"]}
+    linked = {task.get("task_id") for task in targets}
+    if dependencies:
+        for task_id in reversed(dependencies.order):
+            if task_id in affected or task_id in linked:
+                linked.update(dependencies.edges.get(task_id, ()))
+        for task_id in dependencies.order:
+            if linked.intersection(dependencies.edges.get(task_id, ())):
+                linked.add(task_id)
+    hard_workload = preferences.get("daily_work_minutes") or preferences.get("transition_minutes")
+    gap = timedelta(minutes=preferences.get("transition_minutes", 0))
+    zone = get_schedule_timezone()
+    accepted = defaultdict(int)
+    if cap := preferences.get("daily_work_minutes"):
+        for event in events:
+            if event.get("work_outcome") == "planned" and event.get("task_status") == "open":
+                start, end = map(_schedule_instant, (event["start"], event["end"]))
+                if end > now:
+                    accepted[event["task_id"]] += _minutes(start, end)
+    candidates = []
+    for event in events:
+        task_id = event.get("task_id")
+        if (task_id is None or recovery_ids is not None and task_id not in recovery_ids
+                or event.get("work_outcome") != "planned" or event.get("locked")
+                or event.get("task_status") != "open"
+                or event.get("_project", {}).get("status", "active") != "active"
+                or not (event.get("_managed_block") or hard_workload or dependencies and task_id in dependencies.tasks)):
+            continue
+        start, end = map(_schedule_instant, (event["start"], event["end"]))
+        if not now < start < horizon_end:
+            continue
+        if cap and accepted[task_id] > cap:
+            earliest, deadline = task_time_bounds(event.get("earliest_start"), event.get("deadline"),
+                                                  now=now, horizon_end=horizon_end)
+            if earliest.astimezone(zone).date() == (deadline - timedelta(microseconds=1)).astimezone(zone).date():
+                continue
+        if task_id in affected:
+            rank = 0
+        elif any(begin < end + gap and start - gap < finish for begin, finish in windows):
+            rank = 1
+        elif task_id in linked or (preferences.get("daily_work_minutes") and any(
+            begin.astimezone(zone).date() <= start.astimezone(zone).date() <= finish.astimezone(zone).date()
+            for begin, finish in windows
+        )):
+            rank = 2
+        else:
+            continue
+        candidates.append((rank, start, event["id"]))
+    return {key for _, _, key in sorted(candidates)[:REPAIR_BLOCK_LIMIT]}
+
+
+def _calendar_quality(events, preferences, result, dependencies, now, horizon_end):
+    """Compare complete schedules, including accepted work omitted from search decisions."""
+    moves = {move["id"]: move for move in result["moves"]}
+    changed = set(moves)
+    final = []
+    for event in events:
+        if event.get("_unscheduled"):
+            continue
+        if move := moves.get(event["id"]):
+            event = {**event, "start": move["new_start"], "end": move["new_end"]}
+        final.append(event)
+    for index, allocation in enumerate(result["new_allocations"]):
+        key = f"proposal:{index}"
+        changed.add(key)
+        final.append({"id": key, "type": "floating", "work_outcome": "planned", "task_status": "open",
+                      "task_id": allocation["task_id"], "occurrence_key": allocation.get("occurrence_key"),
+                      "start": allocation["new_start"], "end": allocation["new_end"]})
+    definitions = {event["id"]: event for event in events if event.get("_unscheduled")}
+    availability = WeeklyAvailability(preferences)
+    issues = accepted_workload_issues(final, preferences, now)
+    minutes = defaultdict(int)
+    invalid = set()
+    for event in final:
+        key = event.get("occurrence_key") or f"task:{event.get('task_id')}"
+        if key not in definitions or event.get("work_outcome") != "planned":
+            continue
+        start, end = map(_schedule_instant, (event["start"], event["end"]))
+        if end <= now:
+            continue
+        task = definitions[key]
+        if event["id"] in issues or accepted_interval_issue(
+            start, end, task.get("earliest_start"), task.get("deadline"), now, availability,
+        ):
+            invalid.add(key)
+        minutes[key] += _minutes(start, end)
+    dependency_problems = dependencies.with_calendar(final, now, preferences).project()[1] if dependencies else {}
+    invalid.update(f"task:{key}" for key in dependency_problems)
+    covered = [task for key, task in definitions.items() if key not in invalid and minutes[key] == task["duration"]]
+    zone = get_schedule_timezone()
+    due = defaultdict(lambda: [0, 0])
+    for task in definitions.values():
+        if task.get("deadline") and (deadline := _schedule_instant(task["deadline"])) <= horizon_end:
+            due[deadline.astimezone(zone).date()]
+    for task in covered:
+        if task.get("deadline") and (deadline := _schedule_instant(task["deadline"])) <= horizon_end:
+            counts = due[deadline.astimezone(zone).date()]
+            counts[0] += task["priority"] == "high"
+            counts[1] += 1
+    result_quality = (
+        tuple(due[day] for day in sorted(due)), len(covered), sum(task["priority"] == "high" for task in covered),
+        sum(task["priority"] == "medium" for task in covered), -sum(bool(minutes[key]) for key in invalid),
+        -sum(move["old_start"][:10] != move["new_start"][:10] for move in moves.values()), -len(moves),
+        -result["metrics"]["movement_minutes"], sum(task["duration"] for task in covered),
+    )
+    return result_quality, invalid, bool(changed & issues.keys())
+
+
 def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMIT, include_alternatives=True,
                 *, learned_preferences=None, recovery_ids=None, dependencies=None):
     local_now = _schedule_instant(now).astimezone(get_schedule_timezone())
@@ -519,11 +655,12 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
     risks = deadline_capacity(tasks, capacity, horizon_end)
     chosen, exhausted = optimize(tasks, limit=search_limit, workload=capacity.workload)
     dependency_tasks = dependencies.tasks if dependencies else {}
-    def refine(options):
-        reasons = _prefer_learned_times(tasks, options, learned_preferences, dependency_tasks, capacity.workload) if learned_preferences else {}
-        reasons.update(refine_work_style(tasks, events, options, preferences, dependency_tasks, capacity.workload,
-                                         _schedule_instant(now), horizon_end, search_limit))
-        return reasons
+    def refine(options, inputs=tasks, limits=capacity):
+        learned = _prefer_learned_times(inputs, options, learned_preferences, dependency_tasks, limits.workload) if learned_preferences else {}
+        after_learning = {key: options[key] for key in learned}
+        style = refine_work_style(inputs, events, options, preferences, dependency_tasks, limits.workload,
+                                  _schedule_instant(now), horizon_end, search_limit)
+        return {**{key: reason for key, reason in learned.items() if options[key] is after_learning[key]}, **style}
 
     personalized = refine(chosen)
     result = _plan_details(tasks, capacity, risks, chosen, exhausted, now, horizon_end, personalized=personalized,
@@ -558,6 +695,36 @@ def _build_plan(events, preferences, horizon_days, now, search_limit=SEARCH_LIMI
                     pinned=True, comparison_only=True, dependencies=dependencies, recovery_ids=recovery_ids,
                 )
                 alternatives.append({**alternative, "label": "Keep current calendar"})
+    now_utc = _schedule_instant(now)
+    released = _repair_candidates(events, preferences, result, dependencies, now_utc, horizon_end, recovery_ids)
+    if released:
+        fixed = [event for event in events if event["id"] not in released]
+        projected = dependencies.with_calendar(fixed, now, preferences) if dependencies else None
+        repair_tasks, repair_capacity = _planning_inputs(
+            events, preferences, now, horizon_end, recovery_ids=recovery_ids, dependencies=projected, released=released,
+        )
+        prepare_options(repair_tasks, horizon_end, transition=preferences.get("transition_minutes", 0))
+        repaired, limited = optimize(repair_tasks, limit=search_limit // 2, workload=repair_capacity.workload, required=released)
+        if released <= repaired.keys():
+            repair_risks = deadline_capacity(repair_tasks, repair_capacity, horizon_end)
+            repair = _plan_details(
+                repair_tasks, repair_capacity, repair_risks, repaired, limited, now, horizon_end,
+                personalized=refine(repaired, repair_tasks, repair_capacity), dependencies=projected,
+                recovery_ids=recovery_ids, released=released,
+            )
+            previous_quality, previous_issues, _ = _calendar_quality(events, preferences, result, dependencies, now_utc, horizon_end)
+            quality, issues, invalid_change = _calendar_quality(events, preferences, repair, dependencies, now_utc, horizon_end)
+            touched = {f"task:{move['task_id']}" for move in repair["moves"] if move["task_id"] is not None}
+            touched.update(allocation.get("occurrence_key") or f"task:{allocation['task_id']}"
+                           for allocation in repair["new_allocations"])
+            if quality > previous_quality and not (invalid_change or issues & touched or issues - previous_issues):
+                actionable = bool(result["moves"] or result["new_allocations"])
+                baseline = {**result, "label": "Fewer moves" if actionable else "Keep current calendar",
+                            "comparison_only": not actionable}
+                alternatives = [baseline] if include_alternatives and len(result["moves"]) < len(repair["moves"]) else []
+                result, risks = repair, repair_risks
+        if limited:
+            result["search_budget_exhausted"] = True
     return {
         **result, "label": "Plan remaining work" if recovery_ids is not None else "Prioritize task fit",
         "alternatives": alternatives,
@@ -572,12 +739,17 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
         conn.execute("BEGIN")
         events, preferences = _read_schedule(conn, now)
         observations = read_observations(conn)
-        dependencies = dependency_state(conn, now, preferences=preferences)
+        dependencies = dependency_state(conn, now, preferences=preferences, events=events)
     if recovery_ids is not None:
         open_tasks = {event["task_id"] for event in events if event.get("_unscheduled")}
         recovery_ids = set(recovery_ids)
         if not recovery_ids <= open_tasks:
             raise ValueError("Select open tasks to plan their remaining work")
+        finished, _ = dependencies.project()
+        for task_id in reversed(dependencies.order):
+            if task_id in recovery_ids:
+                recovery_ids.update(other for other in dependencies.edges.get(task_id, ())
+                                    if other in open_tasks and other not in finished)
         for task_id in dependencies.order:
             if task_id in open_tasks and recovery_ids.intersection(dependencies.edges.get(task_id, ())):
                 recovery_ids.add(task_id)
@@ -603,7 +775,7 @@ def plan_tasks(horizon_days=14, now=None, *, include_alternatives=True, recovery
         with db.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             current_events, current_preferences = _read_schedule(conn, now)
-            current_dependencies = dependency_state(conn, now, preferences=current_preferences)
+            current_dependencies = dependency_state(conn, now, preferences=current_preferences, events=current_events)
             current_snapshot = (current_dependencies.edges, current_dependencies.tasks) if current_dependencies.edges else None
             if _plan_id(current_events, current_preferences, read_observations(conn)[-1], learned_preferences,
                         current_snapshot) == snapshot_id:
@@ -629,7 +801,10 @@ def _validate_moves(events, preferences, moves, now, horizon_end=None):
             continue
         seen.add(event_id)
         event = by_id.get(event_id)
-        if not event or event["type"] != "floating" or event.get("locked"):
+        if (not event or event["type"] != "floating" or event.get("locked")
+                or event.get("work_outcome", "planned") != "planned"
+                or event.get("task_status", "open") != "open"
+                or event.get("_project", {}).get("status", "active") != "active"):
             rejected.append(event_id)
             continue
 
@@ -648,13 +823,14 @@ def _validate_moves(events, preferences, moves, now, horizon_end=None):
             or old_end != current_end
             or end_utc <= start_utc
             or start_utc < now_utc
-            or current_start <= now_utc < current_end
+            or current_start <= now_utc
+            or horizon_end is not None and current_start >= horizon_end
             or start_utc == current_start and end_utc == current_end
         ):
             rejected.append(event_id)
             continue
 
-        task = {**event, "duration": event.get("duration") or _minutes(current_start, current_end)}
+        task = {**event, "duration": _minutes(current_start, current_end)}
         try:
             _allocation_bounds(task, start, end, preferences, (), now,
                                horizon_end=horizon_end, automatic=horizon_end is not None)
@@ -720,7 +896,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
         observations = read_observations(conn)
         profile = derive_profile(observations, now)
         times = (profile["preferred_periods"], profile["preferred_weekdays"])
-        dependencies = dependency_state(conn, now, preferences=preferences)
+        dependencies = dependency_state(conn, now, preferences=preferences, events=events)
         dependency_snapshot = (dependencies.edges, dependencies.tasks) if dependencies.edges else None
         snapshot_id = _plan_id(events, preferences, observations[-1], times if any(times) else None, dependency_snapshot)
         if not preview or preview["snapshot_id"] != snapshot_id:
@@ -758,6 +934,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             event for event in events
             if event["id"] not in moving_ids and not event.get("_unscheduled")
         ]
+        stationary_count = len(static_events)
         validated_allocations = []
         block_lengths = {}
         task_requirements = {}
@@ -827,7 +1004,7 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
             (f"task:{task['id']}", start[0], end[0])
             for _, task, start, end, _ in validated_allocations
         ]
-        for index, (_, start, end) in enumerate(final_intervals):
+        for index, (identity, start, end) in enumerate(final_intervals):
             if any(
                 start < other_end and end > other_start
                 for _, other_start, other_end in final_intervals[index + 1:]
@@ -835,6 +1012,15 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
                 raise PlanRejected("The proposed final schedule contains a conflict", [
                     item[0] for item in final_intervals
                 ])
+            if preferences.get("daily_work_minutes") or preferences.get("transition_minutes"):
+                others = static_events[:stationary_count] + [
+                    {"type": "floating", "work_outcome": "planned", "start": begin, "end": finish}
+                    for other_index, (_, begin, finish) in enumerate(final_intervals) if other_index != index
+                ]
+                try:
+                    validate_workload(start, end, preferences, others)
+                except ValueError as error:
+                    raise PlanRejected(str(error), [identity]) from None
 
         for update in updates:
             row = dict(conn.execute(
@@ -876,6 +1062,11 @@ def apply_plan(plan_id, moves, new_allocations=None, now=None):
         for (kind, identity), before in before_states.items():
             if kind == "task":
                 after = task_state(conn, identity)
+                try:
+                    check_block_budget(after["task"], [_allocation_minutes(block)
+                                       for block in _future_work(after["allocations"], now)])
+                except ValueError as error:
+                    raise PlanRejected(str(error), [identity]) from None
             else:
                 row = conn.execute("SELECT * FROM events WHERE id = ?", (identity,)).fetchone()
                 after = {"task": None, "allocations": [dict(row)]}

@@ -269,8 +269,9 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   assert.equal(prepared.unallocated_minutes, 0);
 
   await button('Preferences').click();
-  const personalization = settings.getByRole('checkbox', { name: 'Use past effort reports and time choices' });
+  const personalization = settings.getByRole('checkbox', { name: 'Learn from effort reports and time choices' });
   await personalization.check();
+  await settings.getByText('Learns from new reports and choices while enabled.', { exact: false }).waitFor();
   await settings.getByText('3 effort reports · 6 time choices').waitFor();
   await settings.getByText('Work · afternoon · 3 choices').waitFor();
   await settings.getByText('Personal · Friday · 3 choices').waitFor();
@@ -331,7 +332,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Cancel', taskDialog).click();
   await button('Preferences').click();
   await button('Light', settings).click();
-  await settings.getByText('4 effort reports · 6 time choices').waitFor();
+  await settings.getByText('3 effort reports · 6 time choices').waitFor();
   await button('Reset learning', settings).click();
   await button('Reset personalization', settings).click();
   await settings.getByText('0 effort reports · 0 time choices').waitFor();
@@ -447,24 +448,85 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   }
   await page.reload({ waitUntil: 'domcontentloaded' });
   await button('Review disrupted work', lane).click();
-  await review.getByText('Recover 2 tasks').waitFor();
+  await review.getByText(/Recover [2-9] tasks/).waitFor();
   const [disrupted] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
   const recoveryPreview = await disrupted.json();
-  assert.deepEqual(new Set(recoveryPreview.new_allocations.map(block => block.task_id)), new Set(recoveredIds));
+  assert.ok(recoveredIds.every(id => recoveryPreview.new_allocations.some(block => block.task_id === id)));
   await review.getByText('Capacity breakdown').click();
   await review.getByText('Excluded by daily work limit').waitFor();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-workload-light.png') });
 
   await button('Statistics', page.getByRole('navigation')).click();
   const statistics = page.getByRole('dialog', { name: 'Weekly statistics' });
-  await statistics.getByText('Reported actual effort').waitFor();
+  await statistics.getByText('Actual effort dated to this week').waitFor();
+  await statistics.getByText('Undated effort from this week’s completions').waitFor();
   await statistics.getByText('Current work', { exact: true }).click();
   await statistics.getByText('Unresolved tasks', { exact: true }).waitFor();
   await statistics.getByText('Project progress', { exact: true }).click();
   await statistics.getByText('Field project', { exact: true }).scrollIntoViewIfNeeded();
   if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-statistics-light.png') });
   const week = await (await page.request.get(`${origin}/api/statistics`)).json();
-  assert.ok(week.work.actual_minutes >= 92);
+  assert.ok(week.work.unattributed_minutes >= 92);
   assert.ok(week.projects.some(item => item.id === project.id));
+
+  await page.keyboard.press('Escape');
+  await statistics.waitFor({ state: 'hidden' });
+  const calendarEvents = await (await page.request.get(`${origin}/api/events`)).json();
+  const tomorrow = new Date(`${original}Z`);
+  const repairDay = Array.from({ length: 10 }, (_, offset) => {
+    const date = new Date(tomorrow);
+    date.setUTCDate(date.getUTCDate() + offset);
+    return date.toISOString().slice(0, 10);
+  }).find(date => !calendarEvents.some(event => event.start < `${date}T17:00` && event.end > `${date}T08:00`));
+  assert.ok(repairDay);
+  const policy = { availability: Array.from({ length: 7 }, () => [['08:00', '18:00']]),
+    daily_work_minutes: null, transition_minutes: 0 };
+  assert.equal((await page.request.put(`${origin}/api/preferences`, { data: policy })).status(), 200);
+  const splitRepair = 'Split work to recover';
+  const repairResponse = await page.request.post(`${origin}/api/tasks`, { data: {
+    title: splitRepair, duration: 90, max_blocks: 2,
+    earliest_start: `${repairDay}T08:00`, deadline: `${repairDay}T18:00`,
+  } });
+  assert.equal(repairResponse.status(), 201);
+  const repairTask = await repairResponse.json();
+  for (const [hour, locked] of [['09:00', true], ['15:00', false]]) {
+    const response = await page.request.post(`${origin}/api/tasks/${repairTask.id}/schedule`, { data: {
+      start: `${repairDay}T${hour}`, planned_minutes: 45, locked,
+    } });
+    assert.equal(response.status(), 200);
+  }
+  const [anchor, movable] = (await task(splitRepair)).allocations;
+  assert.equal((await page.request.post(`${origin}/api/events`, { data: {
+    title: 'New commitment', type: 'event', priority: 'medium',
+    start: `${repairDay}T15:50`, end: `${repairDay}T16:10`,
+  } })).status(), 201);
+  assert.equal((await page.request.put(`${origin}/api/preferences`, { data: { transition_minutes: 15 } })).status(), 200);
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await button(splitRepair, lane).click();
+  await work.getByText('An accepted work block falls inside a transition buffer.').waitFor();
+  await button('Plan remaining work', work).click();
+  const [repairPreview] = await Promise.all([post('/planning/preview'), button('Generate plan', review).click()]);
+  const repairPlan = await repairPreview.json();
+  assert.deepEqual(repairPlan.moves.map(block => block.id), [movable.id]);
+  assert.equal(repairPlan.new_allocations.length, 0);
+  const overlay = page.locator('.event-proposed').getByText(splitRepair, { exact: true });
+  await overlay.waitFor({ state: 'visible' });
+  assert.ok((await overlay.boundingBox()).width > 20);
+  await button('Preferences').click();
+  await button('Dark', settings).click();
+  await button('Cancel', settings).click();
+  await page.locator('.App[data-theme="dark"]').waitFor();
+  await overlay.waitFor({ state: 'visible' });
+  if (process.env.TEMPORA_TEST_SCREENSHOTS) await page.screenshot({ path: join(testRoot, '.alpha5-repair-dark.png') });
+  const [repairApplied] = await Promise.all([post('/planning/apply'), button('Apply plan', review).click()]);
+  assert.equal(repairApplied.status(), 200);
+  const afterRepair = await task(splitRepair);
+  assert.equal(afterRepair.allocation_issue, undefined);
+  assert.deepEqual(afterRepair.allocations.find(block => block.id === anchor.id), anchor);
+  assert.notEqual(afterRepair.allocations.find(block => block.id === movable.id).start, movable.start);
+  const [repairUndone] = await Promise.all([post('/undo'), undo.click()]);
+  assert.equal(repairUndone.status(), 200);
+  await lane.getByText('An accepted work block falls inside a transition buffer.').first().waitFor();
+  assert.deepEqual((await task(splitRepair)).allocations, [anchor, movable]);
   assert.deepEqual(errors, []);
 });

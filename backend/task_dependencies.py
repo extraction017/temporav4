@@ -1,9 +1,13 @@
 from collections import defaultdict
+from copy import copy
 from graphlib import CycleError, TopologicalSorter
 
 from project_service import earlier_deadline
 from scheduling.availability import WeeklyAvailability
-from utils.datetime_utils import get_schedule_timezone, local_datetime_to_utc
+from scheduling.core import accepted_interval_issue
+from scheduling.workload import accepted_workload_issues
+from task_recurrences import later_start
+from utils.datetime_utils import local_datetime_to_utc
 
 
 def read_dependencies(conn):
@@ -34,7 +38,7 @@ def replace_dependencies(conn, task_id, prerequisites):
 
 
 class DependencyState:
-    def __init__(self, conn, edges, now, preferences):
+    def __init__(self, conn, edges, now, preferences, *, events=None):
         self.edges = edges
         self.order = tuple(TopologicalSorter(edges).static_order())
         self.tasks = {}
@@ -45,24 +49,38 @@ class DependencyState:
         involved = "SELECT task_id FROM task_dependencies UNION SELECT prerequisite_id FROM task_dependencies"
         self.tasks = {row["id"]: dict(row) for row in conn.execute(f"""
             SELECT t.id, t.title, t.status, COALESCE(t.remaining_minutes, t.duration) AS remaining,
-                   t.deadline, t.occurrence_end, p.deadline AS project_deadline
+                   t.deadline, t.earliest_start, t.occurrence_start, t.occurrence_end, p.deadline AS project_deadline
             FROM tasks t LEFT JOIN projects p ON t.project_id = p.id WHERE t.id IN ({involved}) ORDER BY t.id
         """)}
+        if events is None:
+            events = [dict(row) for row in conn.execute("""
+                SELECT e.id, task_id, start_time AS start, end_time AS end, type, work_outcome, t.status AS task_status
+                FROM events e LEFT JOIN tasks t ON e.task_id = t.id
+            """)]
+        self._set_calendar(events, now, preferences)
+
+    def with_calendar(self, events, now, preferences):
+        result = copy(self)
+        if self.edges:
+            result._set_calendar(events, now, preferences)
+        return result
+
+    def _set_calendar(self, events, now, preferences):
+        self.blocks = defaultdict(list)
+        self.invalid = set()
         now = local_datetime_to_utc(now)
         availability = WeeklyAvailability(preferences)
-        zone = get_schedule_timezone()
-        for row in conn.execute(f"""
-            SELECT task_id, start_time, end_time FROM events
-            WHERE work_outcome = 'planned' AND task_id IN ({involved}) ORDER BY start_time, id
-        """):
-            start, end = map(local_datetime_to_utc, (row["start_time"], row["end_time"]))
+        workload = accepted_workload_issues(events, preferences, now)
+        for event in events:
+            task_id = event.get("task_id")
+            if task_id not in self.tasks or event.get("work_outcome") != "planned" or event.get("_unscheduled"):
+                continue
+            start, end = map(local_datetime_to_utc, (event["start"], event["end"]))
             if end > now:
-                task_id = row["task_id"]
                 task = self.tasks[task_id]
                 deadline = earlier_deadline(earlier_deadline(task["deadline"], task["occurrence_end"]), task["project_deadline"])
-                if (deadline and end > local_datetime_to_utc(deadline)) or (
-                    start >= now and not availability.contains(start, end, start.astimezone(zone).date())
-                ):
+                earliest = later_start(task["earliest_start"], task["occurrence_start"])
+                if event["id"] in workload or accepted_interval_issue(start, end, earliest, deadline, now, availability):
                     self.invalid.add(task_id)
                 self.blocks[task_id].append((start, end))
 
@@ -81,7 +99,12 @@ class DependencyState:
             for other in self.edges.get(task_id, ()):
                 title = self.tasks[other]["title"]
                 if other not in finished:
-                    state = "was cancelled" if self.tasks[other]["status"] == "cancelled" else "has work left to plan"
+                    if self.tasks[other]["status"] == "cancelled":
+                        state = "was cancelled"
+                    elif other in self.invalid:
+                        state = "has work outside current scheduling constraints"
+                    else:
+                        state = "has work left to plan"
                     problems[task_id] = f"Waiting for {title}. It {state}."
                     break
                 if start and finished[other] and start < finished[other]:

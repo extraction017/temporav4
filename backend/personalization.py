@@ -40,9 +40,16 @@ def read_observations(conn):
     if settings["enabled"]:
         boundary = settings["reset_at"] or ""
         duration = [tuple(row) for row in conn.execute(
-            """SELECT id, category, original_duration, actual_duration, completed_at FROM tasks
-               WHERE status = 'completed' AND actual_duration IS NOT NULL AND original_duration IS NOT NULL
-               AND completed_at LIKE '%+00:00' AND completed_at > ? ORDER BY completed_at, id""",
+            """SELECT t.id, json_extract(h.snapshot, '$.category'), t.original_duration, t.actual_duration, t.completed_at
+               FROM tasks t JOIN task_history h ON h.id = (
+                   SELECT id FROM task_history WHERE task_id = t.id AND operation = 'complete' AND undone_at IS NULL
+                     AND json_extract(snapshot, '$.effort_learning_at') = t.completed_at ORDER BY id DESC LIMIT 1
+               )
+               WHERE t.status = 'completed' AND t.actual_duration IS NOT NULL AND t.original_duration IS NOT NULL
+                 AND t.completed_at > ? AND t.actual_duration >= COALESCE((
+                     SELECT SUM(e.work_actual_minutes) FROM events e WHERE e.task_id = t.id
+                 ), 0)
+               ORDER BY t.completed_at, t.id""",
             (boundary,),
         )]
         choices = [tuple(row) for row in conn.execute(
@@ -60,13 +67,13 @@ def read_observations(conn):
         )]
         blocks = [tuple(row) for row in conn.execute(
             """WITH reports AS (
-                   SELECT tasks.id, tasks.category, events.work_actual_minutes,
-                          json_extract(report.snapshot, '$.work_report_at') AS observed,
+                   SELECT tasks.id, json_extract(report.snapshot, '$.category') AS category, events.work_actual_minutes,
+                          json_extract(report.snapshot, '$.block_learning_at') AS observed,
                           ROW_NUMBER() OVER (PARTITION BY tasks.id ORDER BY report.id DESC) AS position
                    FROM task_history AS report
                    JOIN events ON events.id = json_extract(report.snapshot, '$.event_id') AND events.task_id = report.task_id
                    JOIN tasks ON tasks.id = report.task_id
-                   WHERE report.undone_at IS NULL AND json_extract(report.snapshot, '$.work_report_at') > ?
+                   WHERE report.undone_at IS NULL AND json_extract(report.snapshot, '$.block_learning_at') > ?
                      AND events.work_outcome = 'completed' AND events.work_actual_minutes IS NOT NULL
                      AND EXISTS (
                          SELECT 1 FROM task_history AS allocation WHERE allocation.task_id = tasks.id

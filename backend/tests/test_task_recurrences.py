@@ -100,3 +100,17 @@ def test_skipping_a_virtual_occurrence_is_idempotent_and_undoable(calendar):
     assert client.post("/undo").get_json()["operation"] == "cancel"
     assert client.get("/tasks").get_json() == []
     assert client.post("/planning/preview", json={"horizon_days": 6}).get_json()["new_allocations"] == initial["new_allocations"]
+
+
+def test_monthly_period_rolls_over_leap_day_and_disabling_invalidates_preview(calendar):
+    client, clock = calendar
+    clock[0] = datetime(2028, 2, 28, 8)
+    rule = repeat(client, start_date="2028-02-29", frequency="monthly", duration=30)
+    plan = client.post("/planning/preview", json={"horizon_days": 3}).get_json()
+    assert [item["occurrence_key"].split(":")[-2] for item in plan["new_allocations"]] == ["2028-02-29", "2028-03-01"]
+    assert client.put(f"/task-recurrences/{rule['id']}", json={"enabled": False}).status_code == 200
+    assert apply(client, plan).status_code == 409
+    assert not client.get("/tasks").get_json()
+    assert not client.post("/planning/preview", json={"horizon_days": 3}).get_json()["new_allocations"]
+    assert client.post("/undo").status_code == 200
+    assert client.post("/planning/preview", json={"horizon_days": 3}).get_json()["new_allocations"] == plan["new_allocations"]

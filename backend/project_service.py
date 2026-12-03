@@ -96,7 +96,8 @@ def summarize_projects(projects, tasks, now):
             deadline = local_datetime_to_utc(task["effective_deadline"])
             planned = sum(block["planned_minutes"] for block in task["allocations"]
                           if block["active"] and local_datetime_to_utc(block["end"]) <= deadline)
-            if deadline <= instant or planned < task["remaining_minutes"] or task.get("dependency_issue"):
+            if (deadline <= instant or planned < task["remaining_minutes"]
+                    or task.get("dependency_issue") or task.get("allocation_issue")):
                 risks.append(task["id"])
         result.append({**project, "task_ids": [task["id"] for task in tasks],
                        "milestone_ids": [task["id"] for task in tasks if task["is_milestone"]],

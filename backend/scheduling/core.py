@@ -91,6 +91,14 @@ def within_availability(start, end, preferences, *, include_sleep=False):
     )
 
 
+def accepted_interval_issue(start, end, earliest, deadline, now, availability):
+    if (earliest and start < _instant(earliest)) or (deadline and end > _instant(deadline)):
+        return "An accepted work block falls outside the task's scheduling window."
+    if start >= now and not availability.contains(start, end, start.astimezone(get_schedule_timezone()).date()):
+        return "An accepted work block falls outside current availability."
+    return None
+
+
 def _preferred_window(preferred):
     if not isinstance(preferred, dict) or not preferred.get("enabled"):
         return None

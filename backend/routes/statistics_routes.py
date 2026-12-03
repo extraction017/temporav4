@@ -11,6 +11,7 @@ from utils.datetime_utils import resolve_local_datetime, schedule_now
 
 def _week_work(tasks, start, end, planned):
     completed_tasks = completed_blocks = missed_blocks = task_reports = block_reports = actual = 0
+    unattributed = inconsistent = 0
     errors = []
     for task in tasks:
         total = task["actual_duration"] if task["status"] == "completed" else None
@@ -18,18 +19,23 @@ def _week_work(tasks, start, end, planned):
         if completion and start <= resolve_local_datetime(completion, ambiguous="earlier") < end:
             completed_tasks += 1
             if total is not None:
-                actual += total
                 task_reports += 1
-                errors.append(total - task["original_duration"])
+                dated = sum(block["actual_minutes"] or 0 for block in task["allocations"])
+                if total < dated:
+                    inconsistent += 1
+                else:
+                    unattributed += total - dated
+                    errors.append(total - task["original_duration"])
         for block in task["allocations"]:
             if start <= resolve_local_datetime(block["start"], ambiguous="earlier") < end:
                 completed_blocks += block["outcome"] == "completed"
                 missed_blocks += block["outcome"] == "missed"
-                if total is None and block["actual_minutes"] is not None:
+                if block["actual_minutes"] is not None:
                     actual += block["actual_minutes"]
                     block_reports += 1
     return {
-        "planned_minutes": planned, "actual_minutes": actual if task_reports or block_reports else None,
+        "planned_minutes": planned, "actual_minutes": actual if block_reports else None,
+        "unattributed_minutes": unattributed, "inconsistent_task_reports": inconsistent,
         "completed_tasks": completed_tasks, "completed_blocks": completed_blocks, "missed_blocks": missed_blocks,
         "actual_task_reports": task_reports, "actual_block_reports": block_reports,
         "estimate_comparisons": len(errors),
@@ -113,7 +119,8 @@ def register_statistics_routes(app):
                 "remaining_minutes": sum(task["remaining_minutes"] for task in pending),
                 "allocated_minutes": sum(task["future_allocated_minutes"] for task in pending),
                 "unallocated_minutes": sum(task["unallocated_minutes"] for task in pending),
-                "unresolved_tasks": sum(bool(task["unallocated_minutes"] or task.get("dependency_issue")) for task in pending),
+                "unresolved_tasks": sum(bool(task["unallocated_minutes"] or task.get("dependency_issue")
+                                             or task.get("allocation_issue")) for task in pending),
             },
             "projects": summarize_projects(projects, tasks, now),
             "summary": {

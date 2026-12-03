@@ -394,6 +394,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   // ===== Memoized Values =====
   const modifiedEvents = useMemo(() => {
     const moving = new Set(planPreview?.moves.map(move => move.id) || []);
+    const now = getCurrentDateTime();
     return events.filter(event => !hiddenCategories.includes(event.category)).map(event => {
       const type = event.type || 'event';
       const className = type === 'floating'
@@ -404,7 +405,7 @@ const Calendar = ({ theme, onThemeChange }) => {
       return {
         ...event,
         editable: !event.locked && (!event.work_outcome || event.work_outcome === 'planned')
-          && (!event.task_status || event.task_status === 'open'),
+          && (!event.task_status || (event.task_status === 'open' && event.start.slice(0, 16) > now)),
         durationEditable: !event.locked && type !== 'floating',
         interactive: true,
         color: `var(--event-${event.category.toLowerCase()}-surface, var(--event-fixed))`,
