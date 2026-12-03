@@ -252,7 +252,7 @@ def undo_last_operation():
                        start_time = ?, end_time = ?,
                        parent_id = ?, series_id = ?, duration = ?, frequency = ?,
                        earliest_start = ?, deadline = ?, updated_at = ?,
-                       preferred_time = ?, notes = ?
+                       preferred_time = ?, notes = ?, all_day = ?
                        WHERE id = ?""",
                     (
                         snapshot.get('title'), snapshot.get('priority'),
@@ -262,7 +262,7 @@ def undo_last_operation():
                         snapshot.get('duration'), snapshot.get('frequency'),
                         snapshot.get('earliest_start'), snapshot.get('deadline'),
                         datetime.now().isoformat(timespec='microseconds'),
-                        preferred_time, snapshot.get('notes'),
+                        preferred_time, snapshot.get('notes'), snapshot.get('all_day', 0),
                         event_id
                     )
                 )
@@ -284,8 +284,8 @@ def undo_last_operation():
                     """INSERT INTO events
                        (id, title, priority, type, category, start_time, end_time,
                         locked, parent_id, series_id, duration, frequency,
-                        earliest_start, deadline, preferred_time, notes)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        earliest_start, deadline, preferred_time, notes, all_day, import_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         event_snapshot.get('id'),
                         event_snapshot.get('title'),
@@ -303,6 +303,8 @@ def undo_last_operation():
                         event_snapshot.get('deadline'),
                         preferred_time,
                         event_snapshot.get('notes'),
+                        event_snapshot.get('all_day', 0),
+                        event_snapshot.get('import_key'),
                     ),
                 )
             message = f"Restored deleted event '{snapshot.get('title', 'Untitled')}'"
@@ -345,29 +347,8 @@ def undo_status():
 
 @history_bp.route('/history', methods=['GET'])
 def get_history():
-    """
-    Get recent operation history (last 50 operations)
-    
-    Returns:
-        JSON with history entries
-    """
-    try:
-        
-        history = db.execute_query(
-            """SELECT id, event_id, operation, timestamp, operation_details
-               FROM event_history 
-               ORDER BY id DESC
-               LIMIT 50"""
-        )
-        
-        return jsonify({
-            'success': True,
-            'history': history,
-            'count': len(history)
-        })
-        
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'message': f'Failed to fetch history: {str(e)}'
-        }), 500
+    history = db.execute_query(
+        """SELECT id, event_id, operation, timestamp, operation_details
+           FROM event_history ORDER BY id DESC LIMIT 50"""
+    )
+    return jsonify({"success": True, "history": history, "count": len(history)})

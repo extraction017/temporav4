@@ -28,7 +28,7 @@ export default function BackupDialog({ onClose }) {
   };
 
   const download = () => run(async () => {
-    const response = await axios.get(endpoint, { responseType: 'blob' });
+    const response = await axios.get(endpoint, { responseType: 'blob', timeout: 60000 });
     const url = URL.createObjectURL(response.data);
     const link = document.createElement('a');
     link.href = url;
@@ -51,13 +51,14 @@ export default function BackupDialog({ onClose }) {
   };
 
   const validate = () => run(async () => {
-    const { data } = await axios.post(`${endpoint}/validate`, file, { headers: uploadHeaders });
+    const { data } = await axios.post(`${endpoint}/validate`, file, { headers: uploadHeaders, timeout: 60000 });
     setSummary(data);
   }, 'Could not validate this backup. Check the connection and try again.');
 
   const restore = () => run(async () => {
     const { data } = await axios.post(`${endpoint}/restore`, file, {
       headers: { ...uploadHeaders, 'If-Match': `"${summary.digest}"` },
+      timeout: 60000,
     });
     setRecovery(data.recovery_file);
   }, 'Could not confirm the restore. Reload the calendar before trying again.');

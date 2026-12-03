@@ -1,5 +1,6 @@
 flask>=3.1,<4
 flask_cors
+icalendar>=7.3.2,<8
 pytest
 pytest-cov
 tzdata

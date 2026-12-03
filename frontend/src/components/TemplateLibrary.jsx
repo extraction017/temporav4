@@ -35,8 +35,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
     try {
       const response = await axios.get(`${API_BASE_URL}/templates`);
       setTemplates(response.data.templates || []);
-    } catch (error) {
-      console.error('Error fetching templates:', error);
+    } catch {
       setLoadError(true);
       toast.error('Failed to load templates');
     } finally {
@@ -66,8 +65,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
         notes: ''
       });
       fetchTemplates();
-    } catch (error) {
-      console.error('Error creating template:', error);
+    } catch {
       toast.error('Failed to create template');
     }
   };
@@ -80,8 +78,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
       toast.success('Template deleted');
       setTemplateToDelete(null);
       await fetchTemplates();
-    } catch (error) {
-      console.error('Error deleting template:', error);
+    } catch {
       toast.error('Failed to delete template');
     } finally {
       setDeletingTemplate(false);
@@ -103,8 +100,7 @@ const TemplateLibrary = ({ isOpen, onClose, onSelectTemplate }) => {
       });
       
       onClose();
-    } catch (error) {
-      console.error('Error using template:', error);
+    } catch {
       toast.error('Failed to use template');
     }
   };

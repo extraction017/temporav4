@@ -3,6 +3,7 @@ import FullCalendar from "@fullcalendar/react";
 import "@fullcalendar/react/skeleton.css";
 import dayGridPlugin from "@fullcalendar/react/daygrid";
 import timeGridPlugin from "@fullcalendar/react/timegrid";
+import listPlugin from "@fullcalendar/react/list";
 import interactionPlugin from "@fullcalendar/react/interaction";
 import monarchTheme from '@fullcalendar/react/themes/monarch';
 import '@fullcalendar/react/themes/monarch/theme.css';
@@ -22,13 +23,14 @@ import { useUndo } from './hooks/useUndo';
 
 // Components
 const Analytics = lazy(() => import('./components/Analytics.jsx'));
-import GuideModal from './components/GuideModal';
-import TemplateLibrary from './components/TemplateLibrary';
+const GuideModal = lazy(() => import('./components/GuideModal'));
+const TemplateLibrary = lazy(() => import('./components/TemplateLibrary'));
+const SettingsModal = lazy(() => import('./components/SettingsModal'));
+const BackupDialog = lazy(() => import('./components/BackupDialog'));
+const CalendarFilesDialog = lazy(() => import('./components/CalendarFilesDialog'));
+const EventSearch = lazy(() => import('./components/EventSearch'));
 import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
-import SettingsModal from './components/SettingsModal';
-import BackupDialog from './components/BackupDialog';
-import EventSearch from './components/EventSearch';
 import ConfirmDialog from './components/ConfirmDialog';
 import PlanningPanel from './components/PlanningPanel';
 import FixedEventForm from './components/EventForms/FixedEventForm';
@@ -51,6 +53,43 @@ const ChevronIcon = ({ direction = 'right' }) => (
     <path d="m6 3 5 5-5 5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
   </svg>
 );
+
+const calendarViews = [
+  ['listDay', 'Agenda'], ['timeGridDay', 'Day'], ['timeGridWeek', 'Week'],
+  ['listUpcoming', 'Upcoming'], ['dayGridMonth', 'Month'],
+];
+const additionalViews = { listUpcoming: { type: 'list', duration: { days: 7 } } };
+
+function AgendaBar({ date, preferences, events, onDate, onTasks, onEdit }) {
+  const [now, setNow] = useState(getCurrentDateTime);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(getCurrentDateTime()), 30000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const today = now.slice(0, 10);
+  const tomorrow = new Date(`${today}T12:00Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const weekday = (new Date(`${date}T12:00Z`).getUTCDay() + 6) % 7;
+  const windows = preferences?.availability?.[weekday];
+  const next = date === today ? events
+    .filter(event => event.start.slice(0, 10) <= today && event.end.slice(0, 16) > now
+      && event.work_outcome !== 'missed' && event.task_status !== 'completed')
+    .sort((a, b) => a.start.localeCompare(b.start))[0] : null;
+  return <section className="agenda-bar" aria-label="Agenda navigation">
+    <div className="agenda-actions">
+      <button type="button" className="quiet-button" onClick={() => onDate('listDay', tomorrow.toISOString().slice(0, 10))}>Tomorrow</button>
+      <button type="button" className="quiet-button" onClick={() => onDate('listWeek', today)}>This week</button>
+      <button type="button" className="quiet-button" onClick={() => onTasks('attention')}>Needs attention</button>
+    </div>
+    <div className="agenda-availability">
+      {date === today && <span>Now <time dateTime={now}>{now.slice(11)}</time></span>}
+      {windows && <span>{windows.length ? `Planning hours ${windows.map(window => window.join('–')).join(', ')}` : 'Unavailable for planning'}</span>}
+      {next && <button className="quiet-button agenda-next" type="button" onClick={() => onEdit(next)}>
+        {next.start.slice(0, 16) <= now ? 'In progress' : `Next at ${next.start.slice(11, 16)}`} · {next.title}
+      </button>}
+    </div>
+  </section>;
+}
 
 const Calendar = ({ theme, onThemeChange }) => {
   // ===== Custom Hooks =====
@@ -117,10 +156,13 @@ const Calendar = ({ theme, onThemeChange }) => {
   const statsRequest = useRef(null);
   const [showSettings, setShowSettings] = useState(false);
   const [showBackup, setShowBackup] = useState(false);
+  const [showCalendarFiles, setShowCalendarFiles] = useState(false);
+  const [gettingStarted, setGettingStarted] = useState(() => localStorage.getItem('tempora-intro-dismissed') !== '1');
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [pane, setPane] = useState(() => window.matchMedia('(min-width: 1050px)').matches ? 'tasks' : null);
+  const [taskScope, setTaskScope] = useState('all');
   const [plan, setPlan] = useState(null);
   const [recoveryIds, setRecoveryIds] = useState(null);
   const proposal = pane === 'plan' && plan?.events === events ? plan.result : null;
@@ -130,7 +172,7 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [hiddenCategories, setHiddenCategories] = useState([]);
   const [visibleDays, setVisibleDays] = useState(() => ({ date: getCurrentDateTime().slice(0, 10) }));
   const dismissPane = () => { setPlan(null); setPane(null); };
-  const showTasks = () => { setPlan(null); setPane('tasks'); };
+  const showTasks = (scope = 'all') => { setPlan(null); setTaskScope(scope); setPane('tasks'); };
   const showPlan = () => { setPlan(null); setRecoveryIds(null); setPane('plan'); };
   const showRecovery = ids => { setPlan(null); setRecoveryIds(ids); setPane('plan'); setEditingTaskId(null); };
   const toggleTasks = () => pane === 'tasks' ? dismissPane() : showTasks();
@@ -142,9 +184,8 @@ const Calendar = ({ theme, onThemeChange }) => {
   });
   const [pendingDelete, setPendingDelete] = useState(null);
   const [deletingEvent, setDeletingEvent] = useState(false);
-  const initialView = window.matchMedia('(max-width: 640px)').matches
-    ? 'timeGridDay'
-    : 'timeGridWeek';
+  const [initialView] = useState(() => window.matchMedia('(max-width: 760px)').matches
+    ? 'listDay' : 'timeGridWeek');
   const [currentView, setCurrentView] = useState(initialView);
   const [currentTitle, setCurrentTitle] = useState('');
 
@@ -156,6 +197,7 @@ const Calendar = ({ theme, onThemeChange }) => {
     'r': () => !activeForm && openForm(EVENT_TYPES.RECURRING),
     't': () => setEditingTaskId('new'),
     'b': () => { if (pane !== 'plan') showPlan(); },
+    'g': () => calendarRef.current?.getApi().today(),
     's': () => !activeForm && setShowSettings(true),
     'ctrl+k': () => !activeForm && setShowSearch(true),
     'ctrl+z': () => !activeForm && handleUndo(),
@@ -167,7 +209,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         menu.querySelector('summary')?.focus();
       } else if (pane) dismissPane();
     }
-  }, !isSubmitting && !activeForm && !editingEvent && editingTaskId == null && !pendingDelete && !showSettings && !showSearch && !showTemplates && !statistics && !guideOpen);
+  }, !isSubmitting && !activeForm && !editingEvent && editingTaskId == null && !pendingDelete && !showSettings && !showBackup && !showCalendarFiles && !showSearch && !showTemplates && !statistics && !guideOpen);
 
   // ===== Effects =====
   useEffect(() => {
@@ -211,7 +253,7 @@ const Calendar = ({ theme, onThemeChange }) => {
       date: date.format(viewInfo.view.calendar.getDate()), start: date.format(viewInfo.start), end: date.format(viewInfo.end),
     });
 
-    if (viewType === 'timeGridWeek') {
+    if (['timeGridWeek', 'listWeek', 'listUpcoming'].includes(viewType)) {
       const end = new Date(viewInfo.end.getTime() - 1);
       const formatWeek = new Intl.DateTimeFormat(undefined, {
         timeZone: SCHEDULE_TIME_ZONE,
@@ -220,7 +262,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         year: 'numeric',
       });
       setCurrentTitle(formatWeek.formatRange(viewInfo.start, end));
-    } else if (viewType === 'timeGridDay') {
+    } else if (viewType === 'timeGridDay' || viewType === 'listDay') {
       setCurrentTitle(new Intl.DateTimeFormat(undefined, {
         timeZone: SCHEDULE_TIME_ZONE,
         weekday: 'short',
@@ -233,8 +275,8 @@ const Calendar = ({ theme, onThemeChange }) => {
     }
   };
 
-  const changeCalendarView = (view) => {
-    calendarRef.current?.getApi().changeView(view);
+  const changeCalendarView = (view, date) => {
+    calendarRef.current?.getApi().changeView(view, date || (view === 'listUpcoming' ? getCurrentDateTime().slice(0, 10) : undefined));
   };
 
   const handleEventTimeChange = async ({ event, oldEvent, revert }) => {
@@ -291,8 +333,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         await loadEventForEdit(contextMenu.event.id);
       }
       setContextMenu({ visible: false, x: 0, y: 0, event: null });
-    } catch (error) {
-      console.error("Error loading event for edit:", error);
+    } catch {
       toast.error('Failed to load event data');
     }
   };
@@ -406,7 +447,8 @@ const Calendar = ({ theme, onThemeChange }) => {
           : 'event-fixed';
       return {
         ...event,
-        editable: !event.locked && (!event.work_outcome || event.work_outcome === 'planned')
+        ...(event.all_day ? { allDay: true, start: event.start.slice(0, 10), end: event.end.slice(0, 10) } : {}),
+        editable: !event.all_day && !event.locked && (!event.work_outcome || event.work_outcome === 'planned')
           && (!event.task_status || (event.task_status === 'open' && event.start.slice(0, 16) > now)),
         durationEditable: !event.locked && type !== 'floating',
         interactive: true,
@@ -460,6 +502,11 @@ const Calendar = ({ theme, onThemeChange }) => {
     const calendar = calendarRef.current?.getApi();
     calendar?.gotoDate(value);
     if (value.includes('T')) calendar?.scrollToTime(`${value.slice(11, 16)}:00`);
+  };
+
+  const dismissIntro = () => {
+    localStorage.setItem('tempora-intro-dismissed', '1');
+    setGettingStarted(false);
   };
 
   // ===== Render Form Based on Active Type =====
@@ -549,8 +596,8 @@ const Calendar = ({ theme, onThemeChange }) => {
         />
       )}
 
-      {/* Settings Modal */}
-      <SettingsModal
+      <Suspense fallback={<p className="calendar-status" role="status">Opening…</p>}>
+      {showSettings && <SettingsModal
         isOpen={showSettings}
         preferences={preferences}
         theme={theme}
@@ -559,12 +606,15 @@ const Calendar = ({ theme, onThemeChange }) => {
         onSave={handleSavePreferences}
         busy={preferencesLoading}
         onClose={() => { discardChanges(); setShowSettings(false); }}
-      />
+      />}
       {showBackup && <BackupDialog onClose={() => setShowBackup(false)} />}
+      {showCalendarFiles && <CalendarFilesDialog initialStart={visibleDays.start} initialEnd={visibleDays.end}
+        onClose={() => setShowCalendarFiles(false)} onImport={fetchEvents} />}
 
       {/* Event Search */}
       {showSearch && (
         <EventSearch
+          onSelectTask={id => { setShowSearch(false); setEditingTaskId(id); }}
           onSelectEvent={event => {
             locate(event.start);
             setShowSearch(false);
@@ -574,6 +624,18 @@ const Calendar = ({ theme, onThemeChange }) => {
           }}
         />
       )}
+      {guideOpen && <GuideModal isOpen={guideOpen} onClose={() => setGuideOpen(false)} />}
+      {showTemplates && (
+        <TemplateLibrary
+          isOpen={showTemplates}
+          onClose={() => setShowTemplates(false)}
+          onSelectTemplate={templateData => {
+            setShowTemplates(false);
+            openFixed(templateData);
+          }}
+        />
+      )}
+      </Suspense>
 
       {/* Analytics Dashboard */}
       {statistics && (
@@ -625,11 +687,7 @@ const Calendar = ({ theme, onThemeChange }) => {
         <div className="header-actions">
           <button type="button" className="quiet-button header-tasks" aria-expanded={pane === 'tasks'} onClick={toggleTasks}>Tasks</button>
           <div className="view-switch" role="group" aria-label="Calendar view">
-            {[
-              ['timeGridDay', 'Day'],
-              ['timeGridWeek', 'Week'],
-              ['dayGridMonth', 'Month'],
-            ].map(([view, label]) => (
+            {calendarViews.map(([view, label]) => (
               <button
                 key={view}
                 type="button"
@@ -640,6 +698,11 @@ const Calendar = ({ theme, onThemeChange }) => {
               </button>
             ))}
           </div>
+          <select aria-label="Calendar view" className="mobile-view-switch" value={currentView}
+            onChange={event => changeCalendarView(event.target.value)}>
+            {currentView === 'listWeek' && <option value="listWeek">Week agenda</option>}
+            {calendarViews.map(([view, label]) => <option key={view} value={view}>{label}</option>)}
+          </select>
 
           <button type="button" className="primary-button plan-button" aria-expanded={pane === 'plan'}
             onClick={() => pane === 'plan' ? dismissPane() : showPlan()}>
@@ -682,6 +745,7 @@ const Calendar = ({ theme, onThemeChange }) => {
               <div className="menu-divider" />
               <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
               <button type="button" onClick={runMoreAction(() => setShowBackup(true))}>Backup and restore</button>
+              <button type="button" onClick={runMoreAction(() => setShowCalendarFiles(true))}>Calendar files</button>
               <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
               <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Weekly statistics</button>
               <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Keyboard shortcuts</button>
@@ -695,7 +759,7 @@ const Calendar = ({ theme, onThemeChange }) => {
           <nav className="primary-nav">
             <button type="button" className="is-active" aria-current="page" onClick={() => {
               dismissPane();
-              calendarRef.current?.getApi().changeView('timeGridWeek');
+              calendarRef.current?.getApi().changeView(initialView);
             }}><Icon name="calendar" /> Calendar</button>
             <button type="button" onClick={toggleTasks} aria-expanded={pane === 'tasks'}><Icon name="tasks" /> Tasks</button>
             <button type="button" onClick={() => fetchStatistics(0)}><Icon name="statistics" /> Statistics</button>
@@ -731,15 +795,27 @@ const Calendar = ({ theme, onThemeChange }) => {
             </div>
           )}
 
+          {gettingStarted && preferences && !events.length && !eventsLoading && !eventsError && <section className="agenda-bar intro" aria-label="Getting started">
+            <p>Add events at fixed times. Capture flexible tasks, then preview and apply a plan.</p>
+            <div className="agenda-actions">
+              <button type="button" className="quiet-button" onClick={() => setShowSettings(true)}>Set availability</button>
+              <button type="button" className="quiet-button" onClick={() => showTasks()}>Capture a task</button>
+              <button type="button" className="quiet-button" onClick={dismissIntro}>Dismiss</button>
+            </div>
+          </section>}
+          {currentView.startsWith('list') &&
+            <AgendaBar date={visibleDays.date} preferences={preferences} events={modifiedEvents} onDate={changeCalendarView}
+              onTasks={showTasks} onEdit={event => event.task_id ? setEditingTaskId(event.task_id) : void loadEventForEdit(event.id)} />}
           <div className="calendar-canvas">
             <FullCalendar
               ref={calendarRef}
-              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin, monarchTheme]}
+              plugins={[dayGridPlugin, timeGridPlugin, listPlugin, interactionPlugin, monarchTheme]}
               className="tempora-calendar"
               colorScheme={theme}
               initialView={initialView}
+              views={additionalViews}
               firstDay={1}
-              allDaySlot={false}
+              allDaySlot={modifiedEvents.some(event => event.allDay)}
               headerToolbar={false}
               scrollTime="07:00:00"
               slotDuration="00:30:00"
@@ -752,28 +828,33 @@ const Calendar = ({ theme, onThemeChange }) => {
               datesSet={handleViewChange}
               eventClass={({ isShort }) => isShort ? 'event-short' : ''}
               eventAfterClass="tempora-event-resize"
+              noEventsContent={eventsLoading ? 'Loading calendar…' : 'Nothing scheduled in this period.'}
               eventContent={({ event, timeText }) => {
-                const { isProposal, locked, reason, moved, type } = event.extendedProps;
+                const { isProposal, locked, reason, moved, type, work_outcome } = event.extendedProps;
                 const title = [event.title, isProposal ? reason : null, locked ? 'Locked' : null]
                   .filter(Boolean).join(' · ');
                 return (
                   <div className={`event-copy${isProposal ? ' is-proposal' : ''}`} title={title}>
                     {isProposal && <span className="event-kind">{moved ? 'Moved' : 'Proposed'}</span>}
-                    <span className="event-clock">{timeText}</span>
+                    {timeText && <span className="event-clock">{timeText}</span>}
                     <strong className="event-name">
                       {type === 'floating' && <span className="event-glyph" title="Task"><Icon name="task" /></span>}
                       {type?.startsWith('recurring') && <span className="event-glyph" title="Repeating event"><Icon name="repeat" /></span>}
                       {event.title}
                     </strong>
+                    {currentView.startsWith('list') && type === 'floating' && !isProposal && <span className="event-kind">
+                      {work_outcome === 'completed' ? 'Work reported' : work_outcome === 'missed' ? 'Missed'
+                        : event.end < new Date() ? 'Outcome unknown' : 'Work block'}
+                    </span>}
                     {locked && <span className="event-lock" title="Locked"><Icon name="lock" /></span>}
                   </div>
                 );
               }}
               editable={true}
-              selectable={currentView !== 'dayGridMonth'}
+              selectable={currentView.startsWith('timeGrid')}
               select={({ startStr, endStr, view }) => {
                 view.calendar.unselect();
-                openForm(EVENT_TYPES.FIXED, { start: startStr.slice(0, 16), end: endStr.slice(0, 16) });
+                if (startStr.includes('T')) openForm(EVENT_TYPES.FIXED, { start: startStr.slice(0, 16), end: endStr.slice(0, 16) });
               }}
               height="100%"
               eventClick={handleEventClick}
@@ -789,31 +870,13 @@ const Calendar = ({ theme, onThemeChange }) => {
         </main>
 
         {pane && <button type="button" className="task-lane-scrim" onClick={dismissPane} aria-label="Dismiss side panel" />}
-        <PlanningPanel events={events} pane={pane} onClose={dismissPane} onTasks={showTasks}
+        <PlanningPanel events={events} pane={pane} scope={taskScope} onScope={setTaskScope} onClose={dismissPane} onTasks={showTasks}
           recoveryIds={recoveryIds} onRecover={showRecovery}
           onRefresh={fetchEvents} proposal={proposal} preview={planPreview}
           onPreviewChange={setPlan} onSelectPlan={selectPlan}
           editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}
           onUndo={handleUndo} canUndo={canUndo && !isUndoing} />
       </div>
-
-      {/* User Guide Modal */}
-      <GuideModal 
-        isOpen={guideOpen}
-        onClose={() => setGuideOpen(false)}
-      />
-
-      {/* Template Library */}
-      {showTemplates && (
-        <TemplateLibrary
-          isOpen={showTemplates}
-          onClose={() => setShowTemplates(false)}
-          onSelectTemplate={(templateData) => {
-            setShowTemplates(false);
-            openFixed(templateData);
-          }}
-        />
-      )}
 
     </div>
   );

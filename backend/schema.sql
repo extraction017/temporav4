@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS events (
         CHECK(work_outcome IN ('planned', 'completed', 'missed')),
     work_actual_minutes INTEGER CHECK(work_actual_minutes IS NULL OR
         (work_actual_minutes > 0 AND work_outcome = 'completed')),
+    all_day INTEGER NOT NULL DEFAULT 0 CHECK(all_day IN (0, 1)),
+    import_key TEXT,
     
     -- Extra information field
     notes TEXT,                 -- Optional notes/extra info (max 200 chars enforced in app)
@@ -50,6 +52,8 @@ CREATE INDEX IF NOT EXISTS idx_time_range ON events(start_time, end_time);
 CREATE INDEX IF NOT EXISTS idx_type ON events(type);
 CREATE INDEX IF NOT EXISTS idx_events_series_id ON events(series_id)
     WHERE series_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_import_key ON events(import_key)
+    WHERE import_key IS NOT NULL;
 
 -- Search indexes for event search functionality
 CREATE INDEX IF NOT EXISTS idx_title ON events(title);

@@ -7,6 +7,12 @@ import { HTTP_STATUS, EVENT_COLORS, SCHEDULE_TIME_ZONE } from './constants';
  * @returns {string} - User-friendly error message
  */
 export const handleAPIError = (error, operation = 'operation') => {
+  if (error.code === 'ECONNABORTED') {
+    return 'The request timed out. Check the calendar before trying again.';
+  }
+  if (!error.response) {
+    return 'Tempora could not reach the local server. Start it, then retry.';
+  }
   if (error.response?.status === HTTP_STATUS.CONFLICT) {
     return error.response.data?.error || 'The calendar changed. Refresh and try again.';
   }
@@ -16,7 +22,7 @@ export const handleAPIError = (error, operation = 'operation') => {
   if (error.response?.status === HTTP_STATUS.BAD_REQUEST) {
     return error.response?.data?.error || 'Invalid request. Please check your input.';
   }
-  return `Failed to ${operation}. Please check the console for details.`;
+  return `Could not ${operation}. Try again.`;
 };
 
 /**

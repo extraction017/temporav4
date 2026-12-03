@@ -316,6 +316,9 @@ def restore_task_operation(conn, changes, fact_ids):
 
 
 def _restore_row(conn, table, row):
+    allowed = {column["name"] for column in conn.execute(f"PRAGMA table_info({table})")}
+    if "id" not in row or not row.keys() <= allowed:
+        raise ValueError("The previous record has unsupported fields")
     columns = ", ".join(row)
     placeholders = ", ".join("?" for _ in row)
     assignments = ", ".join(f"{key} = excluded.{key}" for key in row if key != "id")

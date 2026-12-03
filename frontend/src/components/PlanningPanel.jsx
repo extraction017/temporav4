@@ -34,6 +34,12 @@ const minutesLabel = minutes => minutes < 60 ? `${minutes} min` :
 const api = (path, method, data, signal) =>
   axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
 const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
+const emptyCapture = { title: '', duration: '', deadline: '', priority: 'medium', project_id: '' };
+const taskScopes = [
+  ['all', 'All tasks'], ['attention', 'Needs attention'], ['overdue', 'Overdue'],
+  ['unresolved', 'Unresolved'], ['blocked', 'Blocked'], ['completed', 'Completed'],
+  ['cancelled', 'Cancelled'],
+];
 
 function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock }) {
   const [report, setReport] = useState(null);
@@ -301,12 +307,14 @@ function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, o
   );
 }
 
-function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
+function TaskRow({ task, busy, onEdit, onAction, onLocate, selected, onSelect }) {
   const completed = task.status === 'completed';
+  const cancelled = task.status === 'cancelled';
   const active = task.allocations.filter(block => block.active);
   const upcoming = active[0];
   const locked = active.some(block => block.locked);
   const now = getCurrentDateTime();
+  const unconfirmed = task.allocations.some(block => wallInput(block.end) <= now && block.outcome === 'planned');
   const upcomingLock = active.some(block => block.locked && wallInput(block.start) > now);
   const closeMenu = action => event => {
     const menu = event.currentTarget.closest('details');
@@ -316,25 +324,31 @@ function TaskRow({ task, busy, onEdit, onAction, onLocate }) {
   };
   return (
     <li className={`task-row category-${task.category.toLowerCase()}`}>
-      <button type="button" className="task-check"
+      {onSelect ? <input type="checkbox" className="task-select" aria-label={`Select ${task.title}`}
+        disabled={task.status !== 'open' || task.expired} checked={selected} onChange={() => onSelect(task.id)} />
+      : <button type="button" className="task-check"
         aria-label={`${completed ? 'Reopen' : 'Complete'} ${task.title}`}
         title={upcomingLock ? 'Unlock upcoming work blocks before completing' : undefined}
-        disabled={busy || upcomingLock} onClick={() => onAction(completed ? 'reopen' : 'complete', task)}>
+        disabled={busy || upcomingLock || cancelled} onClick={() => onAction(completed ? 'reopen' : 'complete', task)}>
         {completed ? '✓' : ''}
-      </button>
+      </button>}
       <div className="task-row-content">
         <button type="button" className="task-title" onClick={() => onEdit(task.id)}>{task.title}</button>
         <span className="task-meta">
           {upcoming ? (active.length > 1 ? `${active.length} work blocks` : formatTime(upcoming.start))
             : task.effective_deadline && !completed ? `Due ${formatTime(task.effective_deadline)}` : minutesLabel(task.duration)}
           {locked && ' · Locked'}
+          {task.priority === 'high' && ' · High priority'}
+          {cancelled && ' · Cancelled'}
+          {upcoming && task.effective_deadline && ` · Due ${formatTime(task.effective_deadline)}`}
           {upcoming && task.unallocated_minutes > 0 && ` · ${minutesLabel(task.unallocated_minutes)} to place`}
         </span>
         {task.dependency_issue && <span className="task-meta">{task.dependency_issue}</span>}
         {task.allocation_issue && <span className="task-meta">{task.allocation_issue}</span>}
+        {unconfirmed && <span className="task-meta">Past work awaiting a report</span>}
       </div>
       {(task.effective_deadline || upcoming) && !completed && <span className="task-duration">{minutesLabel(task.remaining_minutes)}</span>}
-      {!completed && <details className="action-menu row-actions" name="workspace-actions">
+      {!completed && !cancelled && <details className="action-menu row-actions" name="workspace-actions">
         <summary aria-label={`Actions for ${task.title}`}>···</summary>
         <div className="menu-popover">
           <button type="button" onClick={closeMenu(() => onEdit(task.id))}>Edit task</button>
@@ -499,7 +513,7 @@ function PlanOptions({ proposal, preview, onSelect, busy }) {
 }
 
 export default function PlanningPanel({
-  events, pane, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
+  events, pane, scope, onScope, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
   editingId, onEdit, onLocate, onUndo, canUndo, recoveryIds, onRecover,
 }) {
   const [tasks, setTasks] = useState([]);
@@ -511,7 +525,10 @@ export default function PlanningPanel({
   const [taskError, setTaskError] = useState('');
   const [taskRetry, setTaskRetry] = useState(0);
   const [taskLoading, setTaskLoading] = useState(true);
-  const [title, setTitle] = useState('');
+  const [capture, setCapture] = useState(emptyCapture);
+  const [filters, setFilters] = useState({ query: '', project: '', category: '', priority: '', sort: '' });
+  const [horizon, setHorizon] = useState(14);
+  const [selection, setSelection] = useState(null);
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [planError, setPlanError] = useState('');
@@ -528,6 +545,42 @@ export default function PlanningPanel({
     (task.dependency_issue && task.scheduled) ||
     (task.unallocated_minutes > 0 && task.allocations.some(block => !block.active)));
   const changes = (preview?.moves.length || 0) + (preview?.new_allocations.length || 0);
+  const now = getCurrentDateTime();
+  const dueSoon = new Date(Date.parse(`${now}:00Z`) + 48 * 60 * 60 * 1000).toISOString().slice(0, 16);
+  const matchesScope = task => {
+    const active = task.status === 'open' && !task.expired;
+    const deadline = wallInput(task.effective_deadline);
+    const pending = active && task.unallocated_minutes > 0;
+    if (scope === 'attention') {
+      return task.allocations.some(block => wallInput(block.end) <= now && block.outcome === 'planned')
+        || (active && (task.allocation_issue || task.dependency_issue || (pending && deadline && deadline <= dueSoon)));
+    }
+    if (scope === 'overdue') return active && deadline && deadline < now;
+    if (scope === 'unresolved') return pending || (active && Boolean(task.allocation_issue));
+    if (scope === 'blocked') return active && Boolean(task.dependency_issue);
+    return scope === 'all' || scope === task.status;
+  };
+  const filtering = scope !== 'all' || Object.values(filters).some(Boolean);
+  const matches = filtering ? tasks.filter(task =>
+    matchesScope(task)
+    && task.title.toLocaleLowerCase().includes(filters.query.trim().toLocaleLowerCase())
+    && (!filters.project || String(task.project_id) === filters.project)
+    && (!filters.category || task.category === filters.category)
+    && (!filters.priority || task.priority === filters.priority),
+  ) : [];
+  if (filters.sort === 'deadline' || scope === 'attention' || scope === 'overdue') {
+    matches.sort((a, b) => (wallInput(a.effective_deadline) || '~').localeCompare(wallInput(b.effective_deadline) || '~'));
+  } else if (filters.sort === 'remaining') {
+    matches.sort((a, b) => b.remaining_minutes - a.remaining_minutes);
+  } else if (filters.sort === 'schedule') {
+    matches.sort((a, b) => Number(a.scheduled) - Number(b.scheduled) || b.unallocated_minutes - a.unallocated_minutes);
+  }
+  const durationShortcut = !capture.duration && /^(.+?)\s+([1-9]\d{0,3})m$/i.exec(capture.title.trim());
+  const captureField = event => setCapture(current => ({ ...current, [event.target.name]: event.target.value }));
+  const filterField = event => setFilters(current => ({ ...current, [event.target.name]: event.target.value }));
+  const toggleSelection = id => setSelection(current => current.includes(id)
+    ? current.filter(value => value !== id) : [...current, id]);
+  const selectedOpen = selection?.filter(id => tasks.some(task => task.id === id && task.status === 'open' && !task.expired));
 
   useEffect(() => {
     basis.current = events;
@@ -576,11 +629,16 @@ export default function PlanningPanel({
   };
   const add = async event => {
     event.preventDefault();
-    if (busy || !title.trim()) return;
+    if (busy || !capture.title.trim()) return;
     try {
-      await mutate('/tasks', 'post', { title: title.trim(), duration: 60, category: 'Work' });
-      setTitle('');
-      toast.success('Added to inbox');
+      await mutate('/tasks', 'post', {
+        ...newTask, title: capture.title.trim(), duration: Number(capture.duration || newTask.duration),
+        priority: capture.priority, deadline: capture.deadline || null, project_id: Number(capture.project_id) || null,
+      });
+      setCapture(emptyCapture);
+      setFilters({ query: '', project: '', category: '', priority: '', sort: '' });
+      onScope('all');
+      toast.success('Added to inbox', { id: 'task-feedback' });
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not add task.');
     }
@@ -597,7 +655,7 @@ export default function PlanningPanel({
       toast.success({
         complete: 'Task completed', reopen: 'Task reopened', unschedule: 'Time block removed',
         lock: block?.locked ? 'Time block unlocked' : 'Time block locked',
-      }[kind]);
+      }[kind], { id: 'task-feedback' });
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not update task.');
     }
@@ -612,7 +670,7 @@ export default function PlanningPanel({
     setPlanError('');
     onPreviewChange(null);
     try {
-      const request = recoveryIds ? { horizon_days: 14, task_ids: recoveryIds } : { horizon_days: 14 };
+      const request = recoveryIds ? { horizon_days: horizon, task_ids: recoveryIds } : { horizon_days: horizon };
       const result = await api('/planning/preview', 'post', request, controller.signal);
       if (!controller.signal.aborted && basis.current === snapshot && currentPane.current === 'plan') {
         onPreviewChange({ events: snapshot, result });
@@ -633,7 +691,7 @@ export default function PlanningPanel({
         plan_id: preview.plan_id, moves: preview.moves, new_allocations: preview.new_allocations,
       });
       onTasks();
-      toast.success(`Applied ${result.applied} change${result.applied === 1 ? '' : 's'}`);
+      toast.success(`Applied ${result.applied} change${result.applied === 1 ? '' : 's'}`, { id: 'task-feedback' });
     } catch (error) {
       setPlanError(error.response?.data?.error || 'Could not apply the plan.');
       if (error.response?.status === 409) onPreviewChange(null);
@@ -651,7 +709,8 @@ export default function PlanningPanel({
     }
   };
   const renderRows = items => <ul className="task-rows">{items.map(task =>
-    <TaskRow key={task.id} task={task} busy={busy} onEdit={onEdit} onAction={action} onLocate={onLocate} />,
+    <TaskRow key={task.id} task={task} busy={busy} onEdit={onEdit} onAction={action} onLocate={onLocate}
+      selected={selection?.includes(task.id) || false} onSelect={selection && toggleSelection} />,
   )}</ul>;
 
   const closeDetails = () => onEdit(null);
@@ -662,17 +721,64 @@ export default function PlanningPanel({
         <div><h2>{pane === 'plan' ? 'Planning review' : 'Tasks'}</h2>
           <span>{pane === 'plan'
             ? recoveryIds?.length > 1 ? `Recover ${recoveryIds.length} tasks`
-              : tasks.find(task => task.id === recoveryIds?.[0])?.title || 'Next 14 days'
+              : tasks.find(task => task.id === recoveryIds?.[0])?.title || 'Preview changes before applying'
             : `${inbox.length + scheduled.length} open`}</span></div>
         <button type="button" className="quiet-button square-button" onClick={onClose} aria-label="Close side panel">×</button>
       </header>
       {pane === 'tasks' ? <>
-        <form className="quick-capture" onSubmit={add}>
-          <input aria-label="New task" placeholder="Add a task…" value={title} onChange={event => setTitle(event.target.value)} />
-          <button type="submit" className="quiet-button square-button" disabled={busy || !title.trim()} aria-label="Add task">+</button>
+        <form className="capture-form" onSubmit={add}>
+          <div className="quick-capture">
+            <input aria-label="New task" name="title" placeholder="Add a task…" value={capture.title}
+              onChange={captureField} maxLength={200} readOnly={busy} />
+            <button type="submit" className="quiet-button square-button" disabled={busy || !capture.title.trim()} aria-label="Add task">+</button>
+          </div>
+          {durationShortcut && <button type="button" className="quiet-button duration-shortcut" disabled={busy}
+            onClick={() => setCapture({ ...capture, title: durationShortcut[1], duration: durationShortcut[2] })}>
+            Set duration to {durationShortcut[2]} min
+          </button>}
+          <details className="capture-options">
+            <summary>{capture.duration ? `Task options · ${capture.duration} min` : 'Task options'}</summary>
+            <fieldset disabled={busy} className="work-form-grid">
+              <FormField label="Duration in minutes" type="number" min={1} placeholder="60" name="duration" value={capture.duration} onChange={captureField} />
+              <FormField label="Deadline" type="datetime-local" name="deadline" value={capture.deadline} onChange={captureField} />
+              <FormField label="Priority" type="select" name="priority" value={capture.priority} options={PRIORITY_OPTIONS} onChange={captureField} />
+              {projects.length > 0 && <FormField label="Project" type="select" name="project_id" value={capture.project_id}
+                options={[{ value: '', label: 'No project' }, ...projects.map(project => ({ value: project.id, label: project.title }))]}
+                onChange={captureField} />}
+            </fieldset>
+          </details>
         </form>
         <div className="lane-scroll" aria-busy={taskLoading}>
           {taskError && <p className="work-error" role="alert">{taskError} <button type="button" onClick={() => setTaskRetry(value => value + 1)}>Retry</button></p>}
+          <div className="task-filters">
+            <input aria-label="Find tasks" type="search" placeholder="Find tasks" name="query" value={filters.query} onChange={filterField} />
+            <select aria-label="Task status" value={scope} onChange={event => onScope(event.target.value)}>
+              {taskScopes.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+            <details>
+              <summary>Filters and sort</summary>
+              <div className="work-form-grid">
+                <FormField label="Project filter" type="select" name="project" value={filters.project} onChange={filterField}
+                  options={[{ value: '', label: 'All projects' }, ...projects.map(project => ({ value: project.id, label: project.title }))]} />
+                <FormField label="Category filter" type="select" name="category" value={filters.category} onChange={filterField}
+                  options={[{ value: '', label: 'All categories' }, ...CATEGORY_OPTIONS]} />
+                <FormField label="Priority filter" type="select" name="priority" value={filters.priority} onChange={filterField}
+                  options={[{ value: '', label: 'All priorities' }, ...PRIORITY_OPTIONS]} />
+                <FormField label="Sort tasks" type="select" name="sort" value={filters.sort} onChange={filterField}
+                  options={[{ value: '', label: 'Default' }, { value: 'deadline', label: 'Deadline' },
+                    { value: 'remaining', label: 'Remaining effort' }, { value: 'schedule', label: 'Scheduling status' }]} />
+              </div>
+            </details>
+          </div>
+          <div className="task-selection">
+            <button type="button" className="quiet-button" aria-pressed={Boolean(selection)}
+              onClick={() => setSelection(selection ? null : [])}>{selection ? 'Stop selecting' : 'Select tasks'}</button>
+            {selection && <button type="button" className="primary-button" disabled={!selectedOpen.length}
+              onClick={() => { onRecover(selectedOpen); setSelection(null); }}>Plan selected ({selectedOpen.length})</button>}
+          </div>
+          {filtering ? <section className="task-group" aria-label="Task results">
+            {matches.length ? renderRows(matches) : <p className="lane-empty">{taskLoading ? 'Loading tasks…' : 'No matching tasks.'}</p>}
+          </section> : <>
           {interrupted.length > 1 && <button type="button" className="quiet-button" onClick={() => onRecover(interrupted.map(task => task.id))}>
             Review disrupted work
           </button>}
@@ -688,10 +794,16 @@ export default function PlanningPanel({
           <Projects projects={projects} tasks={tasks} onEditProject={setEditingProject} onEditTask={onEdit} error={projectError} />
           <TaskRecurrences rules={recurrences} tasks={tasks} onEditTask={onEdit} busy={busy} error={recurrenceError}
             onSave={(id, data) => mutate(id ? `/task-recurrences/${id}` : '/task-recurrences', id ? 'put' : 'post', data)} />
+          </>}
         </div>
         {canUndo && <footer className="lane-footer"><button className="quiet-button" type="button" onClick={onUndo}>↶ Undo last change</button></footer>}
       </> : <>
         <div className="lane-scroll plan-scroll" aria-busy={generating}>
+          <fieldset className="planning-window" disabled={generating || busy}>
+            <FormField label="Planning window" type="select" value={horizon}
+              options={[1, 7, 14, 30].map(days => ({ value: days, label: days === 1 ? 'Next day' : `Next ${days} days` }))}
+              onChange={event => { setHorizon(Number(event.target.value)); onPreviewChange(null); }} />
+          </fieldset>
           {planError && <p className="work-error" role="alert">{planError}</p>}
           {generating && <p className="lane-empty" role="status">Finding time for your tasks…</p>}
           {!preview && !generating && <p className="lane-empty">Generate a proposal to see where your tasks could fit.</p>}

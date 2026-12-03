@@ -2,6 +2,7 @@ import pytest
 
 from app import app
 from backup import BACKUP_LIMIT
+from database import db
 
 
 @pytest.mark.parametrize("headers,status", [
@@ -37,3 +38,27 @@ def test_invalid_payloads_are_rejected_before_task_mutation():
     assert client.post("/tasks", data=b" " * (256 * 1024 + 1), content_type="application/json").status_code == 413
     assert client.post("/backup/validate", data=b" " * (BACKUP_LIMIT + 1), content_type="application/json").status_code == 413
     assert not client.get("/tasks").json
+
+
+def test_legacy_analysis_routes_reject_invalid_or_excessive_inputs():
+    client = app.test_client()
+    assert client.get("/health-score?week_offset=invalid").status_code == 400
+    assert client.post("/score-impact", json={"event": []}).status_code == 400
+    assert client.post("/scores/backfill", json={"days_back": "60"}).status_code == 400
+    assert client.post("/insights/refresh", json={"days_back": 366}).status_code == 400
+
+
+def test_reading_legacy_goal_progress_does_not_mutate_state():
+    client = app.test_client()
+    result = client.post("/goals", json={
+        "type": "health", "target_value": 50, "title": "Saved goal", "target_date": "2099-01-03",
+    })
+    assert result.status_code == 201
+    with db.get_connection() as conn:
+        conn.execute("INSERT INTO score_history (date, health_score, productivity_score) VALUES ('2099-01-01', 80, 20)")
+    path = f'/goals/{result.json["goal"]["id"]}/progress'
+    assert client.get(path).json["progress"]["current_value"] == 80
+    assert client.get("/goals").json["goals"][0]["current_value"] == 0
+    assert client.post(path, headers={"Origin": "https://unexpected.invalid"}).status_code == 403
+    assert client.post(path).status_code == 200
+    assert not client.get("/goals").json["goals"]

@@ -11,11 +11,12 @@ from graphlib import TopologicalSorter
 import os
 
 from database import SCHEMA_FILE, SCHEMA_VERSION, db
+from personalization import PERIODS
 from scheduling.availability import normalize_availability
 from task_dependencies import read_dependencies
 from task_recurrences import normalize_recurrence
 from utils.datetime_utils import allocation_endpoint, parse_time_string, schedule_now
-from utils.scheduling_validation import validate_metadata, validate_optional_timestamp, validate_preferred_time
+from utils.scheduling_validation import CATEGORIES, validate_metadata, validate_optional_timestamp, validate_preferred_time
 
 
 BACKUP_LIMIT = 16 * 1024 * 1024
@@ -24,7 +25,7 @@ FORMAT = "tempora-backup"
 TABLES = (
     "projects", "task_recurrences", "tasks", "events", "task_dependencies",
     "scheduling_preferences", "personalization", "event_templates",
-    "task_history", "event_history", "score_history", "goals",
+    "task_history", "score_history", "goals",
 )
 
 
@@ -80,7 +81,9 @@ def create_backup():
     with db.get_connection() as conn:
         # A read transaction pins one SQLite snapshot across all exported tables, including in WAL mode.
         conn.execute("BEGIN")
-        return _backup_from(conn)
+        raw = _backup_from(conn)
+    validate_backup(raw)
+    return raw
 
 
 def _load_rows(conn, contents):
@@ -98,6 +101,7 @@ def _load_rows(conn, contents):
 
     conn.execute("PRAGMA defer_foreign_keys = ON")
     conn.execute("DELETE FROM planning_previews")
+    conn.execute("DELETE FROM event_history")
     for table in reversed(TABLES):
         conn.execute(f"DELETE FROM {table}")
     for table in TABLES:
@@ -114,8 +118,6 @@ def _load_rows(conn, contents):
         names = ", ".join(columns)
         values = ", ".join("?" for _ in columns)
         conn.executemany(f"INSERT INTO {table} ({names}) VALUES ({values})", rows)
-        if conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] != len(rows):
-            raise InvalidBackup("Backup contains more history entries than the calendar can retain")
     for name in serial_tables:
         current = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = ?", (name,)).fetchone()
         high_water = max(current[0] if current else 0, sequences.get(name, 0))
@@ -152,13 +154,29 @@ def _verify_rows(conn):
         if (event["id"] <= 0 or start.astimezone(timezone.utc) >= end.astimezone(timezone.utc)
                 or (event["type"] == "floating") != (event["task_id"] is not None)):
             raise InvalidBackup("Backup contains invalid calendar allocations")
-    for table in ("task_history", "event_history"):
-        for row in conn.execute(f"SELECT snapshot FROM {table}"):
-            if not isinstance(json.loads(row["snapshot"]), dict):
-                raise InvalidBackup("Backup contains invalid history records")
-    for row in conn.execute("SELECT operation_details FROM event_history WHERE operation_details IS NOT NULL"):
-        if not isinstance(json.loads(row[0]), dict):
-            raise InvalidBackup("Backup contains invalid undo records")
+        if event["all_day"] and (event["type"] != "event" or start.time() != datetime.min.time()
+                                 or end.time() != datetime.min.time()):
+            raise InvalidBackup("Backup contains an invalid all-day event")
+    for row in conn.execute("SELECT snapshot FROM task_history"):
+        snapshot = json.loads(row["snapshot"])
+        if not isinstance(snapshot, dict):
+            raise InvalidBackup("Backup contains invalid task history")
+        for field in ("effort_learning_at", "block_learning_at"):
+            if field in snapshot and (snapshot.get("category") not in CATEGORIES
+                                      or not datetime.fromisoformat(snapshot[field]).tzinfo):
+                raise InvalidBackup("Backup contains an invalid effort observation")
+        if "time_choice" in snapshot:
+            choice = snapshot["time_choice"]
+            if (not isinstance(choice, dict) or not datetime.fromisoformat(choice.get("at")).tzinfo
+                    or choice.get("category") not in CATEGORIES):
+                raise InvalidBackup("Backup contains an invalid time choice")
+            dimension = choice.get("dimension", "period")
+            values = [choice.get("chosen"), choice.get("other")]
+            if not (
+                dimension == "weekday" and all(type(value) is int and 0 <= value < 7 for value in values)
+                or dimension == "period" and all(isinstance(value, str) and value in PERIODS for value in values)
+            ):
+                raise InvalidBackup("Backup contains an invalid time choice")
 
 
 def validate_backup(raw):
@@ -184,7 +202,7 @@ def validate_backup(raw):
             _verify_rows(conn)
     except InvalidBackup:
         raise
-    except (sqlite3.Error, ValueError, TypeError, RecursionError, OverflowError, UnicodeError) as exc:
+    except (sqlite3.Error, ValueError, TypeError, RecursionError, OverflowError, UnicodeError, KeyError) as exc:
         raise InvalidBackup("The backup is damaged or contains invalid calendar data") from exc
     return contents, {
         "created_at": contents["created_at"], "schema_version": SCHEMA_VERSION,

@@ -1,11 +1,11 @@
-"""
+﻿"""
 Insights Routes
 Endpoints for personalized insights and recommendations
 """
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 from insights import generate_insights
-import traceback
+from routes.request_data import json_object
 
 insights_bp = Blueprint('insights', __name__)
 
@@ -38,12 +38,10 @@ def get_insights():
         
         return jsonify(insights), 200
         
-    except Exception as e:
-        print(f"Error generating insights: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to generate insights (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to generate insights",
-            "details": str(e)
+            "error": "Failed to generate insights"
         }), 500
 
 @insights_bp.route('/insights/refresh', methods=['POST'])
@@ -53,7 +51,9 @@ def refresh_insights():
     Useful after significant schedule changes.
     """
     try:
-        days_back = request.json.get('days_back', 30) if request.json else 30
+        days_back = json_object(optional=True).get('days_back', 30)
+        if type(days_back) is not int or not 1 <= days_back <= 365:
+            return jsonify({"error": "days_back must be an integer between 1 and 365"}), 400
         
         insights = generate_insights(days_back=days_back)
         
@@ -62,10 +62,8 @@ def refresh_insights():
             "insights": insights
         }), 200
         
-    except Exception as e:
-        print(f"Error refreshing insights: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to refresh insights (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to refresh insights",
-            "details": str(e)
+            "error": "Failed to refresh insights"
         }), 500

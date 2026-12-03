@@ -20,14 +20,7 @@ export const useKeyboardShortcuts = (shortcuts, enabled = true) => {
         e.target.tagName === 'SELECT' ||
         e.target.isContentEditable
       ) {
-        // Allow Escape, Ctrl+Enter, and Ctrl+Z even in inputs
-        if (
-          e.key !== 'Escape' && 
-          !(e.ctrlKey && e.key === 'Enter') &&
-          !(e.ctrlKey && e.key === 'z')
-        ) {
-          return;
-        }
+        if (e.key !== 'Escape') return;
       }
 
       const key = e.key.toLowerCase();

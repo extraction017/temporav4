@@ -1,9 +1,11 @@
-"""
+﻿"""
 Score History Routes
 Endpoints for historical score tracking and goal management
 """
 
-from flask import Blueprint, jsonify, request
+from datetime import date as calendar_date
+from flask import Blueprint, current_app, jsonify, request
+from routes.request_data import json_object
 from score_history import (
     record_daily_scores, 
     get_score_history, 
@@ -13,7 +15,6 @@ from score_history import (
     delete_goal as delete_goal_record,
     update_goal_progress
 )
-import traceback
 
 history_scores_bp = Blueprint('history_scores', __name__)
 
@@ -45,12 +46,10 @@ def get_scores_history():
             'days_requested': days_back
         }), 200
         
-    except Exception as e:
-        print(f"Error retrieving score history: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to retrieve score history (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to retrieve score history",
-            "details": str(e)
+            "error": "Failed to retrieve score history"
         }), 500
 
 @history_scores_bp.route('/scores/record', methods=['POST'])
@@ -66,8 +65,15 @@ def record_scores():
         JSON with recorded score data
     """
     try:
-        data = request.json or {}
+        data = json_object(optional=True)
         date = data.get('date')
+        if date is not None and (not isinstance(date, str) or len(date) != 10):
+            return jsonify({"error": "Choose a date in YYYY-MM-DD format"}), 400
+        if date:
+            try:
+                calendar_date.fromisoformat(date)
+            except ValueError:
+                return jsonify({"error": "Choose a valid date"}), 400
         
         result = record_daily_scores(date)
         
@@ -76,12 +82,10 @@ def record_scores():
             'data': result
         }), 200
         
-    except Exception as e:
-        print(f"Error recording scores: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to record scores (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to record scores",
-            "details": str(e)
+            "error": "Failed to record scores"
         }), 500
 
 @history_scores_bp.route('/scores/backfill', methods=['POST'])
@@ -97,11 +101,11 @@ def backfill_scores():
         JSON with backfill operation summary
     """
     try:
-        data = request.json or {}
+        data = json_object(optional=True)
         days_back = data.get('days_back', 30)
         
         # Validate parameter
-        if days_back < 1:
+        if type(days_back) is not int or days_back < 1:
             return jsonify({"error": "days_back must be at least 1"}), 400
         if days_back > 90:
             return jsonify({"error": "days_back cannot exceed 90 for safety"}), 400
@@ -113,12 +117,10 @@ def backfill_scores():
             'summary': result
         }), 200
         
-    except Exception as e:
-        print(f"Error backfilling scores: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to backfill scores (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to backfill scores",
-            "details": str(e)
+            "error": "Failed to backfill scores"
         }), 500
 
 @history_scores_bp.route('/goals', methods=['GET'])
@@ -142,12 +144,10 @@ def get_user_goals():
             'count': len(goals)
         }), 200
         
-    except Exception as e:
-        print(f"Error retrieving goals: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to retrieve goals (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to retrieve goals",
-            "details": str(e)
+            "error": "Failed to retrieve goals"
         }), 500
 
 @history_scores_bp.route('/goals', methods=['POST'])
@@ -166,7 +166,7 @@ def create_user_goal():
         JSON with created goal information
     """
     try:
-        data = request.json
+        data = json_object(optional=True)
         
         # Validate required fields
         required_fields = ['type', 'target_value', 'title', 'target_date']
@@ -180,8 +180,15 @@ def create_user_goal():
         
         # Validate target value
         target_value = data['target_value']
-        if not isinstance(target_value, int) or target_value < 0 or target_value > 100:
+        if type(target_value) is not int or target_value < 0 or target_value > 100:
             return jsonify({"error": "target_value must be an integer between 0 and 100"}), 400
+        if (not isinstance(data["title"], str) or not data["title"].strip() or len(data["title"]) > 200
+                or not isinstance(data.get("description", ""), str)):
+            return jsonify({"error": "Choose a title and an optional text description"}), 400
+        try:
+            calendar_date.fromisoformat(data["target_date"])
+        except (ValueError, TypeError):
+            return jsonify({"error": "Choose a valid target date"}), 400
         
         goal = create_goal(
             goal_type=data['type'],
@@ -196,15 +203,13 @@ def create_user_goal():
             'goal': goal
         }), 201
         
-    except Exception as e:
-        print(f"Error creating goal: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to create goal (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to create goal",
-            "details": str(e)
+            "error": "Failed to create goal"
         }), 500
 
-@history_scores_bp.route('/goals/<int:goal_id>/progress', methods=['GET'])
+@history_scores_bp.route('/goals/<int:goal_id>/progress', methods=['GET', 'POST'])
 def get_goal_progress(goal_id):
     """
     Update and get current progress for a specific goal.
@@ -213,21 +218,20 @@ def get_goal_progress(goal_id):
         JSON with updated goal progress
     """
     try:
-        progress = update_goal_progress(goal_id)
+        persist = request.method == 'POST'
+        progress = update_goal_progress(goal_id, persist=persist)
         
         return jsonify({
-            'message': 'Goal progress updated',
+            'message': 'Goal progress updated' if persist else 'Current goal progress',
             'progress': progress
         }), 200
         
     except ValueError as e:
         return jsonify({"error": str(e)}), 404
-    except Exception as e:
-        print(f"Error updating goal progress: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to update goal progress (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to update goal progress",
-            "details": str(e)
+            "error": "Failed to update goal progress"
         }), 500
 
 @history_scores_bp.route('/goals/<int:goal_id>', methods=['DELETE'])
@@ -247,10 +251,8 @@ def delete_goal(goal_id):
             'goal_id': goal_id
         }), 200
         
-    except Exception as e:
-        print(f"Error deleting goal: {e}")
-        traceback.print_exc()
+    except Exception as error:
+        current_app.logger.error("Failed to delete goal (%s)", type(error).__name__)
         return jsonify({
-            "error": "Failed to delete goal",
-            "details": str(e)
+            "error": "Failed to delete goal"
         }), 500

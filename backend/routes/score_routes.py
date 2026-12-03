@@ -1,4 +1,4 @@
-"""
+﻿"""
 Score Routes
 
 HTTP endpoints for health and productivity scoring:
@@ -7,13 +7,15 @@ HTTP endpoints for health and productivity scoring:
 - POST /score-impact - Predict score impact of adding/modifying an event
 """
 
-from flask import request, jsonify
+from flask import current_app, request, jsonify
 from datetime import datetime, timedelta
 from utils.datetime_utils import parse_datetime
 from database import db
 from health_score import HealthScoreCalculator
 from productivity_score import ProductivityScoreCalculator
 from score_predictor import predict_score_impact
+from routes.request_data import json_object
+from utils.scheduling_validation import validate_metadata
 
 
 def register_score_routes(app):
@@ -53,10 +55,12 @@ def register_score_routes(app):
             
             return jsonify(result), 200
             
-        except Exception as e:
+        except (ValueError, OverflowError):
+            return jsonify({"error": "Choose a valid week offset"}), 400
+        except Exception as error:
+            current_app.logger.error("Failed to calculate health score (%s)", type(error).__name__)
             return jsonify({
-                "error": "Failed to calculate health score",
-                "details": str(e)
+                "error": "Failed to calculate health score"
             }), 500
 
     @app.route("/productivity-score", methods=["GET"])
@@ -92,10 +96,12 @@ def register_score_routes(app):
             
             return jsonify(result), 200
             
-        except Exception as e:
+        except (ValueError, OverflowError):
+            return jsonify({"error": "Choose a valid week offset"}), 400
+        except Exception as error:
+            current_app.logger.error("Failed to calculate productivity score (%s)", type(error).__name__)
             return jsonify({
-                "error": "Failed to calculate productivity score",
-                "details": str(e)
+                "error": "Failed to calculate productivity score"
             }), 500
 
     @app.route("/score-impact", methods=["POST"])
@@ -127,12 +133,14 @@ def register_score_routes(app):
             }
         """
         try:
-            data = request.json
+            data = json_object(optional=True)
             
             if not data or 'event' not in data:
                 return jsonify({"error": "Missing 'event' in request body"}), 400
             
             new_event = data['event']
+            if not isinstance(new_event, dict):
+                return jsonify({"error": "event must be an object"}), 400
             exclude_id = data.get('exclude_id')
             
             # Validate required fields
@@ -140,11 +148,15 @@ def register_score_routes(app):
             for field in required_fields:
                 if field not in new_event:
                     return jsonify({"error": f"Missing required field: {field}"}), 400
+            validate_metadata(new_event)
             
             # Get week range around the event
             start_date = parse_datetime(new_event['start'])
             if start_date is None:
                 return jsonify({"error": "Invalid event start datetime"}), 400
+            end_date = parse_datetime(new_event["end"])
+            if end_date is None or end_date <= start_date:
+                return jsonify({"error": "Event end must be after its start"}), 400
             week_start = start_date - timedelta(days=start_date.weekday())
             week_end = week_start + timedelta(days=6)
             week_start = week_start.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -183,10 +195,10 @@ def register_score_routes(app):
                 "assessment": assessment
             }), 200
             
-        except Exception as e:
-            import traceback
-            traceback.print_exc()
+        except (ValueError, OverflowError):
+            return jsonify({"error": "Choose a valid event interval and metadata"}), 400
+        except Exception as error:
+            current_app.logger.error("Failed to predict score impact (%s)", type(error).__name__)
             return jsonify({
-                "error": "Failed to predict score impact",
-                "details": str(e)
+                "error": "Failed to predict score impact"
             }), 500

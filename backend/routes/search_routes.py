@@ -23,7 +23,6 @@ def search_events():
         JSON with filtered events list
     """
     try:
-        
         # Build query dynamically based on parameters
         query = (
             "SELECT e.* FROM events e LEFT JOIN tasks t ON e.task_id = t.id "
@@ -33,22 +32,23 @@ def search_events():
         
         # Text search in title and notes
         search_query = request.args.get('q', '').strip()
+        if len(search_query) > 200:
+            return jsonify({"error": "Search text must be 200 characters or less"}), 400
         if search_query:
-            query += " AND (COALESCE(t.title, e.title) LIKE ? OR COALESCE(t.notes, e.notes) LIKE ?)"
-            search_pattern = f"%{search_query}%"
-            params.extend([search_pattern, search_pattern])
+            query += " AND (instr(lower(COALESCE(t.title, e.title)), ?) OR instr(lower(COALESCE(t.notes, e.notes)), ?))"
+            params.extend([search_query.lower(), search_query.lower()])
         
         # Category filter
-        category = request.args.get('category', '').strip()
-        if category:
-            query += " AND COALESCE(t.category, e.category) = ?"
-            params.append(category)
+        categories = request.args.getlist('category')[:5]
+        if categories:
+            query += f" AND COALESCE(t.category, e.category) IN ({', '.join('?' for _ in categories)})"
+            params.extend(categories)
         
         # Priority filter
-        priority = request.args.get('priority', '').strip()
-        if priority:
-            query += " AND COALESCE(t.priority, e.priority) = ?"
-            params.append(priority)
+        priorities = request.args.getlist('priority')[:3]
+        if priorities:
+            query += f" AND COALESCE(t.priority, e.priority) IN ({', '.join('?' for _ in priorities)})"
+            params.extend(priorities)
         
         # Date range filters
         start_date = request.args.get('start_date', '').strip()
@@ -69,18 +69,24 @@ def search_events():
             query += " AND locked = 0"
         
         # Order by start time
-        query += " ORDER BY start_time ASC"
+        query += " ORDER BY start_time ASC LIMIT 201"
         
         # Execute query
         events = db.execute_query(query, params)
-        task_results = list_tasks()
+        if request.args.get("summary") == "1":
+            task_results = db.execute_query(
+                "SELECT id, title, notes, category, priority, status FROM tasks "
+                "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'completed' THEN 1 ELSE 2 END, deadline IS NULL, deadline, id"
+            )
+        else:
+            task_results = list_tasks()
         by_id = {task["id"]: task for task in task_results}
         for event in events:
             task = by_id.get(event.get("task_id"))
             if task:
-                for field in ("title", "notes", "priority", "category",
-                              "earliest_start", "deadline", "preferred_time"):
-                    event[field] = task[field]
+                for field in ("title", "notes", "priority", "category", "earliest_start", "deadline", "preferred_time"):
+                    if field in task:
+                        event[field] = task[field]
         if search_query:
             needle = search_query.lower()
             task_results = [
@@ -88,31 +94,26 @@ def search_events():
                 if needle in task["title"].lower()
                 or needle in (task["notes"] or "").lower()
             ]
-        if category:
-            task_results = [task for task in task_results if task["category"] == category]
-        if priority:
-            task_results = [task for task in task_results if task["priority"] == priority]
+        if categories:
+            task_results = [task for task in task_results if task["category"] in categories]
+        if priorities:
+            task_results = [task for task in task_results if task["priority"] in priorities]
         
         return jsonify({
             'success': True,
-            'events': events,
-            'tasks': task_results,
-            'count': len(events),
+            'events': events[:200],
+            'tasks': task_results[:200],
+            'count': min(200, len(events)),
+            'more_results': len(events) > 200 or len(task_results) > 200,
             'filters_applied': {
                 'search': search_query or None,
-                'category': category or None,
-                'priority': priority or None,
+                'category': categories[0] if categories else None,
+                'priority': priorities[0] if priorities else None,
                 'start_date': start_date or None,
                 'end_date': end_date or None,
                 'locked': locked or None
             }
         })
         
-    except Exception as e:
-        import traceback
-        print(f"[ERROR] Search failed: {str(e)}")
-        print(traceback.format_exc())
-        return jsonify({
-            'success': False,
-            'message': f'Search failed: {str(e)}'
-        }), 500
+    except ValueError:
+        return jsonify({"success": False, "error": "Search could not read calendar data."}), 500

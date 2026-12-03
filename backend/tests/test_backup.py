@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+import pytest
 
 import backup
 from app import app
@@ -58,6 +59,16 @@ def test_restore_preserves_authoritative_data_and_saves_current_calendar():
     assert create_task(client, "New task after restore") > after
     with db.get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM planning_previews").fetchone()[0] == 0
+
+
+def test_restore_disallows_undoing_mutations_from_a_different_calendar_state():
+    client = app.test_client()
+    task = create_task(client, "Keep archived task")
+    raw = download(client)
+    assert client.delete(f"/tasks/{task}").status_code == 200
+    assert restore(client, raw).status_code == 200
+    assert client.post("/undo").status_code == 404
+    assert client.get(f"/tasks/{task}").status_code == 200
 
 
 def test_invalid_backup_leaves_calendar_unchanged():
@@ -124,3 +135,21 @@ def test_version_zero_database_is_backed_up_before_upgrade():
     with db.get_connection() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert client.get(f"/tasks/{task}").json["title"] == "Alpha.5 task"
+
+
+def test_failed_schema_upgrade_leaves_original_version_and_data(monkeypatch):
+    task = create_task(app.test_client(), "Preserve the calendar")
+    with db.get_connection() as conn:
+        conn.execute("PRAGMA user_version = 0")
+
+    def fail_migration(conn):
+        conn.execute("DELETE FROM tasks")
+        raise RuntimeError("Simulated migration failure")
+
+    monkeypatch.setattr(db, "_migrate_legacy_floating_tasks", fail_migration)
+    with pytest.raises(RuntimeError, match="Simulated migration failure"):
+        db.init_db()
+    assert app.test_client().get(f"/tasks/{task}").status_code == 200
+    with db.get_connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert len(list(Path(db.db_path).parent.glob("tempora-before-migration-*"))) == 1

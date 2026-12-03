@@ -2,7 +2,7 @@
 
 const commands = [
   ['New event', 'F'], ['New repeating event', 'R'], ['New task', 'T'],
-  ['Plan', 'B'], ['Preferences', 'S'], ['Search', 'Ctrl / ⌘ K'], ['Undo', 'Ctrl / ⌘ Z'],
+  ['Plan', 'B'], ['Go to today', 'G'], ['Preferences', 'S'], ['Search', 'Ctrl / ⌘ K'], ['Undo', 'Ctrl / ⌘ Z'],
 ];
 
 export default function GuideModal({ isOpen, onClose }) {

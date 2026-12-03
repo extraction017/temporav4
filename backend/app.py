@@ -1,10 +1,12 @@
 from pathlib import Path
+from secrets import token_urlsafe
 
-from flask import Flask, request, send_from_directory
+from flask import Flask, g, request, send_from_directory
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 from werkzeug.exceptions import BadRequest, Forbidden, HTTPException, RequestEntityTooLarge, UnsupportedMediaType
 from flask_cors import CORS
 from backup import BACKUP_LIMIT
+from calendar_files import CALENDAR_FILE_LIMIT
 
 # Import route registration functions (each registers related endpoints)
 from routes.event_routes import register_event_routes
@@ -22,6 +24,7 @@ from routes.project_routes import projects_bp
 from routes.task_routes import tasks_bp
 from routes.task_recurrence_routes import task_recurrences_bp
 from routes.backup_routes import backup_bp
+from routes.calendar_file_routes import calendar_files_bp
 
 # Create Flask app
 app = Flask(__name__)
@@ -50,16 +53,25 @@ def enforce_local_request():
     origin = request.headers.get("Origin")
     if origin is not None and origin != own_origin and origin not in FRONTEND_ORIGINS:
         raise Forbidden("This browser origin is not allowed")
+    if len(request.query_string) > 4096:
+        raise BadRequest("Request query is too large")
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
     if origin is None and request.headers.get("Sec-Fetch-Site") == "cross-site":
         raise Forbidden("Cross-site requests are not allowed")
     is_backup = request.endpoint in {"backup.validate", "backup.restore"}
+    is_calendar = request.endpoint == "calendar_files.upload_calendar"
     if is_backup:
         request.max_content_length = BACKUP_LIMIT
+    if is_calendar:
+        request.max_content_length = CALENDAR_FILE_LIMIT
     if request.content_length is not None and request.content_length > request.max_content_length:
         raise RequestEntityTooLarge()
     if request.get_data(cache=True):
+        if is_calendar:
+            if request.mimetype != "text/calendar":
+                raise UnsupportedMediaType("Send a text/calendar file")
+            return
         if not request.is_json:
             raise UnsupportedMediaType("Send an application/json request")
         if not is_backup:
@@ -79,9 +91,11 @@ def security_headers(response):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.endpoint == "workspace" and response.status_code in {200, 304}:
-        # FullCalendar and task status charts size elements with inline style attributes.
+        # FullCalendar sizes elements with style attributes. The toast library inserts
+        # style elements using the matching nonce supplied to its CSS runtime.
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; "
+            f"default-src 'self'; script-src 'self' 'nonce-{g.style_nonce}'; "
+            f"style-src 'self' 'nonce-{g.style_nonce}'; style-src-attr 'unsafe-inline'; "
             "img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
     else:
@@ -116,11 +130,18 @@ app.register_blueprint(projects_bp)
 app.register_blueprint(tasks_bp)
 app.register_blueprint(task_recurrences_bp)
 app.register_blueprint(backup_bp)
+app.register_blueprint(calendar_files_bp)
 
 
 @app.get("/app")
 def workspace():
-    return send_from_directory(DIST, "index.html")
+    try:
+        page = (DIST / "index.html").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise BadRequest("Build the frontend with npm run build before opening this workspace") from None
+    g.style_nonce = token_urlsafe(24)
+    script = f'<script nonce="{g.style_nonce}">window.__nonce__=document.currentScript.nonce</script>'
+    return page.replace("</head>", script + "\n</head>", 1)
 
 
 @app.get("/assets/<path:name>")
@@ -136,14 +157,6 @@ def index():
         "status": "running",
         "version": "4.0-alpha.6-dev",
         "message": "Tempora Backend API",
-        "endpoints": {
-            "events": "/events",
-            "preferences": "/preferences",
-            "health_score": "/health-score",
-            "productivity_score": "/productivity-score",
-            "statistics": "/statistics",
-            "planning": "/planning/preview"
-        }
     }
 
 

@@ -248,7 +248,7 @@ def delete_goal(goal_id: int, db_path: Optional[str] = None) -> bool:
         return cursor.rowcount > 0
 
 
-def update_goal_progress(goal_id: int, db_path: Optional[str] = None) -> Dict[str, Any]:
+def update_goal_progress(goal_id: int, db_path: Optional[str] = None, *, persist=True) -> Dict[str, Any]:
     """
     Update goal progress based on current scores.
     
@@ -283,13 +283,13 @@ def update_goal_progress(goal_id: int, db_path: Optional[str] = None) -> Dict[st
             # Check if goal achieved
             achieved = current_value >= target_value
             
-            if achieved:
+            if persist and achieved:
                 conn.execute("""
                     UPDATE goals 
                     SET current_value = ?, achieved = 1, achieved_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                 """, (current_value, goal_id))
-            else:
+            elif persist:
                 conn.execute("""
                     UPDATE goals 
                     SET current_value = ?, updated_at = CURRENT_TIMESTAMP

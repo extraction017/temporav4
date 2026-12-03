@@ -27,7 +27,7 @@ function portWhenReady(backend) {
   });
 }
 
-test('capture stays in the inbox and plan review applies and undoes the current operation', { timeout: 110000 }, async t => {
+test('calendar, tasks, planning, recovery and backup workflows', { timeout: 110000 }, async t => {
   const expectedRoot = join(await realpath(root), 'frontend', 'node_modules');
   const testRoot = await realpath(expectedRoot);
   if (testRoot !== expectedRoot) throw new Error('The browser fixture must stay inside the checkout');
@@ -88,7 +88,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button('Dark', settings).click();
   await page.locator('.App[data-theme="dark"]').waitFor();
   await monday.getByLabel('Monday end 1').fill('12:00');
-  await button('Add Monday window', monday).click();
+  await button('Add window', monday).click();
   await monday.getByLabel('Monday start 2').fill('14:00');
   await monday.getByLabel('Monday end 2').fill('17:00');
   await button('Copy Monday to weekdays', settings).click();
@@ -395,7 +395,7 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await taskDialog.getByLabel('Project milestone').check();
   await button('Save task', taskDialog).click();
   await taskDialog.waitFor({ state: 'hidden' });
-  await lane.getByText('Field project', { exact: true }).click();
+  await lane.locator('summary').getByText('Field project', { exact: true }).click();
   await lane.getByText('Milestone · open').waitFor();
   await button('Preferences').click();
   await button('Dark', settings).click();
@@ -549,4 +549,160 @@ test('capture stays in the inbox and plan review applies and undoes the current 
   await button(splitRepair, lane).waitFor();
   assert.equal(await task('After backup'), undefined);
   assert.deepEqual(errors, []);
+
+  if (process.env.TEMPORA_TEST_BUILT_UI) {
+    const built = `http://127.0.0.1:${port}/app`;
+    const today = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
+    const tomorrow = new Date(`${today}T12:00Z`);
+    tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+    const commitment = await page.request.post(`${origin}/api/events`, { data: {
+      title: 'Calendar check-in', type: 'event', priority: 'medium',
+      start: `${today}T23:40`, end: `${tomorrow.toISOString().slice(0, 10)}T00:01`,
+    } });
+    assert.equal(commitment.status(), 201, await commitment.text());
+    const mobile = await browser.newPage({ viewport: { width: 320, height: 720 }, isMobile: true, hasTouch: true });
+    const cspErrors = [];
+    mobile.on('console', message => {
+      if (message.type() === 'error' && /Content Security Policy/i.test(message.text())) cspErrors.push(message.text());
+    });
+    const html = await mobile.goto(built);
+    assert.match(html.headers()['content-security-policy'], /frame-ancestors 'none'/);
+    const mobileMain = mobile.getByRole('main', { name: 'Calendar workspace' });
+    await mobileMain.getByText('Calendar check-in', { exact: true }).waitFor({ state: 'visible' });
+    const startup = await mobile.evaluate(() => ({
+      calendarReadyMs: Math.round(performance.now()),
+      scriptTransferBytes: performance.getEntriesByType('resource')
+        .filter(resource => resource.name.endsWith('.js')).reduce((bytes, resource) => bytes + resource.transferSize, 0),
+    }));
+    t.diagnostic(`Built mobile calendar ready in ${startup.calendarReadyMs} ms (${startup.scriptTransferBytes} JS transfer bytes)`);
+    for (const [width, height] of [[320, 720], [360, 800], [390, 844], [430, 844], [768, 1024], [844, 390]]) {
+      await mobile.setViewportSize({ width, height });
+      for (const label of ['Previous period', 'Next period', 'Plan']) {
+        const bounds = await button(label, mobile).boundingBox();
+        assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width, `${label} is clipped at ${width}px`);
+      }
+      const newBounds = await mobile.locator('.new-menu > summary').boundingBox();
+      assert.ok(newBounds && newBounds.x + newBounds.width <= width);
+      assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), width);
+    }
+    await mobile.setViewportSize({ width: 320, height: 720 });
+    if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha6-agenda-light.png') });
+    await button('Tomorrow', mobile).tap();
+    await button('Today', mobile).tap();
+    await mobileMain.getByText('Calendar check-in', { exact: true }).waitFor({ state: 'visible' });
+    await button('Needs attention', mobile).tap();
+    const mobileLane = mobile.getByRole('complementary', { name: 'Tasks', exact: true });
+    assert.equal(await mobileLane.getByLabel('Task status').inputValue(), 'attention');
+    const title = '<b>Review notes</b>';
+    await mobileLane.getByRole('textbox', { name: 'New task' }).fill(`${title} 30m`);
+    await button('Set duration to 30 min', mobileLane).tap();
+    await mobileLane.getByRole('textbox', { name: 'New task' }).press('Enter');
+    await button(title, mobileLane).waitFor({ state: 'visible' });
+    assert.equal((await task(title)).duration, 30);
+    assert.equal(await mobileLane.locator('b').getByText('Review notes').count(), 0);
+    await mobileLane.getByLabel('Find tasks').fill('Review notes');
+    await button(title, mobileLane).tap();
+    const mobileDialog = mobile.getByRole('dialog');
+    await mobileDialog.getByLabel('Title').fill('Review notes on mobile');
+    await mobileDialog.getByRole('button', { name: 'Save task', exact: true }).tap();
+    await button('Complete Review notes on mobile', mobileLane).tap();
+    await mobileLane.getByLabel('Task status').selectOption('completed');
+    await button('Review notes on mobile', mobileLane).waitFor();
+    await mobile.getByLabel('More actions').tap();
+    await button('Preferences', mobile).tap();
+    const mobileSettings = mobile.getByRole('dialog', { name: 'Preferences' });
+    await button('Dark', mobileSettings).tap();
+    await button('Cancel', mobileSettings).tap();
+    await button('Plan', mobile).tap();
+    const mobileReview = mobile.getByRole('complementary', { name: 'Planning review' });
+    await mobileReview.getByLabel('Planning window').selectOption('7');
+    await button('Generate plan', mobileReview).tap();
+    await button('Apply plan', mobileReview).waitFor({ state: 'visible' });
+    if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha6-plan-dark.png') });
+    await button('Apply plan', mobileReview).tap();
+    await mobileReview.waitFor({ state: 'hidden' });
+
+    await mobile.getByLabel('More actions').tap();
+    await button('Calendar files', mobile).tap();
+    const files = mobile.getByRole('dialog', { name: 'Calendar files' });
+    await files.getByLabel('iCalendar file').setInputFiles({
+      name: 'calendar.ics', mimeType: 'text/calendar',
+      buffer: Buffer.from(['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Test//EN', 'BEGIN:VEVENT',
+        'UID:check-in-alpha6', 'SUMMARY:Imported commitment', 'DTSTART;VALUE=DATE:20990317',
+        'DTEND;VALUE=DATE:20990318', 'END:VEVENT', 'END:VCALENDAR', ''].join('\r\n')),
+    });
+    await button('Preview import', files).tap();
+    await files.getByText('Imported commitment', { exact: true }).waitFor();
+    const backendUrl = new URL(built).origin;
+    const getEvents = async () => (await (await mobile.request.get(`${backendUrl}/api/events`)).json());
+    assert.ok(!(await getEvents()).some(event => event.title === 'Imported commitment'));
+    await button('Import ready events', files).tap();
+    await files.waitFor({ state: 'hidden' });
+    assert.ok((await getEvents()).some(event => event.title === 'Imported commitment' && event.all_day));
+    await mobile.getByLabel('More actions').tap();
+    await button('Calendar files', mobile).tap();
+    await files.getByLabel('Start date').fill('2099-03-17');
+    await files.getByLabel('End before').fill('2099-03-18');
+    const [exported] = await Promise.all([mobile.waitForEvent('download'), button('Download calendar', files).tap()]);
+    assert.match(await readFile(await exported.path(), 'utf8'), /SUMMARY:Imported commitment/);
+    await mobile.keyboard.press('Escape');
+    await files.waitFor({ state: 'hidden' });
+    assert.equal(await mobile.getByLabel('More actions').evaluate(el => el === document.activeElement), true);
+    await mobile.keyboard.press('Control+k');
+    const search = mobile.getByRole('dialog', { name: 'Search calendar and tasks' });
+    await search.getByRole('searchbox').fill('Imported commitment');
+    await search.getByRole('button', { name: /Imported commitment/ }).click();
+    await mobileMain.getByText('Imported commitment', { exact: true }).waitFor({ state: 'visible' });
+    await button('Today', mobile).tap();
+    await mobile.keyboard.press('Control+k');
+    await search.getByRole('searchbox').fill('Review notes on mobile');
+    await search.getByRole('button', { name: /Review notes on mobile/ }).click();
+    await mobile.getByRole('dialog', { name: 'Task details' }).getByLabel('Title').waitFor();
+    await mobile.keyboard.press('Escape');
+    if (!(await mobileLane.isVisible())) await button('Tasks', mobile).tap();
+    await mobileLane.getByLabel('Task status').selectOption('all');
+    await mobileLane.getByLabel('Find tasks').fill('');
+    await button('Select tasks', mobileLane).tap();
+    await mobileLane.getByRole('checkbox', { name: 'Select Flexible review' }).check();
+    await mobileLane.getByRole('checkbox', { name: 'Select Overloaded review' }).check();
+    await button('Plan selected (2)', mobileLane).tap();
+    const [selectedPreview] = await Promise.all([
+      mobile.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith('/api/planning/preview')),
+      button('Generate plan', mobileReview).tap(),
+    ]);
+    assert.equal(selectedPreview.status(), 200);
+    assert.equal(selectedPreview.request().postDataJSON().task_ids.length, 2);
+    const offline = route => route.abort('failed');
+    await mobile.route('**/api/**', offline);
+    await mobile.reload({ waitUntil: 'domcontentloaded' });
+    await mobileMain.getByRole('alert').getByText('Events could not be loaded.').waitFor();
+    await mobile.unroute('**/api/**', offline);
+    await button('Retry', mobileMain).tap();
+    await mobileMain.getByText('Calendar check-in', { exact: true }).waitFor({ state: 'visible' });
+    assert.deepEqual(cspErrors, []);
+    await mobile.close();
+
+    const empty = await readFile(join(temporary, 'empty-backup.json'));
+    const inspected = await page.request.post(`${origin}/api/backup/validate`, {
+      data: empty, headers: { 'Content-Type': 'application/json' },
+    });
+    assert.equal(inspected.status(), 200);
+    const reset = await page.request.post(`${origin}/api/backup/restore`, {
+      data: empty, headers: { 'Content-Type': 'application/json', 'If-Match': `"${(await inspected.json()).digest}"` },
+    });
+    assert.equal(reset.status(), 200);
+    const newUser = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    await newUser.goto(built);
+    const intro = newUser.getByRole('region', { name: 'Getting started' });
+    await button('Set availability', intro).tap();
+    await newUser.getByRole('dialog', { name: 'Preferences' }).getByText('Learn from effort reports and time choices').waitFor();
+    await newUser.keyboard.press('Escape');
+    await button('Dismiss', intro).tap();
+    await newUser.reload({ waitUntil: 'domcontentloaded' });
+    await newUser.getByText('Nothing scheduled in this period.').waitFor();
+    assert.equal(await intro.count(), 0);
+    await newUser.close();
+  }
 });

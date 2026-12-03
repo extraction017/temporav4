@@ -4,11 +4,12 @@ import axios from 'axios';
 import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS } from '../utils/constants';
 import './EventSearch.css';
 
-export default function EventSearch({ onSelectEvent, onClose }) {
+export default function EventSearch({ onSelectEvent, onSelectTask, onClose }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategories, setSelectedCategories] = useState([]);
   const [selectedPriorities, setSelectedPriorities] = useState([]);
   const [searchResults, setSearchResults] = useState([]);
+  const [moreResults, setMoreResults] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState(null);
   const [retryToken, setRetryToken] = useState(0);
@@ -19,6 +20,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
 
     if (!query && selectedCategories.length === 0 && selectedPriorities.length === 0) {
       setSearchResults([]);
+      setMoreResults(false);
       setSearchError(null);
       setIsSearching(false);
       return () => controller.abort();
@@ -26,6 +28,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
 
     const timer = setTimeout(async () => {
       const params = new URLSearchParams();
+      params.set('summary', '1');
       if (query) params.append('q', query);
       selectedCategories.forEach(category => params.append('category', category));
       selectedPriorities.forEach(priority => params.append('priority', priority));
@@ -38,14 +41,16 @@ export default function EventSearch({ onSelectEvent, onClose }) {
           signal: controller.signal,
         });
 
-        if (response.data.success !== true || !Array.isArray(response.data.events)) {
+        if (response.data.success !== true || !Array.isArray(response.data.events) || !Array.isArray(response.data.tasks)) {
           throw new Error('The search response was invalid.');
         }
 
-        setSearchResults(response.data.events);
-      } catch (error) {
         if (controller.signal.aborted) return;
-        console.error('Search error:', error);
+        const { events, tasks, more_results } = response.data;
+        setSearchResults([...tasks.map(task => ({ ...task, isTask: true })), ...events.filter(event => !event.task_id)]);
+        setMoreResults(more_results);
+      } catch {
+        if (controller.signal.aborted) return;
         setSearchResults([]);
         setSearchError('Search could not be completed. Check your connection and try again.');
       } finally {
@@ -80,6 +85,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
     setSelectedCategories([]);
     setSelectedPriorities([]);
     setSearchResults([]);
+    setMoreResults(false);
     setSearchError(null);
   };
 
@@ -88,7 +94,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
   );
 
   return (
-    <Dialog title="Search events" onClose={onClose}>
+    <Dialog title="Search calendar and tasks" onClose={onClose}>
         <div className="dialog-body search-body">
         <div className="search-input-container">
           <label className="search-label" htmlFor="event-search-query">Search by title or notes</label>
@@ -98,6 +104,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
             className="search-input"
             placeholder="Search by title or notes..."
             value={searchQuery}
+            maxLength={200}
             onChange={event => setSearchQuery(event.target.value)}
             data-dialog-focus
           />
@@ -155,19 +162,19 @@ export default function EventSearch({ onSelectEvent, onClose }) {
               <button type="button" onClick={() => setRetryToken(value => value + 1)}>Retry search</button>
             </div>
           ) : isSearching ? (
-            <p className="no-results" role="status">Searching your events…</p>
+            <p className="no-results" role="status">Searching calendar and tasks…</p>
           ) : searchResults.length === 0 ? (
             <p className="no-results">
-              {hasFilters ? 'No events match these filters.' : 'Enter a search term or select a filter.'}
+              {hasFilters ? 'No results match these filters.' : 'Enter a search term or select a filter.'}
             </p>
           ) : (
             <div className="results-list">
               {searchResults.map(event => (
                 <button
                   type="button"
-                  key={event.id}
+                  key={`${event.isTask ? 'task' : 'event'}-${event.id}`}
                   className="result-item"
-                  onClick={() => onSelectEvent(event)}
+                  onClick={() => event.isTask ? onSelectTask(event.id) : onSelectEvent(event)}
                 >
                   <span className="result-header">
                     <span className="result-title">{event.title}</span>
@@ -179,7 +186,7 @@ export default function EventSearch({ onSelectEvent, onClose }) {
                   </span>
                   <span className="result-details">
                     {event.category && <span className="result-category">{event.category}</span>}
-                    <time className="result-time" dateTime={event.start}>
+                    {event.isTask ? <span className="result-time">Task · {event.status}</span> : <time className="result-time" dateTime={event.start}>
                       {new Date(`${event.start.slice(0, 19)}Z`).toLocaleString(undefined, {
                         timeZone: 'UTC',
                         month: 'short',
@@ -188,12 +195,13 @@ export default function EventSearch({ onSelectEvent, onClose }) {
                         minute: '2-digit',
                         hourCycle: 'h23',
                       })}
-                    </time>
+                    </time>}
                   </span>
                   {event.notes && <span className="result-notes">{event.notes}</span>}
                   {event.locked && <span className="result-locked">Locked</span>}
                 </button>
               ))}
+              {moreResults && <p className="no-results">Refine your search to see more results.</p>}
             </div>
           )}
         </div>

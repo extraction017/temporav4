@@ -20,7 +20,7 @@ from utils.scheduling_validation import positive_integer
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_FILE = os.path.join(BASE_DIR, "events.db")
 SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _active_test_database = ContextVar("tempora_test_database", default=None)
 
 
@@ -109,7 +109,7 @@ class DatabaseManager:
         with self.get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, SCHEMA_VERSION):
+            if version not in (0, 1, SCHEMA_VERSION):
                 raise RuntimeError(f"Unsupported Tempora database schema version {version}")
             table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'events'"
@@ -134,6 +134,10 @@ class DatabaseManager:
                         "ALTER TABLE events ADD COLUMN work_actual_minutes INTEGER "
                         "CHECK(work_actual_minutes IS NULL OR (work_actual_minutes > 0 AND work_outcome = 'completed'))"
                     )
+                if "all_day" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0 CHECK(all_day IN (0, 1))")
+                if "import_key" not in columns:
+                    conn.execute("ALTER TABLE events ADD COLUMN import_key TEXT")
             task_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tasks)")}
             if task_columns and "original_duration" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN original_duration INTEGER CHECK(original_duration > 0)")
@@ -332,8 +336,8 @@ class DatabaseManager:
             INSERT INTO events (
                 title, priority, type, category, start_time, end_time, locked,
                 parent_id, series_id, duration, frequency, earliest_start, deadline,
-                preferred_time, notes, task_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                preferred_time, notes, task_id, all_day, import_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         start = event_dict.get("start", event_dict.get("start_time"))
         end = event_dict.get("end", event_dict.get("end_time"))
@@ -360,6 +364,8 @@ class DatabaseManager:
             preferred_time,
             event_dict.get('notes', ''),
             event_dict.get('task_id'),
+            int(event_dict.get('all_day', False)),
+            event_dict.get('import_key'),
         )
         if self._has_conflict(conn, start, end):
             raise EventConflictError("Time slot is occupied")
@@ -644,6 +650,8 @@ class DatabaseManager:
                 normalized_updates["end_time"] = end
             if interval_changed and current["type"] in ("recurring", "recurring_instance"):
                 normalized_updates["duration"] = int((end_dt - start_dt).total_seconds() / 60)
+            if interval_changed and current["all_day"] and (start_dt.time() != datetime.min.time() or end_dt.time() != datetime.min.time()):
+                normalized_updates["all_day"] = 0
             set_clauses = [f"{key} = ?" for key in normalized_updates]
             values = list(normalized_updates.values())
             set_clauses.append("updated_at = ?")
@@ -819,6 +827,8 @@ class DatabaseManager:
         }
         
         event['notes'] = row['notes'] or ''
+        if row['all_day']:
+            event['all_day'] = True
         
         # Add optional fields only if they're not NULL
         if row['parent_id'] is not None:

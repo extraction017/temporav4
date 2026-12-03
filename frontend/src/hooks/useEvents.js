@@ -42,7 +42,6 @@ export const useEvents = () => {
       await fetchEvents(); // Refresh events to include new instances
       return { success: true, message: "Event added successfully!" };
     } catch (err) {
-      console.error("Error adding event:", err);
       const errorMessage = handleAPIError(err, 'add event');
       setError(errorMessage);
       return { success: false, message: errorMessage };
@@ -64,7 +63,6 @@ export const useEvents = () => {
       await fetchEvents();
       return { success: true, message: "Event updated successfully!" };
     } catch (err) {
-      console.error("Error updating event:", err);
       const errorMessage = handleAPIError(err, 'update event');
       setError(errorMessage);
       return { success: false, message: errorMessage };
@@ -93,7 +91,6 @@ export const useEvents = () => {
         message: response.data.message || "Event deleted successfully!" 
       };
     } catch (err) {
-      console.error("Error deleting event:", err);
       const errorMessage = handleAPIError(err, 'delete event');
       setError(errorMessage);
       return { success: false, message: errorMessage };
@@ -114,7 +111,6 @@ export const useEvents = () => {
       await fetchEvents();
       return { success: true, message: "Lock status toggled successfully!" };
     } catch (err) {
-      console.error("Error toggling lock:", err);
       const errorMessage = handleAPIError(err, 'toggle lock');
       setError(errorMessage);
       return { success: false, message: errorMessage };

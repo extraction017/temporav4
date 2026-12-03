@@ -22,13 +22,13 @@ In a second terminal, start Vite and open http://localhost:5173.
 
 ```powershell
 cd frontend
-npm ci
-npm run dev -- --strictPort
+npm.cmd ci
+npm.cmd run dev
 ```
 
-On macOS or Linux, use `python3` and `backend/venv/bin/python`. The backend listens on `127.0.0.1:5000` and initializes `backend/events.db` on first launch. Set `TEMPORA_DB_PATH` before startup to use a different local database. If a port is busy, stop the conflicting service or use frontend port 5174. Set `VITE_API_URL` to override the frontend API address during local development.
+On macOS or Linux, use `python3`, `backend/venv/bin/python` and `npm`. Flask listens on `127.0.0.1:5000` and initializes `backend/events.db` on first launch. Set `TEMPORA_DB_PATH` before startup to use a different local database. If Vite's port is busy, use `npm.cmd run dev -- --port 5174`.
 
-After `npm run build`, you can open http://127.0.0.1:5000/app with only Flask running. Use **More actions → Backup and restore** to download a full backup or validate and restore one. Tempora saves a recovery copy alongside the database before restoring.
+After building the frontend, open http://127.0.0.1:5000/app with only Flask running. **More actions** contains the backup and restore workflow and the iCalendar importer and exporter. Tempora saves a recovery copy alongside the database before restoring.
 
 ## Verify
 
@@ -39,11 +39,12 @@ backend/venv/Scripts/python.exe scripts/benchmark_planning.py --advanced-only
 
 # Frontend
 cd frontend
-npm run lint
-npm run build
-npm audit
-npx playwright install chromium
-npm run test:experience
+npm.cmd run lint
+npm.cmd run build
+npm.cmd audit
+npx.cmd playwright install chromium
+$env:TEMPORA_TEST_BUILT_UI = '1'
+npm.cmd run test:experience
 ```
 
 The Python and browser suites use disposable databases. See [Product](PRODUCT.md), [Architecture](ARCHITECTURE.md), and [Repository instructions](AGENTS.md).

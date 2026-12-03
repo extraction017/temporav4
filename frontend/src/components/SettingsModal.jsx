@@ -102,7 +102,7 @@ export default function SettingsModal({ isOpen, preferences, theme, onThemeChang
               <button type="button" className="quiet-button" aria-label={`Remove ${weekdays[day]} window ${index + 1}`}
                 onClick={() => updateDay(day, windows.filter((_, row) => row !== index))}>×</button>
             </div>)}
-            <button type="button" className="quiet-button availability-add" aria-label={`Add ${weekdays[day]} window`}
+            <button type="button" className="quiet-button availability-add"
               onClick={() => updateDay(day, [...windows, windows.length ? ['', ''] : ['09:00', '17:00']])}>Add window</button>
           </fieldset>)}
         </section>

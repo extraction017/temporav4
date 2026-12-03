@@ -2,7 +2,7 @@
 
 ## Runtime
 
-React renders the calendar, task lane, and settings. FullCalendar 7 handles calendar rendering and interactions. Flask owns validation and scheduling, with SQLite as the authoritative store. The task lane and calendar share the task editor. Plans appear as non-interactive overlays only during review.
+React renders the calendar and task lane. FullCalendar 7 handles the day and week grids, month view and agenda. Flask owns validation and scheduling, with SQLite as the authoritative store. The task lane, search and calendar share the task editor. Plans appear as non-interactive overlays only during review. Auxiliary dialogs and statistics load when first opened.
 
 ## Tasks, allocations and projects
 
@@ -52,7 +52,9 @@ Startup executes schema changes and legacy floating-task conversion in one write
 
 SQLite's `user_version` identifies the schema. Before migrating an existing calendar, the online backup API saves a verified SQLite snapshot beside the database. Repeat startup skips an already applied migration.
 
-User backups are checksummed, versioned JSON archives read from one SQLite transaction. They contain calendar and task data, preferences, templates, undo history and durable learning evidence. Restore loads only the current schema's known tables through parameterized inserts, checks integrity and relationships in a separate database, and saves a verified recovery archive before replacing the active data in a write transaction. It retains record ID high-water marks and invalidates outstanding planning previews. The JSON archive excludes ephemeral previews and browser-only preferences.
+User backups are checksummed, versioned JSON archives read from one SQLite transaction. They contain calendar and task data, preferences, templates and durable learning evidence. Restore loads the current schema's known tables through parameterized inserts, checks integrity and relationships in a separate database, and saves a verified recovery archive before replacing the active data in a write transaction. It retains record ID high-water marks. Restore clears short-lived undo and preview state. Browser-only preferences stay in the browser.
+
+iCalendar imports create fixed commitments. Date values block local calendar days. Timed events require UTC or an IANA timezone and must round-trip through the stored Europe/Berlin time. Counted daily and weekly recurrences become individual commitments within the import limit. The preview reports duplicates, unsupported entries and conflicts. Apply rechecks the reviewed result in a write transaction and records one undo entry. Export emits a dated range of commitments and scheduled allocations as calendar events.
 
 The browser uses the same-origin `/api` path through Vite's loopback proxy or Flask's built frontend at `/app`. Flask validates the request host and browser origin, limits request sizes and serves private API responses with caching disabled. The local process boundary trusts other programs already running on the same machine.
 
