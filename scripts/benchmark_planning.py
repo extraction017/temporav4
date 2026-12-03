@@ -22,8 +22,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from app import app
 from database import DB_FILE, db
 from personalization import utc_stamp
+import planning_engine
 from planning_engine import plan_tasks
-from task_recurrences import save_recurrence
+from scheduling.core import within_availability
+from scheduling.workload import validate_workload
+from task_recurrences import later_start, save_recurrence
+from task_service import list_tasks
+from utils.datetime_utils import local_datetime_to_utc
 
 
 NOW = datetime(2027, 1, 11, 8)
@@ -136,9 +141,13 @@ def seed_split_work():
 
 def seed_personalized():
     seed_split_work()
+    seed_observations(1800)
+
+
+def seed_observations(count):
     with db.get_connection() as conn:
         conn.execute("UPDATE personalization SET enabled = 1 WHERE id = 1")
-        for index in range(1800):
+        for index in range(count):
             at = utc_stamp(NOW - timedelta(days=1 + (index % 360)))
             task = conn.execute(
                 """INSERT INTO tasks (title, duration, original_duration, category, actual_duration, status, completed_at)
@@ -148,6 +157,8 @@ def seed_personalized():
             choice = {"at": at, "category": "Personal", "chosen": "afternoon", "other": "morning"}
             conn.execute("INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'update', ?)",
                          (task, json.dumps({"time_choice": choice})))
+            conn.execute("INSERT INTO task_history (task_id, operation, snapshot) VALUES (?, 'complete', ?)",
+                         (task, json.dumps({"effort_learning_at": at, "category": "Personal"})))
 
 
 def seed_advanced():
@@ -183,11 +194,132 @@ def seed_advanced():
         save_recurrence(conn, {"title": "Planning", "start_date": NOW.date().isoformat(), "weekdays": [4], "duration": 30})
 
 
+def seed_advanced_month():
+    seed_advanced()
+    seed_observations(120)
+    db.update_user_preferences({
+        "availability": [[["09:00", "10:30"], ["11:00", "12:30"], ["13:00", "14:45"], ["15:00", "17:00"]]] * 5 + [[], []],
+        "round_to_minutes": 5, "daily_work_minutes": 210,
+    })
+    with db.get_connection() as conn:
+        for index in range(28):
+            starts = (NOW + timedelta(days=index % 17, hours=1)).isoformat()
+            deadline = (NOW + timedelta(days=index % 17 + 3, hours=9)).isoformat()
+            conn.execute("""INSERT INTO tasks (title, duration, max_blocks, min_block_minutes, earliest_start, deadline)
+                            VALUES (?, ?, 3, 35, ?, ?)""",
+                         (f"Fragmented review {index}", 110 + index % 4 * 25, starts, deadline))
+        existing = conn.execute("""INSERT INTO tasks (title, duration, max_blocks, min_block_minutes)
+                                  VALUES ('Accepted split work', 105, 2, 45)""").lastrowid
+        prefix = conn.execute("""INSERT INTO tasks (title, duration, max_blocks, min_block_minutes)
+                                VALUES ('Accepted editing', 120, 2, 45)""").lastrowid
+        conn.executemany("""INSERT INTO events (title, type, priority, start_time, end_time, task_id)
+                            VALUES ('Accepted work', 'floating', 'medium', ?, ?, ?)""", [
+            ("2027-01-11T09:00", "2027-01-11T09:45", existing), ("2027-01-13T16:00", "2027-01-13T17:00", existing),
+            ("2027-01-12T16:00", "2027-01-12T17:00", prefix), ("2027-01-14T16:00", "2027-01-14T17:00", prefix),
+        ])
+        conn.execute("""INSERT INTO tasks (title, duration, priority, earliest_start, deadline)
+                        VALUES ('Deadline handoff', 45, 'high', '2027-01-11T09:00', '2027-01-11T09:45')""")
+        missed = conn.execute("""INSERT INTO tasks (title, duration, earliest_start, deadline)
+                               VALUES ('Missed prerequisite', 60, '2027-01-11T11:00', '2027-01-12T17:00')""").lastrowid
+        conn.execute("""INSERT INTO events (title, type, priority, start_time, end_time, task_id, work_outcome)
+                        VALUES ('Missed work', 'floating', 'medium', '2027-01-08T09:00', '2027-01-08T10:00', ?, 'missed')""", (missed,))
+        previous = missed
+        for index, (start, end) in enumerate((("11:00", "12:00"), ("14:00", "14:45"))):
+            follower = conn.execute("INSERT INTO tasks (title, duration) VALUES (?, ?)",
+                                    (f"Accepted successor {index}", (60, 45)[index])).lastrowid
+            conn.execute("INSERT INTO task_dependencies VALUES (?, ?)", (follower, previous))
+            conn.execute("""INSERT INTO events (title, type, priority, start_time, end_time, task_id)
+                            VALUES ('Accepted successor', 'floating', 'medium', ?, ?, ?)""",
+                         (f"2027-01-11T{start}", f"2027-01-11T{end}", follower))
+            previous = follower
+    return missed
+
+
+def profile_preview(client, request):
+    measurements = {}
+    candidates = []
+
+    def time_phase(name):
+        function = getattr(planning_engine, name)
+
+        def timed(*args, **kwargs):
+            begin = perf_counter()
+            result = function(*args, **kwargs)
+            measurements[name] = measurements.get(name, 0) + (perf_counter() - begin)
+            if name == "prepare_options":
+                candidates.append(sum(len(item.options) for item in args[0]))
+            return result
+        return timed
+
+    with (
+        patch.object(planning_engine, "_planning_inputs", time_phase("_planning_inputs")),
+        patch.object(planning_engine, "prepare_options", time_phase("prepare_options")),
+        patch.object(planning_engine, "optimize", time_phase("optimize")),
+    ):
+        response = client.post("/planning/preview", json=request)
+        if response.status_code != 200:
+            raise RuntimeError(response.get_data(as_text=True))
+    print(f"  Geometry {measurements['_planning_inputs'] * 1000:.1f} ms, "
+          f"option preparation {measurements['prepare_options'] * 1000:.1f} ms, "
+          f"search {measurements['optimize'] * 1000:.1f} ms, {sum(candidates)} task options")
+    tracemalloc.start()
+    try:
+        response = client.post("/planning/preview", json=request)
+        if response.status_code != 200:
+            raise RuntimeError(response.get_data(as_text=True))
+        print(f"  Peak traced memory {tracemalloc.get_traced_memory()[1] / 2**20:.1f} MiB", flush=True)
+    finally:
+        tracemalloc.stop()
+
+
+def measure_coverage():
+    with db.get_connection() as conn:
+        calendar, preferences = planning_engine._read_schedule(conn, NOW)
+        tasks = list_tasks(conn=conn, now=NOW)
+    calendar = [event for event in calendar if not event.get("_unscheduled")]
+    covered = {}
+    completed = {task["id"] for task in tasks if task["status"] == "completed"}
+    for task in tasks:
+        if task["status"] != "open" or task.get("expired") or task["future_allocated_minutes"] != task["remaining_minutes"]:
+            continue
+        earliest = later_start(task["earliest_start"], task["occurrence_start"])
+        deadline = task["effective_deadline"]
+        active = []
+        for block in task["allocations"]:
+            if not block["active"]:
+                continue
+            start, end = map(local_datetime_to_utc, (block["start"], block["end"]))
+            if ((earliest and start < local_datetime_to_utc(earliest))
+                    or (deadline and end > local_datetime_to_utc(deadline))
+                    or not within_availability(start, end, preferences)):
+                break
+            try:
+                validate_workload(start, end, preferences, [event for event in calendar if event["id"] != block["id"]])
+            except ValueError:
+                break
+            active.append((start, end))
+        else:
+            if active:
+                covered[task["id"]] = task, min(start for start, _ in active), max(end for _, end in active)
+    while True:
+        invalid = [identity for identity, (task, first, _) in covered.items()
+                   if any(prerequisite not in completed and (
+                       prerequisite not in covered or covered[prerequisite][2] > first
+                   ) for prerequisite in task.get("prerequisite_ids", ()))]
+        if not invalid:
+            break
+        for identity in invalid:
+            del covered[identity]
+    return len(covered), sum(task["remaining_minutes"] for task, _, _ in covered.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--weekday-defaults", action="store_true", help="Use the current first-user availability")
     parser.add_argument("--profile-broad", action="store_true", help="Profile a separate broad preview after timing")
+    parser.add_argument("--advanced-only", action="store_true", help="Measure the mixed and 30-day advanced fixtures")
+    parser.add_argument("--profile-advanced", action="store_true", help="Profile the separate advanced previews")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -207,7 +339,11 @@ def main():
         ("Fragmented week with split tasks", seed_split_work, 7, True),
         ("Fragmented week with 3600 observations", seed_personalized, 7, True),
         ("Projects, dependencies, recurring work and workload limits", seed_advanced, 14, True),
+        ("Fragmented 30-day projects and accepted work", seed_advanced_month, 30, True),
+        ("Scoped recovery of a disrupted chain", seed_advanced_month, 30, False),
     ]
+    if args.advanced_only:
+        cases = cases[-3:]
     split_metrics = None
     for label, seed_case, horizon, alternatives in cases:
         with TemporaryDirectory() as directory:
@@ -219,7 +355,10 @@ def main():
                 db.init_db()
                 if not args.weekday_defaults:
                     db.update_user_preferences({"availability": [[["09:00", "18:00"]]] * 7})
-                seed_case()
+                recovery = seed_case()
+                request = {"horizon_days": horizon}
+                if seed_case is seed_advanced_month and not alternatives:
+                    request["task_id"] = recovery
                 samples = []
                 fingerprints = set()
                 if seed_case is seed_personalized:
@@ -238,7 +377,7 @@ def main():
                 ):
                     for _ in range(args.repeats):
                         begin = perf_counter()
-                        response = client.post("/planning/preview", json={"horizon_days": horizon})
+                        response = client.post("/planning/preview", json=request)
                         samples.append(perf_counter() - begin)
                         if response.status_code != 200:
                             raise RuntimeError(response.get_data(as_text=True))
@@ -248,13 +387,18 @@ def main():
                             option.pop("plan_id")
                         payload = json.dumps(result, sort_keys=True).encode()
                         fingerprints.add(hashlib.sha256(payload).hexdigest()[:16])
-                    if seed_case is seed_advanced:
-                        proposal = response.get_json()
-                        applied = client.post("/planning/apply", json={key: proposal[key] for key in (
-                            "plan_id", "moves", "new_allocations",
-                        )})
-                        if applied.status_code != 200:
-                            raise RuntimeError(applied.get_data(as_text=True))
+                    if args.profile_advanced and seed_case in (seed_advanced, seed_advanced_month):
+                        profile_preview(client, request)
+                    if seed_case in (seed_advanced, seed_advanced_month):
+                        if result["moves"] or result["new_allocations"]:
+                            proposal = response.get_json()
+                            applied = client.post("/planning/apply", json={key: proposal[key] for key in (
+                                "plan_id", "moves", "new_allocations",
+                            )})
+                            if applied.status_code != 200:
+                                raise RuntimeError(applied.get_data(as_text=True))
+                        full_tasks, full_minutes = measure_coverage()
+                        print(f"  Accepted calendar covers {full_tasks} full tasks ({full_minutes} min)", flush=True)
                     if args.profile_broad and seed_case is seed_broad and alternatives:
                         with cProfile.Profile() as profile:
                             response = client.post("/planning/preview", json={"horizon_days": horizon})
@@ -282,8 +426,9 @@ def main():
                 print(f"{label}: "
                       f"{median(samples) * 1000:8.1f} ms median, "
                       f"{metrics['scheduled_tasks']} scheduled ({metrics['scheduled_minutes']} min), "
-                      f"{metrics['unscheduled_tasks']} unresolved, {metrics['high_priority_deadlines_met']} high deadlines, "
+                      f"{metrics['unscheduled_tasks']} unresolved, {metrics['deadlines_met']} deadlines met, "
                       f"{metrics['changed_allocations']} moves, {len(result['alternatives'])} alternatives, "
+                      f"{len(result['new_allocations'])} new blocks, "
                       f"budget exhausted: {result['search_budget_exhausted']}, result {fingerprint}",
                       flush=True)
 
