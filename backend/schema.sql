@@ -197,14 +197,20 @@ INSERT OR IGNORE INTO personalization (id) VALUES (1);
 CREATE TABLE IF NOT EXISTS focus_session (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     id TEXT NOT NULL,
-    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    block_id INTEGER REFERENCES events(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    block_id INTEGER,
     block_revision TEXT,
     state TEXT NOT NULL CHECK(state IN ('active', 'paused', 'finished')),
     started_at INTEGER NOT NULL,
-    checkpoint INTEGER NOT NULL,
-    active_seconds INTEGER NOT NULL DEFAULT 0 CHECK(active_seconds >= 0),
-    interrupted INTEGER NOT NULL DEFAULT 0 CHECK(interrupted IN (0, 1)),
+    wall_ms INTEGER NOT NULL,
+    awake_ms INTEGER,
+    uptime_ms INTEGER,
+    active_ms INTEGER NOT NULL DEFAULT 0 CHECK(active_ms >= 0),
+    sleep_ms INTEGER NOT NULL DEFAULT 0 CHECK(sleep_ms >= 0),
+    clock_changed INTEGER NOT NULL DEFAULT 0 CHECK(clock_changed IN (0, 1)),
+    gap_start INTEGER,
+    gap_end INTEGER,
     boot TEXT NOT NULL
 );
 

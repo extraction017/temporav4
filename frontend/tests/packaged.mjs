@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright';
 
 const port = Number(process.argv[2]);
@@ -18,12 +19,15 @@ try {
     return route.abort();
   };
   await context.route('**/*', loopbackOnly);
-  const page = await context.newPage();
+  let page = await context.newPage();
   const errors = [];
-  page.on('pageerror', failure => errors.push(failure.message));
-  page.on('console', message => {
-    if (/Content Security Policy/i.test(message.text())) errors.push(message.text());
-  });
+  const watch = tab => {
+    tab.on('pageerror', failure => errors.push(failure.message));
+    tab.on('console', message => {
+      if (/Content Security Policy/i.test(message.text())) errors.push(message.text());
+    });
+  };
+  watch(page);
 
   const settings = await context.request.get(`${origin}/api/workspace/settings`);
   assert.equal(settings.ok(), true);
@@ -48,19 +52,47 @@ try {
   await filter.clear();
   await page.getByRole('button', { name: 'Packaged smoke task', exact: true }).click();
   await page.getByRole('button', { name: 'Focus on task', exact: true }).click();
-  const focus = page.getByRole('dialog', { name: 'Focus' });
+  let focus = page.getByRole('dialog', { name: 'Focus' });
   await focus.getByRole('button', { name: 'Start focus', exact: true }).click();
   await focus.getByRole('status').getByText('Running').waitFor();
-  const session = (await (await context.request.get(`${origin}/api/focus`)).json()).session;
-  const heartbeat = performance.now();
-  assert.equal((await context.request.post(`${origin}/api/focus`, {
-    headers: localHeaders, data: { action: 'heartbeat', id: session.id },
-  })).status(), 200);
-  metrics.push(`focus checkpoint ${Math.round(performance.now() - heartbeat)} ms`);
+  const readFocus = async () => (await (await context.request.get(`${origin}/api/focus`)).json()).session;
+  const session = await readFocus();
+  const other = await context.newPage();
+  await other.bringToFront();
+  // Headless Chromium emulates active visibility. Set the hidden state and freeze the
+  // actual renderer, so this check cannot pass through background browser requests.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true });
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  assert.equal(await page.evaluate(() => document.visibilityState), 'hidden');
+  const target = await context.newCDPSession(page);
+  await target.send('Page.setWebLifecycleState', { state: 'frozen' });
+  await delay(46_500);
+  const background = await readFocus();
+  assert.equal(background.state, 'active');
+  assert.ok(background.active_seconds >= 46, JSON.stringify(background));
+  await target.send('Page.setWebLifecycleState', { state: 'active' });
+  await page.close();
+  await other.close();
+  await delay(1100);
+  const closed = await readFocus();
+  assert.equal(closed.id, session.id);
+  assert.ok(closed.active_seconds > background.active_seconds);
+  metrics.push(`focus kept running for ${closed.active_seconds} s through a hidden, frozen and closed tab`);
+  page = await context.newPage();
+  watch(page);
+  await page.goto(`${origin}/app`);
+  await page.getByLabel('More actions').click();
+  await page.getByRole('button', { name: 'Current focus session' }).click();
+  focus = page.getByRole('dialog', { name: 'Focus' });
   await focus.getByRole('button', { name: 'Finish session' }).click();
   await focus.getByLabel('Actual minutes', { exact: true }).fill('13');
   await focus.getByRole('button', { name: 'Confirm effort' }).click();
   await focus.waitFor({ state: 'hidden' });
+  const archive = await (await context.request.get(`${origin}/api/backup`)).json();
+  assert.ok(JSON.stringify(archive.tables.task_history).includes('unplanned_effort'));
   await page.screenshot({ path: join(screenshots, 'packaged-desktop.png') });
 
   assert.equal((await context.request.put(`${origin}/api/workspace/settings`, {

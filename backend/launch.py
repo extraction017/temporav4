@@ -18,7 +18,7 @@ import socket
 import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Thread
+from threading import Event, Thread
 import time
 import webbrowser
 
@@ -28,6 +28,7 @@ from waitress import create_server, wasyncore
 from app import DIST, app
 from backup import BACKUP_LIMIT
 from database import DB_FILE, SCHEMA_FILE, db
+from routes.focus_routes import checkpoint_focus
 from version import VERSION
 
 
@@ -82,25 +83,38 @@ def read_instance(path):
     return None
 
 
-def wait_for_instance(record, timeout=15):
-    deadline = time.monotonic() + timeout
+def verified_workspace(record):
+    instance = read_instance(record)
+    if not instance:
+        return None
+    port, secret = instance
+    challenge = secrets.token_hex(16)
+    connection = HTTPConnection(LOOPBACK, port, timeout=0.5)
+    try:
+        connection.request("GET", "/runtime/ready", headers={"X-Tempora-Challenge": challenge})
+        response = connection.getresponse()
+        if response.status == 200 and hmac.compare_digest(response.read(65), proof(secret, challenge).encode("ascii")):
+            return f"http://{LOOPBACK}:{port}/app"
+    except (OSError, HTTPException):
+        pass
+    finally:
+        connection.close()
+    return None
+
+
+@contextmanager
+def launch_slot(lock, record):
+    deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
-        instance = read_instance(record)
-        if instance:
-            port, secret = instance
-            challenge = secrets.token_hex(16)
-            connection = HTTPConnection(LOOPBACK, port, timeout=0.5)
-            try:
-                connection.request("GET", "/runtime/ready", headers={"X-Tempora-Challenge": challenge})
-                response = connection.getresponse()
-                if response.status == 200 and hmac.compare_digest(
-                    response.read(65), proof(secret, challenge).encode("ascii")
-                ):
-                    return f"http://{LOOPBACK}:{port}/app"
-            except (OSError, HTTPException):
-                pass
-            finally:
-                connection.close()
+        with instance_lock(lock) as owner:
+            if owner:
+                yield None
+                return
+        url = verified_workspace(record)
+        if url:
+            yield url
+            return
+        # The owner may be exiting or recovering. Try the lock again before reusing its record.
         time.sleep(0.1)
     raise RuntimeError("Tempora did not become ready. Close any running Tempora instance, then launch it again.")
 
@@ -117,8 +131,7 @@ def write_instance(path, port, secret):
             temporary.unlink(missing_ok=True)
 
 
-def workspace_url(record, open_browser):
-    url = wait_for_instance(record)
+def open_workspace(url, open_browser):
     if open_browser:
         try:
             if webbrowser.open(url):
@@ -132,19 +145,19 @@ def serve(listener, record, root, database, open_browser):
     port = listener.getsockname()[1]
     origin = f"http://{LOOPBACK}:{port}"
     secret = secrets.token_hex(32)
-    stop_at = None
+    stopping = Event()
     app.config.update(RELEASE_ORIGIN=origin, DEBUG=False)
 
     @app.get("/runtime/ready")
     def ready():
         challenge = request.headers.get("X-Tempora-Challenge", "")
-        if stop_at is not None or len(challenge) != 32 or any(char not in "0123456789abcdef" for char in challenge):
+        if stopping.is_set() or len(challenge) != 32 or any(char not in "0123456789abcdef" for char in challenge):
             abort(404)
         return proof(secret, challenge)
 
     @app.before_request
     def prohibit_new_work_during_shutdown():
-        if stop_at is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if stopping.is_set() and request.endpoint != "ready":
             abort(503, "Tempora is shutting down.")
 
     @app.get("/runtime")
@@ -160,13 +173,8 @@ def serve(listener, record, root, database, open_browser):
         if request.headers.get("Origin") != origin or request.headers.get("X-Tempora-Action") != "exit":
             abort(403)
 
-        def finish_response():
-            nonlocal stop_at
-            stop_at = time.monotonic() + 0.5
-
-        response = app.json.response({"state": "exiting"})
-        response.call_on_close(finish_response)
-        return response
+        stopping.set()
+        return {"state": "exiting"}
 
     channels = {}
     server = create_server(
@@ -176,30 +184,70 @@ def serve(listener, record, root, database, open_browser):
     )
     browser_errors = []
 
-    def open_workspace():
+    def handoff():
         try:
-            workspace_url(record, open_browser)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                url = verified_workspace(record)
+                if url:
+                    open_workspace(url, open_browser)
+                    return
+                time.sleep(0.1)
+            raise RuntimeError("The local server did not become ready. Launch Tempora again.")
         except RuntimeError as error:
             browser_errors.append(error)
 
-    opener = Thread(target=open_workspace, daemon=True)
+    def save_running_timer():
+        while not stopping.wait(30):
+            try:
+                checkpoint_focus()
+            except sqlite3.Error:
+                LOGGER.warning("Could not save the focus timer checkpoint")
+
+    opener = Thread(target=handoff, daemon=True)
+    timer = Thread(target=save_running_timer, daemon=True)
     try:
         write_instance(record, port, secret)
         started = time.monotonic()
         opener.start()
+        timer.start()
         LOGGER.info("Tempora %s started", VERSION)
-        while channels and (stop_at is None or time.monotonic() < stop_at):
+        drain_until = None
+        while channels:
             wasyncore.loop(timeout=0.2, count=1, map=channels)
+            if stopping.is_set():
+                if drain_until is None:
+                    server.accepting = False
+                    drain_until = time.monotonic() + 15
+                # Waitress tracks queued/in-flight requests and unsent response bytes per connection.
+                if time.monotonic() >= drain_until or not any(
+                    channel.requests or channel.total_outbufs_len for channel in tuple(server.active_channels.values())
+                ):
+                    break
+                continue
             if browser_errors:
                 raise browser_errors[0]
             if opener.is_alive() and time.monotonic() - started > 20:
                 raise RuntimeError("The default browser took too long to open. Check Windows browser settings.")
-        if stop_at is None:
+        if not stopping.is_set():
             raise RuntimeError("The local server stopped. Reopen Tempora and check the log if the problem recurs.")
     finally:
-        server.task_dispatcher.shutdown(timeout=15)
+        stopping.set()
+        for channel in tuple(server.active_channels.values()):
+            channel.handle_close()
         server.close()
         wasyncore.close_all(channels, ignore_all=True)
+        dispatcher = server.task_dispatcher
+        dispatcher.shutdown(timeout=0)
+        # Hold the instance lock until every in-flight database operation has exited.
+        with dispatcher.lock:
+            dispatcher.thread_exit_cv.wait_for(lambda: not dispatcher.threads)
+        if timer.ident is not None:
+            timer.join()
+        try:
+            checkpoint_focus(pause=True)
+        except sqlite3.Error:
+            LOGGER.warning("Could not save the focus timer before exit")
         record.unlink(missing_ok=True)
         LOGGER.info("Tempora stopped")
 
@@ -212,9 +260,9 @@ def launch(args):
     database.parent.mkdir(parents=True, exist_ok=True)
     lock = database.with_name(f"{database.name}.tempora-lock")
     record = database.with_name(f"{database.name}.tempora-instance")
-    with instance_lock(lock) as owner:
-        if not owner:
-            workspace_url(record, not args.no_browser)
+    with launch_slot(lock, record) as existing:
+        if existing:
+            open_workspace(existing, not args.no_browser)
             return
 
         record.unlink(missing_ok=True)
@@ -244,6 +292,7 @@ def launch(args):
                     ) from None
                 try:
                     db.init_db()
+                    checkpoint_focus()
                 except (OSError, sqlite3.Error, RuntimeError) as error:
                     detail = str(error) if str(error).startswith("Unsupported Tempora database schema") else (
                         "Check free disk space and write permissions. Keep the calendar and recovery copies before retrying."

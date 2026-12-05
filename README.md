@@ -14,6 +14,8 @@ Extract the entire Windows x64 ZIP into a folder you can keep. Double-click `Tem
 
 Tempora listens at `127.0.0.1:47821`. Closing the browser tab leaves it running. Launch the same executable again to open the workspace, or choose **More actions → Application and exit → Exit Tempora** to stop it. If the port is occupied by a different program, Tempora displays a startup error. The application details show data and log locations.
 
+Focus keeps timing while the local process runs, even with the workspace closed. Windows sleep is excluded. A normal exit pauses and saves the timer. After an unexpected exit, Focus shows the last saved measurement and the gap for review before you confirm actual effort.
+
 The default user-data location is `%LOCALAPPDATA%\Tempora`. It holds `calendar.sqlite3`, recovery copies, local workspace settings in SQLite, and bounded logs in `logs\tempora.log`. Installation files and data are separate. To upgrade, exit Tempora and extract the newer ZIP into a new folder. Open the newer executable and check your calendar before removing the old folder. To uninstall, exit and delete the extracted folder. Personal data remains unless you explicitly remove the data folder.
 
 The ZIP is unsigned. Windows may show a publisher warning. The accompanying SHA-256 file lets you check ZIP integrity with `Get-FileHash <zip-filename> -Algorithm SHA256`. Obtain releases and checksums from a trusted source. Only Windows x64 is packaged. The local server is reachable exclusively from its own machine.
@@ -63,7 +65,7 @@ The build produces `dist/Tempora-4.0-alpha.7-windows-x64.zip` and its `.sha256` 
 - Alpha.7 exports archive version 4, including confirmed effort outside planned blocks. Versions 2 and 3 can still be restored. Version 2 restore skips retired score and goal entries. Workspace setup and reminder preferences stay in the local database, and restoring a calendar clears active focus and reminder delivery history.
 - To transfer a development calendar, download a backup from the development workspace and validate it in the packaged workspace. Check the destination calendar before confirming replacement. The development database stays in its original location.
 
-To recover when Tempora cannot start, stop the application and keep the original database and any sidecars together. Copy the appropriate SQLite snapshot to a new filename and start Tempora against that copy using `TEMPORA_DB_PATH`. Close the release and any development server before pointing another runtime at a database. Schema 4 opens Alpha.6 data through migration and rejects a database from a newer schema. To open a recovery snapshot with its original schema, use its matching Tempora version. The commands below assume you have already copied the snapshot to `backend/events-recovered.sqlite3`.
+To recover when Tempora cannot start, stop the application and keep the original database and any sidecars together. Copy the appropriate SQLite snapshot to a new filename and start Tempora against that copy using `TEMPORA_DB_PATH`. Close the release and any development server before pointing another runtime at a database. Schema 5 migrates Alpha.6 and earlier Alpha.7 databases. Use the matching Tempora version to open a recovery snapshot with its original schema. The commands below assume you have already copied the snapshot to `backend/events-recovered.sqlite3`.
 
 ```powershell
 $env:TEMPORA_DB_PATH = (Resolve-Path backend/events-recovered.sqlite3).Path

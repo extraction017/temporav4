@@ -874,7 +874,7 @@ def confirm_focus_effort(conn, session, actual, remaining, complete, total, now)
     if block_id is not None:
         block = next((block for block in before["allocations"] if block["id"] == block_id), None)
         if not block or block["work_outcome"] != "planned" or block["updated_at"] != session["block_revision"]:
-            raise ValueError("The work block changed. Discard this session and review the block.")
+            raise ValueError("The work block changed. Review the focus session before reporting effort.")
         report = {"outcome": "completed", "actual_minutes": actual}
         if remaining is not None:
             report["remaining_minutes"] = remaining

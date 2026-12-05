@@ -1,7 +1,11 @@
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import sqlite3
 
 from app import app
-from database import db
+from database import SCHEMA_VERSION, db
+from focus_clock import Reading
+from routes.focus_routes import checkpoint_focus
 from utils.datetime_utils import get_schedule_timezone
 
 
@@ -10,10 +14,10 @@ def _undo(client):
     assert client.post("/undo", json={"operation_id": operation}).status_code == 200
 
 
-def test_focus_restart_pause_and_confirm_unplanned_once(monkeypatch):
+def test_focus_uses_server_elapsed_time_and_confirms_unplanned_effort_once(monkeypatch):
     now = datetime.now(timezone.utc).replace(microsecond=0)
-    clock = [now.timestamp()]
-    monkeypatch.setattr("routes.focus_routes.time", lambda: clock[0])
+    clock = Reading(int(now.timestamp()) * 1000, 1000, 1000)
+    monkeypatch.setattr("routes.focus_routes.measure", lambda: clock)
     client = app.test_client()
     task = client.post("/tasks", json={"title": "Work outside the calendar", "duration": 60}).json
     identity = task["id"]
@@ -26,21 +30,13 @@ def test_focus_restart_pause_and_confirm_unplanned_once(monkeypatch):
     session = focus(action="start", task_id=identity)
     key = session["id"]
     focus(409, action="start", task_id=identity)
-    clock[0] += 15
-    assert focus(action="heartbeat", id=key)["active_seconds"] == 15
-    clock[0] += 15
-    assert focus(action="pause", id=key)["active_seconds"] == 30
-    clock[0] += 60
-    assert focus(action="resume", id=key)["active_seconds"] == 30
-    clock[0] += 800
-    recovered = client.get("/focus").json["session"]
-    assert recovered["state"] == "paused" and recovered["interrupted"] and recovered["active_seconds"] == 30
-    focus(action="resume", id=key)
-    monkeypatch.setattr("routes.focus_routes.BOOT_ID", "restarted")
-    assert client.get("/focus").json["session"]["state"] == "paused"
-    focus(action="resume", id=key)
-    clock[0] += 30
-    assert focus(action="finish", id=key)["active_seconds"] == 60
+    clock = Reading(clock.wall_ms + 90000, clock.awake_ms + 90000, clock.uptime_ms + 90000)
+    assert app.test_client().get("/focus").json["session"]["active_seconds"] == 90
+    assert focus(action="pause", id=key)["active_seconds"] == 90
+    clock = Reading(clock.wall_ms + 60000, clock.awake_ms + 60000, clock.uptime_ms + 60000)
+    assert focus(action="resume", id=key)["active_seconds"] == 90
+    clock = Reading(clock.wall_ms + 30000, clock.awake_ms + 30000, clock.uptime_ms + 30000)
+    assert focus(action="finish", id=key)["active_seconds"] == 120
     assert client.get(f"/tasks/{identity}").json["recorded_actual_minutes"] is None
     assert focus(action="confirm", id=key, actual_minutes=18, remaining_minutes=30) is None
     focus(409, action="confirm", id=key, actual_minutes=18)
@@ -73,7 +69,7 @@ def test_focus_block_confirmation_reuses_reporting_and_one_undo(monkeypatch):
     assert response.status_code == 200
     block, = response.json["allocations"]
     now = planned + timedelta(minutes=45)
-    monkeypatch.setattr("routes.focus_routes.time", now.timestamp)
+    monkeypatch.setattr("routes.focus_routes.measure", lambda: Reading(int(now.timestamp()) * 1000, 1000, 1000))
     client.put("/personalization", json={"enabled": True})
     payload = {"action": "start", "task_id": task_id, "block_id": block["id"]}
     session = client.post("/focus", json=payload).json["session"]
@@ -93,6 +89,98 @@ def test_focus_block_confirmation_reuses_reporting_and_one_undo(monkeypatch):
     reverted = client.get(f"/tasks/{task_id}").json
     assert reverted["status"] == "open" and reverted["allocations"][0]["outcome"] == "planned"
     assert client.get("/focus").json["session"] is None
+
+
+def test_focus_review_keeps_awake_time_across_sleep_clock_changes_and_restart(monkeypatch):
+    wall = 1_800_000_000_000
+    clock = Reading(wall, 1_000, 1_000)
+    monkeypatch.setattr("routes.focus_routes.measure", lambda: clock)
+    client = app.test_client()
+    task = client.post("/tasks", json={"title": "Long session"}).json
+    session = client.post("/focus", json={"action": "start", "task_id": task["id"]}).json["session"]
+    # Ten seconds awake, five minutes asleep and a one-hour wall-clock correction.
+    clock = Reading(wall + 3_910_000, 11_000, 311_000)
+    checkpoint_focus()
+    saved = client.get("/focus").json["session"]
+    assert saved["active_seconds"] == 10 and saved["excluded_sleep_seconds"] == 300 and saved["clock_changed"]
+    monkeypatch.setattr("routes.focus_routes.PROCESS_ID", "replacement-process")
+    clock = Reading(clock.wall_ms + 60_000, 71_000, 371_000)
+    checkpoint_focus()
+    restored = client.get("/focus").json["session"]
+    assert restored["state"] == "paused" and restored["active_seconds"] == 10
+    assert (datetime.fromisoformat(restored["gap_end"]) - datetime.fromisoformat(restored["gap_start"])).total_seconds() == 60
+    resumed = client.post("/focus", json={"action": "resume", "id": session["id"]}).json["session"]
+    assert resumed["state"] == "active" and resumed["gap_start"] == restored["gap_start"]
+    # A backwards wall adjustment does not subtract measured time.
+    clock = Reading(clock.wall_ms - 60_000, 86_000, 386_000)
+    checkpoint_focus(pause=True)
+    paused = client.get("/focus").json["session"]
+    assert paused["state"] == "paused" and paused["active_seconds"] == 25
+    assert paused["gap_end"] == restored["gap_end"]
+    assert client.get(f"/tasks/{task['id']}").json["recorded_actual_minutes"] is None
+
+
+def test_focus_can_be_recovered_after_block_and_task_deletion(monkeypatch):
+    zone = get_schedule_timezone()
+    planned = datetime(2026, 12, 7, 10, tzinfo=zone)
+    now = planned - timedelta(hours=1)
+    monkeypatch.setattr("task_service.schedule_now", lambda **_: now)
+    monkeypatch.setattr("routes.focus_routes.measure", lambda: Reading(int(now.timestamp()) * 1000, 1000, 1000))
+    client = app.test_client()
+    task_id = client.post("/tasks", json={"title": "Changed focus"}).json["id"]
+    block, = client.post(f"/tasks/{task_id}/schedule", json={"start": planned.isoformat()}).json["allocations"]
+    now = planned + timedelta(minutes=10)
+    session = client.post("/focus", json={"action": "start", "task_id": task_id, "block_id": block["id"]}).json["session"]
+    # Simulate the linked allocation disappearing while the open task remains.
+    with db.get_connection() as conn:
+        conn.execute("DELETE FROM events WHERE id=?", (block["id"],))
+    token = {"id": session["id"]}
+    finished = client.post("/focus", json={**token, "action": "finish"}).json["session"]
+    assert finished["report_target"] == "changed_block"
+    report = {**token, "action": "confirm", "actual_minutes": 9}
+    assert client.post("/focus", json=report).status_code == 409
+    assert client.post("/focus", json={**report, "outside_block": True}).status_code == 200
+    assert client.get(f"/tasks/{task_id}").json["unplanned_effort"][0]["minutes"] == 9
+    _undo(client)
+    assert client.get(f"/tasks/{task_id}").json["recorded_actual_minutes"] is None
+
+    session = client.post("/focus", json={"action": "start", "task_id": task_id}).json["session"]
+    assert client.delete(f"/tasks/{task_id}").status_code == 200
+    lost_task = client.get("/focus").json["session"]
+    assert lost_task["id"] == session["id"] and lost_task["title"] == "Changed focus"
+    assert lost_task["report_target"] == "task_unavailable"
+    _undo(client)
+    assert client.get("/focus").json["session"]["report_target"] == "task"
+
+
+def test_version_four_migrates_a_checkpoint_without_upgrading_the_archive_format():
+    client = app.test_client()
+    task = client.post("/tasks", json={"title": "Existing Alpha.7 timer"}).json
+    with db.get_connection() as conn:
+        conn.executescript("""
+            DROP TABLE focus_session;
+            CREATE TABLE focus_session (
+                singleton INTEGER PRIMARY KEY, id TEXT, task_id INTEGER, block_id INTEGER,
+                block_revision TEXT, state TEXT, started_at INTEGER, checkpoint INTEGER,
+                active_seconds INTEGER, interrupted INTEGER, boot TEXT
+            );
+            PRAGMA user_version=4;
+        """)
+        conn.execute("INSERT INTO focus_session VALUES (1,'legacy',?,NULL,NULL,'active',1800000000,1800000060,60,0,'legacy')",
+                     (task["id"],))
+    db.init_db()
+    checkpoint_focus()
+    migrated = client.get("/focus").json["session"]
+    assert migrated["title"] == task["title"] and migrated["state"] == "paused"
+    assert migrated["active_seconds"] == 60 and migrated["gap_start"]
+    from pathlib import Path
+    snapshot, = Path(db.db_path).parent.glob("tempora-before-migration-*.sqlite3")
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("SELECT active_seconds FROM focus_session").fetchone()[0] == 60
+    with db.get_connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert client.get("/backup").json["schema_version"] == 4
 
 
 def test_reminders_respect_quiet_hours_and_persist_receipts(monkeypatch):

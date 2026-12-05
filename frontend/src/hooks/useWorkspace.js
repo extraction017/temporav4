@@ -85,13 +85,10 @@ export function useFocusSession() {
 
   const change = useCallback(async (action, fields) => {
     if (mutation.current) return false;
-    const automatic = action === 'heartbeat';
     const revision = ++sequence.current;
-    if (!automatic) {
-      mutation.current = true;
-      setBusy(true);
-      setError('');
-    }
+    mutation.current = true;
+    setBusy(true);
+    setError('');
     try {
       const { data } = await axios.post(focusUrl, { action, ...fields });
       if (revision === sequence.current) {
@@ -109,10 +106,8 @@ export function useFocusSession() {
       }
       return false;
     } finally {
-      if (!automatic) {
-        mutation.current = false;
-        setBusy(false);
-      }
+      mutation.current = false;
+      setBusy(false);
     }
   }, []);
 
@@ -126,15 +121,6 @@ export function useFocusSession() {
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [refresh]);
-
-  const active = session?.state === 'active' ? session.id : null;
-  useEffect(() => {
-    if (!active) return;
-    const interval = window.setInterval(() => {
-      if (!document.hidden) void change('heartbeat', { id: active });
-    }, 15000);
-    return () => window.clearInterval(interval);
-  }, [active, change]);
 
   return { session, error, busy, change, refresh };
 }

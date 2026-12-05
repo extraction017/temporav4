@@ -1,6 +1,8 @@
 """Verify an extracted Windows ZIP against isolated profiles and loopback HTTP."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import http.client
 import json
@@ -92,9 +94,13 @@ def await_ready(proc, database):
     raise RuntimeError(f"Packaged Tempora did not start (exit code {proc.poll()}).")
 
 
-def exit_instance(proc, port):
+def request_exit(port):
     request(port, "/api/runtime/exit", method="POST",
             headers={"Origin": f"http://127.0.0.1:{port}", "X-Tempora-Action": "exit"})
+
+
+def exit_instance(proc, port):
+    request_exit(port)
     assert proc.wait(timeout=20) == 0
 
 
@@ -135,30 +141,81 @@ def exercise(exe, directory, browser):
         _, validated = request(port, "/api/backup/validate", method="POST", body=exported)
         request(port, "/api/backup/restore", method="POST", body=exported,
                 headers={"If-Match": validated["digest"]})
-        exit_instance(process, port)
+        _, focus = request(port, "/api/focus", method="POST", body={"action": "start", "task_id": task["id"]})
+        time.sleep(1.1)
+        # A writer already waiting for SQLite must get its commit response during shutdown.
+        with closing(sqlite3.connect(database)) as blocker, ThreadPoolExecutor(1) as pool:
+            blocker.execute("BEGIN IMMEDIATE")
+            try:
+                pending = pool.submit(request, port, "/api/tasks", method="POST",
+                                      body={"title": "In-flight during exit"}, status=201)
+                time.sleep(0.25)
+                request_exit(port)
+                time.sleep(0.65)
+            finally:
+                blocker.rollback()
+            _, in_flight = pending.result(timeout=10)
+        assert process.wait(timeout=20) == 0
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
 
+    process = spawn(exe, env, port)
+    instance_record = database.with_name(f"{database.name}.tempora-instance")
+    try:
+        port = await_ready(process, database)
+        _, recovered = request(port, "/api/focus")
+        paused = recovered["session"]
+        assert paused["id"] == focus["session"]["id"] and paused["state"] == "paused"
+        assert paused["active_seconds"] >= 1 and paused["gap_start"] is None
+        request(port, f"/api/tasks/{in_flight['id']}")
+        report = {"id": paused["id"]}
+        request(port, "/api/focus", method="POST", body={**report, "action": "finish"})
+        request(port, "/api/focus", method="POST", body={**report, "action": "confirm", "actual_minutes": 5})
+        _, backup = request(port, "/api/backup")
+        _, validated = request(port, "/api/backup/validate", method="POST", body=backup)
+        request(port, "/api/backup/restore", method="POST", body=backup, headers={"If-Match": validated["digest"]})
+        assert request(port, f"/api/tasks/{task['id']}")[1]["recorded_actual_minutes"] == 5
+        _, crash_focus = request(port, "/api/focus", method="POST", body={"action": "start", "task_id": task["id"]})
+        process.kill()
+        process.wait(timeout=20)
+        assert instance_record.is_file()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+    process = spawn(exe, env, port)
+    try:
+        port = await_ready(process, database)
+        _, recovered = request(port, "/api/focus")
+        uncertain = recovered["session"]
+        assert uncertain["id"] == crash_focus["session"]["id"] and uncertain["state"] == "paused"
+        assert uncertain["active_seconds"] == 0 and uncertain["gap_start"] and uncertain["gap_end"]
+        assert request(port, f"/api/tasks/{task['id']}")[1]["recorded_actual_minutes"] == 5
+        exit_instance(process, port)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert not instance_record.exists()
+
     with sqlite3.connect(database) as calendar:
         assert calendar.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        # Reconstruct the previous supported schema in the disposable calendar.
-        if SCHEMA_VERSION == 4:
-            calendar.execute("DROP TABLE focus_session")
-            calendar.execute("PRAGMA user_version = 3")
+        # Reconstruct the Alpha.6 schema in the disposable calendar.
+        calendar.execute("DROP TABLE focus_session")
+        calendar.execute("PRAGMA user_version = 3")
     calendar.close()
     process = spawn(exe, env)
     try:
         port = await_ready(process, database)
         saved = request(port, "/api/tasks")[1]
         assert saved[0]["id"] == task["id"] and saved[0]["allocations"]
-        if SCHEMA_VERSION == 4:
-            recovery, = database.parent.glob("tempora-before-migration-*.sqlite3")
-            with sqlite3.connect(recovery) as cal:
-                assert cal.execute("PRAGMA user_version").fetchone()[0] == 3
-                assert cal.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-            cal.close()
+        recovery, = database.parent.glob("tempora-before-migration-*.sqlite3")
+        with closing(sqlite3.connect(recovery)) as cal:
+            assert cal.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert cal.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         if browser:
             screenshots = ROOT / "dist/verification"
             screenshots.mkdir(exist_ok=True)
@@ -174,7 +231,7 @@ def exercise(exe, directory, browser):
         if process.poll() is None:
             process.kill()
             process.wait()
-    assert len(list(database.parent.glob("tempora-before-restore-*.sqlite3"))) == 2
+    assert len(list(database.parent.glob("tempora-before-restore-*.sqlite3"))) == 3
     with sqlite3.connect(database) as calendar:
         calendar.execute("PRAGMA user_version = 999")
     calendar.close()
