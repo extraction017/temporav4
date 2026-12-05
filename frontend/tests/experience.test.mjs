@@ -764,6 +764,7 @@ test('calendar, tasks, planning, recovery and backup workflows', { timeout: 1100
     await mobile.getByLabel('More actions').tap();
     await button('Daily review', mobile).tap();
     const mobileDaily = mobile.getByRole('dialog', { name: 'Daily review' });
+    await mobileDaily.getByLabel('Review date').fill(today);
     await mobileDaily.getByRole('button', { name: 'Calendar check-in' }).waitFor();
     if (process.env.TEMPORA_TEST_SCREENSHOTS) await mobile.screenshot({ path: join(testRoot, '.alpha7-daily-mobile-dark.png') });
     await mobile.keyboard.press('Escape');

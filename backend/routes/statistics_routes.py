@@ -56,19 +56,25 @@ def _reported_work(tasks, start, end, planned, now):
     }
 
 
+def _review_events(conn, preferences, start, end):
+    gap = timedelta(minutes=preferences["transition_minutes"])
+    neighbors = db.get_events_in_range((start - gap).isoformat(), (end + gap).isoformat(), conn=conn)
+    events = [event for event in neighbors
+              if local_datetime_to_utc(event["start"]) < end and local_datetime_to_utc(event["end"]) > start]
+    return events, neighbors
+
+
 def _capacity(preferences, events, start, end):
     if start >= end:
-        return {"minutes": 0, "windows": []}
-    events = [event for event in events if event.get("work_outcome") != "missed"]
+        return {"minutes": 0, "next_opening": None}
     cap = preferences["daily_work_minutes"]
     capacity = PlanningCapacity(
         preferences, pad_intervals(events, preferences["transition_minutes"]), start, end,
         workload=DailyWorkload(cap, events) if cap else None,
     )
-    return {
-        "minutes": round(capacity.minutes_between(start, end), 1),
-        "windows": [[first.isoformat(), last.isoformat()] for first, last in capacity.free_between(start, end)[:5]],
-    }
+    opening = next((first.isoformat() for first, last in capacity.free_between(start, end)
+                    if capacity.minutes_between(first, last) > 0), None)
+    return {"minutes": round(capacity.minutes_between(start, end), 1), "next_opening": opening}
 
 
 def _attention(tasks, horizon, start=None):
@@ -98,7 +104,7 @@ def register_statistics_routes(app):
         with db.get_connection() as conn:
             conn.execute("BEGIN")
             preferences = db._preferences(conn)
-            events = db.get_events_in_range(first.isoformat(), last.isoformat(), conn=conn)
+            events, neighbors = _review_events(conn, preferences, start, end)
             tasks = list_tasks(conn=conn, now=now)
         for event in events:
             if event["type"] != "floating":
@@ -117,7 +123,7 @@ def register_statistics_routes(app):
         return {
             "date": day.isoformat(), "events": events,
             "work": _reported_work(tasks, start, end, planned, instant),
-            "capacity": _capacity(preferences, events, max(start, instant), end),
+            "capacity": _capacity(preferences, neighbors, max(start, instant), end),
             "remaining_tasks": sum(task["status"] == "open" and not task.get("expired") for task in tasks),
             "attention": _attention(tasks, max(end, instant) + timedelta(days=2)),
         }
@@ -151,7 +157,7 @@ def register_statistics_routes(app):
         with db.get_connection() as conn:
             conn.execute("BEGIN")
             preferences = db._preferences(conn)
-            events = db.get_events_in_range(week_start.isoformat(), week_end.isoformat(), conn=conn)
+            events, neighbors = _review_events(conn, preferences, days[0], days[-1])
             projects = read_projects(conn)
             tasks = list_tasks(conn=conn, now=now, projects=projects)
 
@@ -193,7 +199,7 @@ def register_statistics_routes(app):
             "week_start": week_start.isoformat(),
             "week_end": week_end.isoformat(),
             "work": _reported_work(tasks, days[0], days[-1], planned, local_datetime_to_utc(now)),
-            "capacity": _capacity(preferences, events, max(days[0], local_datetime_to_utc(now)), days[-1]),
+            "capacity": _capacity(preferences, neighbors, max(days[0], local_datetime_to_utc(now)), days[-1]),
             "attention": _attention(tasks, days[-1], days[0] if offset else None),
             "open_work": {
                 "remaining_minutes": sum(task["remaining_minutes"] for task in pending),

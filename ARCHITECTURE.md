@@ -48,9 +48,9 @@ Effort uses 3-, 7-, 30- and 60-day half-lives. Time choices use 14-, 30- and 90-
 
 ## Execution and reminders
 
-The database stores one focus session. A visible tab periodically checkpoints elapsed time. Timestamp gaps beyond 45 seconds, clock reversals and process restarts pause the session and flag the gap for review. Only user confirmation changes effort. A block confirmation requires its original revision and writes through the existing block-report service. Work outside a block records a dated task-history fact and leaves the calendar unchanged. Confirmation, remaining effort, optional completion and the undo entry share one write transaction. Whole-task effort totals count existing dated reports once. Learning uses eligible block reports and explicitly reported completion totals.
+The database stores one focus session. On Windows, the backend measures time with the awake monotonic clock and uses uptime to identify sleep and wall-clock changes. The packaged process checkpoints active sessions every 30 seconds and pauses on clean exit. Restart after an unexpected exit preserves the last checkpoint and marks the gap for review. Only user confirmation changes effort. A changed or removed block can be reported explicitly as work outside the block while its task remains open. A removed or closed task leaves the timer available for review. Confirmation, optional completion and undo share one write transaction. Learning uses eligible block reports and explicitly reported completion totals.
 
-Setup and reminder preferences live in the active database. Reminder checks claim a condition's identity in SQLite before displaying a notification, which deduplicates checks across tabs and restarts. They run while the workspace is visible, use Berlin quiet hours and omit titles by default. Daily and weekly reviews use the existing task, work history and capacity models.
+Setup and reminder preferences live in the active database. Reminder checks claim a condition's identity in SQLite before displaying a notification, which deduplicates checks across tabs and restarts. They run while the workspace is visible, use Berlin quiet hours and omit titles by default. Daily and weekly reviews include neighboring transition buffers and show the next opening with daily workload headroom.
 
 ## Persistence and history
 
@@ -58,7 +58,7 @@ Setup and reminder preferences live in the active database. Reminder checks clai
 
 Startup executes schema changes and legacy floating-task conversion in one write transaction. Each database connection enables foreign keys. Fixed event batches and history changes commit together. Historical task reports survive normal changes to calendar reservations. Transient planning previews are separate from task and event history.
 
-SQLite's `user_version` identifies the schema. Version 3 removed score and goal tables. Version 4 adds focus, workspace preferences and reminder receipts. A verified pre-migration SQLite snapshot preserves the committed database before a write transaction changes its schema. Startup skips migrations for the current schema and rejects unknown versions.
+SQLite's `user_version` identifies the schema. Version 3 removed score and goal tables. Version 4 adds focus, workspace preferences and reminder receipts. Version 5 migrates saved focus time and keeps unfinished sessions when calendar records change. A verified pre-migration SQLite snapshot preserves the committed database before a write transaction changes its schema. Startup skips migrations for the current schema and rejects unknown versions.
 
 JSON backups use one read transaction and contain calendar and task data, scheduling preferences, templates and durable learning evidence. Archive version 4 carries confirmed focus effort in task history. Restore still accepts version 3. When restoring version 2, Tempora verifies the original checksum and skips its score and goal entries. SHA-256 detects corruption. Any party that edits an archive can compute a new checksum, so restore treats all archives as untrusted.
 

@@ -126,8 +126,8 @@ export function DayReview({ date, onClose, onEvent, onTask, onPlan, onRemaining 
         {info.events.length === 0 && <p>No calendar entries for this day.</p>}
         <ReviewAttention entries={info.attention} onTask={onTask} />
         <p>{info.capacity.minutes} min available for planning
-          {info.capacity.minutes > 0 && info.capacity.windows.length > 0 &&
-            ` · Next opening ${clock.format(new Date(info.capacity.windows[0][0]))}`}
+          {info.capacity.minutes > 0 && info.capacity.next_opening &&
+            ` · Next opening ${clock.format(new Date(info.capacity.next_opening))}`}
         </p>
         <footer className="dialog-actions">
           <button type="button" className="quiet-button" onClick={onRemaining}>View {info.remaining_tasks} open tasks</button>
