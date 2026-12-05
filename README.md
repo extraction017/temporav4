@@ -1,28 +1,32 @@
 ﻿# Tempora
 
-Tempora is an adaptive personal calendar that organizes tasks, commitments and available time into practical schedules. This local, single-user Alpha.7 release is an academic portfolio project for initial evaluation.
+Tempora is a local-first personal calendar that helps you fit flexible work around fixed commitments. Its planner proposes when to work, shows what can fit and helps you recover when plans change. You review each proposal before applying it.
 
-- Schedule fixed and recurring commitments and plan flexible tasks around them.
-- Split work into blocks, group tasks into projects, and track dependencies, remaining effort and reported progress.
-- Set availability by weekday, protect sleep and limit the amount of work planned each day.
-- Preview new placements and changes to existing work before applying them. Lock blocks to keep their times and undo supported changes.
-- Review weekly planned and reported time. Optional personalization uses eligible local reports and scheduling choices.
+A task is the authoritative record for its estimate, remaining effort and progress. Its calendar blocks reserve time and record individual outcomes, so moving a block does not change the estimate. Optional local personalization uses eligible effort reports and scheduling choices to suggest estimates and refine future placements.
 
-## Run the Windows release
+`v4.0-alpha.7` is the final planned Alpha milestone and the baseline for real-world Beta evaluation. Tempora runs for one user. Your calendar, task history and learning data stay on your machine, and you control your backups.
 
-Extract the entire Windows x64 ZIP into a folder you can keep. Double-click `Tempora.exe` to open the calendar in your default browser. A browser is the only separate runtime requirement. Scheduling, focus, reminders, statistics and optional learning work on the local machine. Times use Europe/Berlin.
+## Run the portable Windows app
 
-Tempora listens at `127.0.0.1:47821`. Closing the browser tab leaves it running. Launch the same executable again to open the workspace, or choose **More actions → Application and exit → Exit Tempora** to stop it. If the port is occupied by a different program, Tempora displays a startup error. The application details show data and log locations.
+1. Check [GitHub Releases](https://github.com/extraction017/temporav4/releases) for `Tempora-4.0-alpha.7-windows-x64.zip`. The Alpha.7 tag currently provides source archives only. When the portable ZIP is available, download it and compare the result of `Get-FileHash -LiteralPath 'Tempora-4.0-alpha.7-windows-x64.zip' -Algorithm SHA256` with the published `.sha256` file.
+2. Extract the entire ZIP into a folder you can keep. Open `Tempora.exe` from the extracted folder. The bundle includes its runtime and opens `http://127.0.0.1:47821/app` in your default browser. Windows may show a publisher warning because the executable is unsigned.
+3. To stop Tempora, choose **More actions → Application and exit → Exit Tempora**. Closing the tab leaves the local server running. Open `Tempora.exe` again to reopen the workspace. If another program is using the port, Tempora displays a startup error.
+4. To update, back up your calendar, exit Tempora and extract the newer ZIP into a separate folder. Open the newer executable and check your calendar before removing the old folder. To uninstall, exit and delete the extracted folder. Your calendar stays in the user-data folder.
 
-Focus keeps timing while the local process runs, even with the workspace closed. Windows sleep is excluded. A normal exit pauses and saves the timer. After an unexpected exit, Focus shows the last saved measurement and the gap for review before you confirm actual effort.
+Tempora packages Windows x64 only and uses Europe/Berlin time. Reminders appear inside a visible workspace tab. Account-based services, synchronization, native notifications and PWA installation are deferred. Real-world scheduling and personalization, independent clean-machine verification and physical suspend/resume testing remain part of Beta evaluation. See [Product and Beta direction](PRODUCT.md).
 
-The default user-data location is `%LOCALAPPDATA%\Tempora`. It holds `calendar.sqlite3`, recovery copies, local workspace settings in SQLite, and bounded logs in `logs\tempora.log`. Installation files and data are separate. To upgrade, exit Tempora and extract the newer ZIP into a new folder. Open the newer executable and check your calendar before removing the old folder. To uninstall, exit and delete the extracted folder. Personal data remains unless you explicitly remove the data folder.
+## Backups and recovery
 
-The ZIP is unsigned. Windows may show a publisher warning. The accompanying SHA-256 file lets you check ZIP integrity with `Get-FileHash <zip-filename> -Algorithm SHA256`. Obtain releases and checksums from a trusted source. Only Windows x64 is packaged. The local server is reachable exclusively from its own machine.
+The portable app keeps `calendar.sqlite3` and recovery copies in `%LOCALAPPDATA%\Tempora`, with rotating logs in `logs\tempora.log`. **Application and exit** shows the data and database locations. This folder is separate from the extracted application.
 
-## Develop locally
+- Use **More actions → Backup and restore → Download backup** and keep a copy in a separate location. To restore, validate the JSON file and review the confirmation before replacing the current calendar. Alpha.7 writes archive version 4 and reads versions 2–4. The archive includes calendar history, planning preferences and learning data. Restore clears any active focus session and reminder delivery history. Onboarding, reminder settings and browser preferences stay with the destination.
+- JSON uploads and downloads are limited to 16 MiB. For a full SQLite backup or a larger calendar, exit Tempora and copy the database after SQLite sidecars have cleared, or use the [SQLite Online Backup API](https://sqlite.org/backup.html).
+- Tempora saves verified `tempora-before-migration-*.sqlite3` and `tempora-before-restore-*.sqlite3` recovery copies beside the active database before changing an existing schema or applying a JSON restore. If startup fails, keep the original database and any sidecars together. Copy the appropriate recovery snapshot to a new filename and open the copy with the matching Tempora version by setting `TEMPORA_DB_PATH` to its absolute path. Close other Tempora runtimes before opening the copy.
+- To move a development calendar into the portable app, export a JSON backup in development and validate it in the packaged workspace before confirming restore.
 
-Use Python 3.11 or newer and Node.js 22.12 or newer with npm. From the repository root, create a backend environment and start Flask. These commands use PowerShell.
+## Develop and verify
+
+Use Python 3.11 or newer and Node.js 22.12 or newer with npm. From the repository root in PowerShell, start Flask.
 
 ```powershell
 python -m venv backend/venv
@@ -30,7 +34,7 @@ backend/venv/Scripts/python.exe -m pip install -r backend/requirements.txt
 backend/venv/Scripts/python.exe backend/app.py
 ```
 
-In a second terminal, start Vite and open http://localhost:5173.
+In a second terminal, start Vite from `frontend` and open `http://localhost:5173`.
 
 ```powershell
 cd frontend
@@ -38,60 +42,35 @@ npm.cmd ci
 npm.cmd run dev
 ```
 
-On macOS or Linux, use `python3`, `backend/venv/bin/python` and `npm`. Flask listens on `127.0.0.1:5000` and initializes `backend/events.db` on first launch. Set `TEMPORA_DB_PATH` before startup to use a different local database. If Vite's port is busy, use `npm.cmd run dev -- --port 5174`.
+Flask uses `127.0.0.1:5000` and `backend/events.db` by default. Set `TEMPORA_DB_PATH` to an absolute path for a separate local calendar. Vite also supports `npm.cmd run dev -- --port 5174`. After building the frontend, Flask can serve the workspace directly at `http://127.0.0.1:5000/app`. On macOS or Linux, use `python3`, `backend/venv/bin/python` and `npm`.
 
-After building the frontend, open http://127.0.0.1:5000/app with only Flask running. **More actions** contains backup, restore, and iCalendar exchange.
-
-### Build a portable release
-
-On Windows x64, use Python 3.15.2 and Node.js 22.12 or newer. From the repository root, install the locked packaging dependencies in a dedicated environment and the npm lockfile in the frontend.
+From the repository root, run the Python suite and planning benchmark, then build and test the frontend. The automated suites and benchmark use disposable databases.
 
 ```powershell
-python -m venv .temp/release-venv
-.temp/release-venv/Scripts/python.exe -m pip install -r scripts/requirements-release.txt
-Push-Location frontend
-npm.cmd ci
-Pop-Location
-.temp/release-venv/Scripts/python.exe scripts/build_release.py
-.temp/release-venv/Scripts/python.exe scripts/smoke_release.py --browser
-```
-
-The build produces `dist/Tempora-4.0-alpha.7-windows-x64.zip` and its `.sha256` file. The archive includes Python, backend dependencies, schema, timezone data, frontend, release metadata and third-party notices. Local verification uses a disposable profile under `dist`. The `--browser` check requires Playwright Chromium, which can be installed from the frontend with `npx.cmd playwright install chromium`. `TEMPORA_DATA_DIR` and `TEMPORA_DB_PATH` accept absolute overrides for isolated development and verification.
-
-## Backups and recovery
-
-- **Download backup** produces a JSON archive with the calendar, tasks, preferences, templates and learning history. Upload and download each have a 16 MiB limit. A larger calendar needs a SQLite backup. Stop Tempora and copy the database when no journal, WAL or SHM sidecar remains, or use SQLite's backup API to capture a consistent copy. [SQLite backup API](https://sqlite.org/backup.html)
-- Before changing an existing database's schema, Tempora saves a verified `tempora-before-migration-*.sqlite3` file alongside it. Before applying a JSON restore, it saves a separate `tempora-before-restore-*.sqlite3` file there. These SQLite copies include the full calendar and have no JSON size limit. They require free disk space.
-- Alpha.7 exports archive version 4, including confirmed effort outside planned blocks. Versions 2 and 3 can still be restored. Version 2 restore skips retired score and goal entries. Workspace setup and reminder preferences stay in the local database, and restoring a calendar clears active focus and reminder delivery history.
-- To transfer a development calendar, download a backup from the development workspace and validate it in the packaged workspace. Check the destination calendar before confirming replacement. The development database stays in its original location.
-
-To recover when Tempora cannot start, stop the application and keep the original database and any sidecars together. Copy the appropriate SQLite snapshot to a new filename and start Tempora against that copy using `TEMPORA_DB_PATH`. Close the release and any development server before pointing another runtime at a database. Schema 5 migrates Alpha.6 and earlier Alpha.7 databases. Use the matching Tempora version to open a recovery snapshot with its original schema. The commands below assume you have already copied the snapshot to `backend/events-recovered.sqlite3`.
-
-```powershell
-$env:TEMPORA_DB_PATH = (Resolve-Path backend/events-recovered.sqlite3).Path
-backend/venv/Scripts/python.exe backend/app.py
-```
-
-## Verify
-
-```powershell
-# Repository root
 backend/venv/Scripts/python.exe -m pytest
 backend/venv/Scripts/python.exe scripts/benchmark_planning.py
-# Run pip-audit from the backend environment if installed.
-backend/venv/Scripts/python.exe -m pip_audit
-
-# Frontend
 cd frontend
 npm.cmd run lint
 npm.cmd run build
-npm.cmd audit
 npx.cmd playwright install chromium
 $env:TEMPORA_TEST_BUILT_UI = '1'
 npm.cmd run test:experience
 ```
 
-The Python and browser suites use disposable databases. See [Product](PRODUCT.md), [Architecture](ARCHITECTURE.md), and [Repository instructions](AGENTS.md).
+Run `npm.cmd audit` in `frontend`. If `pip-audit` is installed in the backend environment, run `backend/venv/Scripts/python.exe -m pip_audit` from the root.
+
+### Build the Windows ZIP
+
+On Windows x64, use CPython 3.15.2 and install the frontend dependencies and Playwright Chromium as above. From the repository root, use the locked packaging dependencies.
+
+```powershell
+python -m venv .temp/release-venv
+.temp/release-venv/Scripts/python.exe -m pip install -r scripts/requirements-release.txt
+.temp/release-venv/Scripts/python.exe scripts/build_release.py
+.temp/release-venv/Scripts/python.exe scripts/smoke_release.py --browser
+```
+
+The build writes `dist/Tempora-4.0-alpha.7-windows-x64.zip` and its `.sha256` file. The smoke check verifies the checksum and exercises the extracted build using disposable profiles under `dist`. For manual verification, `TEMPORA_DATA_DIR` and `TEMPORA_DB_PATH` accept absolute overrides. See [Architecture](ARCHITECTURE.md) and [Repository instructions](AGENTS.md).
 
 ## Ownership and contributions
 

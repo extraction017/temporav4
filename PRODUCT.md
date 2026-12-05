@@ -1,23 +1,43 @@
 ﻿# Tempora V4 product
 
-Tempora helps one person fit flexible work around real commitments. The calendar remains the primary workspace. Planning turns estimates and availability into proposals the user can inspect, apply and undo.
+Tempora helps one person fit flexible work around real commitments. The calendar is the primary workspace for planning, doing and reviewing work. `v4.0-alpha.7` completes the planned Alpha phase. Beta starts with evaluating these workflows on real calendars.
 
-## Current workflows
+## Implemented in Alpha.7
 
-- Set weekly availability, sleep, transition time and daily workload limits. Fixed commitments can occur outside available work hours.
-- Start with optional setup for weekly availability, sleep, planning settings, workload limits and local personalization. Reopen setup from Preferences.
-- Capture tasks by title or add a duration, deadline, priority and project. Explicit suggestions cover `30m`, `90m tomorrow` and `by Friday` in the Europe/Berlin calendar. The task editor handles splitting, prerequisites and progress. Search, filter, plan selected tasks and change their priority in one undoable operation.
-- Look through the daily agenda, the next week of work and tasks needing attention. The agenda is the default on narrow screens. Past work without a report stays unconfirmed.
-- Plan remaining work as one block or allow splitting. Choose a planning window or select specific tasks. Inspect placements, moves, alternatives and unresolved work in the calendar and planning review. Apply a proposal explicitly. Locked and historical work keeps its time.
-- Run one focus session for an open task or a started block. Timing continues while Tempora runs in the background. Review any interruption, confirm actual effort, then update remaining work or complete the task. Elapsed blocks stay unconfirmed until reported. Daily and weekly reviews show effort, buffer-aware capacity, deadlines and disruptions.
-- Enable private in-app reminders for upcoming commitments and blocks, deadlines, unconfirmed work and disruptions. Reminders use the workspace tab and honor quiet hours. Personalization remains separately optional.
-- Download and validate a JSON calendar backup up to 16 MiB. Restore saves the previous calendar as a SQLite copy alongside the active database. See [Backups and recovery](README.md#backups-and-recovery).
-- Export commitments and work blocks to iCalendar by date range. Preview imported appointments, all-day events and supported recurrence before applying. An import with overlapping events or conflicting copies of the same event must be resolved first.
+### Capture and organize
 
-## Boundaries and next work
+The calendar offers day, week, month and agenda views, with the agenda opening by default on narrow screens. Optional first-run setup covers availability, sleep, planning settings, workload limits and personalization. It can be reopened from Preferences.
 
-Tempora is a local, single-user alpha. It uses Europe/Berlin time and prioritizes feasible complete allocations and schedule stability. A bounded search can leave work unresolved. Learning evidence is evaluated synthetically and needs real-world validation.
+Capture a task by title and add an estimate, deadline, priority and project as needed. Quick capture can suggest fields from phrases such as `30m`, `90m tomorrow` and `by Friday`. A task owns its lifecycle, prerequisites and remaining effort. Calendar blocks represent scheduled work and its reported outcomes. The task lane supports search, filters, selected-task planning and undoable bulk priority changes.
 
-The portable Windows x64 release uses the default browser. The workspace stays open locally until exited, and reminder delivery requires a visible tab. The next priority is evaluation with real schedules and explicit feedback on capture, planning, recovery and effort estimates. Native notifications, PWA installation, external accounts, synchronization and public deployment are outside this release.
+Projects group tasks and can set an upper deadline, track milestones and pause new placements. Dependencies let one task wait for another. Fixed commitments can repeat, and flexible recurrence defines daily, weekly or monthly windows for work the planner can place.
 
-Title-first capture makes deadline review practical across projects. Focus and review controls keep reporting close to the work and the calendar. [Todoist Quick Add](https://www.todoist.com/help/todoist/features/use-task-quick-add-in-todoist-va4Lhpzz) · [Sunsama Focus Mode](https://help.sunsama.com/docs/usage-guides/focus-mode/) · [Sunsama weekly review](https://help.sunsama.com/docs/usage-guides/weekly-objectives/weekly-planning/)
+### Plan and recover
+
+Set weekday availability, sleep hours, transition buffers and daily workload limits. Fixed commitments can fall outside available work hours. Tempora proposes complete placements for outstanding work within the selected planning window, using a single block or several if a task allows splitting. Deadline and priority coverage guide the search, with a preference for keeping existing times where possible.
+
+Preview placements, moves, alternatives and unresolved work before applying a plan. Lock blocks to protect their time. When missed work, a changed commitment or another constraint disrupts the calendar, review what needs attention and plan the work again, either across the calendar or around selected tasks. The search is bounded and may leave tasks unresolved.
+
+### Work and review
+
+Run one focus session for an open task or a started block. The backend tracks the timer while the local process runs. Review any interruption and confirm or correct actual effort before it affects the task. Unreported elapsed blocks remain unconfirmed. Daily and weekly reviews show planned and reported work, capacity with buffers and workload limits, deadlines and disruptions.
+
+Optional personalization learns from eligible effort reports and scheduling choices on the device. It can suggest an estimate or a typical block length and use learned timing preferences to refine equally scored placements. Users control whether learning is enabled and can reset its evidence without deleting their calendar history. Alpha evaluation used synthetic scenarios. Beta will assess how suggestions and placements perform with real use.
+
+Optional in-app reminders cover upcoming commitments and work blocks, deadlines, unconfirmed work and disruptions. The visible workspace shows reminders during permitted hours and hides event titles by default.
+
+### Keep and exchange data
+
+The portable Windows x64 app runs in a browser against a local SQLite database. It works offline and stores personal data separately from the extracted files. JSON backups can be validated before restore, and Tempora saves a SQLite recovery copy before replacing the calendar. iCalendar export shares commitments and work blocks over a date range. Import previews fixed events, all-day entries and supported recurrence and reports conflicts before apply. See [Backups and recovery](README.md#backups-and-recovery).
+
+## Beta and release direction
+
+| Milestone | Focus |
+| --- | --- |
+| Beta.1 | Real-world usability and reliability |
+| Beta.2 | Empirical adaptive learning calibration |
+| Beta.3 | Stabilization and release preparation |
+| V4.0 | Stable local-first release |
+| Future versions | Optional connected experience |
+
+Alpha.7 uses Europe/Berlin time and remains a single-user workspace. Beta evaluation focuses on how people capture work, manage overload, recover after disruptions and judge suggestions in daily use. Local data ownership and offline operation remain the foundation. Future online functionality, such as synchronization, is an option to evaluate once the local experience is stable.
