@@ -20,6 +20,7 @@ import { usePreferences } from './hooks/usePreferences';
 import { useEventForm } from './hooks/useEventForm';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useUndo } from './hooks/useUndo';
+import { useFocusSession, useWorkspace } from './hooks/useWorkspace';
 
 // Components
 const Analytics = lazy(() => import('./components/Analytics.jsx'));
@@ -29,6 +30,11 @@ const SettingsModal = lazy(() => import('./components/SettingsModal'));
 const BackupDialog = lazy(() => import('./components/BackupDialog'));
 const CalendarFilesDialog = lazy(() => import('./components/CalendarFilesDialog'));
 const EventSearch = lazy(() => import('./components/EventSearch'));
+const FocusDialog = lazy(() => import('./components/FocusDialog'));
+const SetupDialog = lazy(() => import('./components/WorkspaceDialogs').then(module => ({ default: module.SetupDialog })));
+const ReminderDialog = lazy(() => import('./components/WorkspaceDialogs').then(module => ({ default: module.ReminderDialog })));
+const DayReview = lazy(() => import('./components/WorkspaceDialogs').then(module => ({ default: module.DayReview })));
+const RuntimeDialog = lazy(() => import('./components/WorkspaceDialogs').then(module => ({ default: module.RuntimeDialog })));
 import EventContextMenu from './components/EventContextMenu';
 import EditEventModal from './components/EditEventModal';
 import ConfirmDialog from './components/ConfirmDialog';
@@ -116,6 +122,8 @@ const Calendar = ({ theme, onThemeChange }) => {
   } = usePreferences();
 
   const { canUndo, isUndoing, performUndo } = useUndo(fetchEvents, events);
+  const { settings, saveSettings, refreshSettings } = useWorkspace(events);
+  const focus = useFocusSession();
 
   const {
     formData,
@@ -157,7 +165,10 @@ const Calendar = ({ theme, onThemeChange }) => {
   const [showSettings, setShowSettings] = useState(false);
   const [showBackup, setShowBackup] = useState(false);
   const [showCalendarFiles, setShowCalendarFiles] = useState(false);
-  const [gettingStarted, setGettingStarted] = useState(() => localStorage.getItem('tempora-intro-dismissed') !== '1');
+  const [workspaceDialog, setWorkspaceDialog] = useState(null);
+  const [focusTarget, setFocusTarget] = useState(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const [savingSetup, setSavingSetup] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
@@ -209,7 +220,8 @@ const Calendar = ({ theme, onThemeChange }) => {
         menu.querySelector('summary')?.focus();
       } else if (pane) dismissPane();
     }
-  }, !isSubmitting && !activeForm && !editingEvent && editingTaskId == null && !pendingDelete && !showSettings && !showBackup && !showCalendarFiles && !showSearch && !showTemplates && !statistics && !guideOpen);
+  }, !isSubmitting && !activeForm && !editingEvent && editingTaskId == null && !pendingDelete && !showSettings &&
+    !showBackup && !showCalendarFiles && !showSearch && !showTemplates && !statistics && !guideOpen && !workspaceDialog && !focusTarget);
 
   // ===== Effects =====
   useEffect(() => {
@@ -411,8 +423,10 @@ const Calendar = ({ theme, onThemeChange }) => {
   const handleSavePreferences = async () => {
     const result = await savePreferences();
     if (result.success) {
+      if (settingUp) await finishSetup('complete');
       toast.success(result.message);
       setShowSettings(false);
+      setSettingUp(false);
       await fetchEvents();
     } else {
       toast.error(result.message);
@@ -504,9 +518,26 @@ const Calendar = ({ theme, onThemeChange }) => {
     if (value.includes('T')) calendar?.scrollToTime(`${value.slice(11, 16)}:00`);
   };
 
-  const dismissIntro = () => {
-    localStorage.setItem('tempora-intro-dismissed', '1');
-    setGettingStarted(false);
+  const finishSetup = async onboarding => {
+    setSavingSetup(true);
+    try {
+      await saveSettings({ onboarding });
+      setWorkspaceDialog(null);
+    } catch {
+      toast.error('Could not save your setup status. Check that Tempora is running and try again.');
+    } finally {
+      setSavingSetup(false);
+    }
+  };
+  const showFocus = (target = {}) => {
+    setEditingTaskId(null);
+    setFocusTarget(target);
+    void focus.refresh();
+  };
+  const showReviewTask = id => {
+    setWorkspaceDialog(null);
+    closeStatistics();
+    setEditingTaskId(id);
   };
 
   // ===== Render Form Based on Active Type =====
@@ -597,6 +628,26 @@ const Calendar = ({ theme, onThemeChange }) => {
       )}
 
       <Suspense fallback={<p className="calendar-status" role="status">Opening…</p>}>
+      {workspaceDialog === 'setup' && <SetupDialog onClose={() => setWorkspaceDialog(null)}
+        busy={savingSetup} onSkip={() => finishSetup('skipped')}
+        onConfigure={() => { setWorkspaceDialog(null); setSettingUp(true); setShowSettings(true); }} />}
+      {workspaceDialog === 'reminders' && <ReminderDialog settings={settings} saveSettings={saveSettings}
+        onClose={() => setWorkspaceDialog(null)} />}
+      {workspaceDialog === 'runtime' && <RuntimeDialog onClose={() => setWorkspaceDialog(null)} />}
+      {workspaceDialog === 'daily' && <DayReview date={visibleDays.date} onClose={() => setWorkspaceDialog(null)}
+        onTask={showReviewTask} onEvent={event => {
+          setWorkspaceDialog(null);
+          locate(event.start);
+          if (event.task_id) setEditingTaskId(event.task_id);
+          else loadEventForEdit(event.id);
+        }} onPlan={() => { setWorkspaceDialog(null); showPlan(); }}
+        onRemaining={() => { setWorkspaceDialog(null); showTasks('open'); }} />}
+      {focusTarget && <FocusDialog focus={focus} target={focusTarget} onClose={() => setFocusTarget(null)}
+        onReport={() => {
+          setFocusTarget(null);
+          toast.success('Effort recorded');
+          void fetchEvents();
+        }} onTasks={() => { setFocusTarget(null); showTasks(); }} />}
       {showSettings && <SettingsModal
         isOpen={showSettings}
         preferences={preferences}
@@ -604,8 +655,9 @@ const Calendar = ({ theme, onThemeChange }) => {
         onThemeChange={onThemeChange}
         onPreferenceChange={updatePreference}
         onSave={handleSavePreferences}
-        busy={preferencesLoading}
-        onClose={() => { discardChanges(); setShowSettings(false); }}
+        busy={preferencesLoading || savingSetup}
+        onSetup={() => { discardChanges(); setShowSettings(false); setWorkspaceDialog('setup'); }}
+        onClose={() => { discardChanges(); setSettingUp(false); setShowSettings(false); }}
       />}
       {showBackup && <BackupDialog onClose={() => setShowBackup(false)} />}
       {showCalendarFiles && <CalendarFilesDialog initialStart={visibleDays.start} initialEnd={visibleDays.end}
@@ -645,6 +697,7 @@ const Calendar = ({ theme, onThemeChange }) => {
             onClose={closeStatistics}
             onWeekChange={handleWeekNavigation}
             onRetry={() => fetchStatistics(weekOffset)}
+            onTask={showReviewTask}
             loading={statsLoading}
             error={statsError}
           />
@@ -744,11 +797,15 @@ const Calendar = ({ theme, onThemeChange }) => {
               </button>
               <div className="menu-divider" />
               <button type="button" onClick={runMoreAction(() => setShowSettings(true))}>Preferences</button>
+              <button type="button" onClick={runMoreAction(() => showFocus())}>{focus.session ? 'Current focus session' : 'Focus'}</button>
+              <button type="button" onClick={runMoreAction(() => setWorkspaceDialog('daily'))}>Daily review</button>
+              <button type="button" disabled={!settings} onClick={runMoreAction(() => setWorkspaceDialog('reminders'))}>Reminders</button>
               <button type="button" onClick={runMoreAction(() => setShowBackup(true))}>Backup and restore</button>
               <button type="button" onClick={runMoreAction(() => setShowCalendarFiles(true))}>Calendar files</button>
               <button type="button" onClick={runMoreAction(() => setShowTemplates(true))}>Templates</button>
               <button type="button" onClick={runMoreAction(() => fetchStatistics(0))}>Weekly statistics</button>
               <button type="button" onClick={runMoreAction(() => setGuideOpen(true))}>Keyboard shortcuts</button>
+              {window.temporaRelease && <button type="button" onClick={runMoreAction(() => setWorkspaceDialog('runtime'))}>Application and exit</button>}
             </div>
           </details>
         </div>
@@ -786,21 +843,23 @@ const Calendar = ({ theme, onThemeChange }) => {
           </div>
           {(eventsError || preferencesError) && (
             <div className="calendar-error" role="alert">
-              {eventsError && <span>Events could not be loaded.</span>}
+              {eventsError && <span>{eventsError}</span>}
               {preferencesError && <span>Preferences could not be loaded.</span>}
               <button type="button" onClick={() => {
                 if (eventsError) void fetchEvents();
                 if (preferencesError) void fetchPreferences();
+                void refreshSettings();
+                void focus.refresh();
               }}>Retry</button>
             </div>
           )}
 
-          {gettingStarted && preferences && !events.length && !eventsLoading && !eventsError && <section className="agenda-bar intro" aria-label="Getting started">
+          {settings?.onboarding === 'new' && preferences && !events.length && !eventsLoading && !eventsError && <section className="agenda-bar intro" aria-label="Getting started">
             <p>Add events at fixed times. Capture flexible tasks, then preview and apply a plan.</p>
             <div className="agenda-actions">
-              <button type="button" className="quiet-button" onClick={() => setShowSettings(true)}>Set availability</button>
+              <button type="button" className="quiet-button" onClick={() => setWorkspaceDialog('setup')}>Set up Tempora</button>
               <button type="button" className="quiet-button" onClick={() => showTasks()}>Capture a task</button>
-              <button type="button" className="quiet-button" onClick={dismissIntro}>Dismiss</button>
+              <button type="button" className="quiet-button" disabled={savingSetup} onClick={() => finishSetup('skipped')}>Skip for now</button>
             </div>
           </section>}
           {currentView.startsWith('list') &&
@@ -875,6 +934,7 @@ const Calendar = ({ theme, onThemeChange }) => {
           onRefresh={fetchEvents} proposal={proposal} preview={planPreview}
           onPreviewChange={setPlan} onSelectPlan={selectPlan}
           editingId={editingTaskId} onEdit={setEditingTaskId} onLocate={locate}
+          onFocus={showFocus}
           onUndo={handleUndo} canUndo={canUndo && !isUndoing} />
       </div>
 

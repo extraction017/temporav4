@@ -3,6 +3,7 @@ import axios from 'axios';
 import toast from 'react-hot-toast';
 import { API_BASE_URL, CATEGORY_OPTIONS, PRIORITY_OPTIONS, SCHEDULE_TIME_ZONE } from '../utils/constants';
 import { getCurrentDateTime } from '../utils/eventHelpers';
+import { captureSuggestion } from '../utils/quickCapture';
 import Dialog from './Dialog';
 import FormField from './FormField';
 import ConfirmDialog from './ConfirmDialog';
@@ -34,14 +35,14 @@ const minutesLabel = minutes => minutes < 60 ? `${minutes} min` :
 const api = (path, method, data, signal) =>
   axios({ method, url: `${API_BASE_URL}${path}`, data, signal }).then(response => response.data);
 const newTask = { title: '', duration: 60, category: 'Work', priority: 'medium' };
-const emptyCapture = { title: '', duration: '', deadline: '', priority: 'medium', project_id: '' };
+const emptyCapture = { title: '', duration: '', earliest_start: '', deadline: '', priority: 'medium', project_id: '' };
 const taskScopes = [
   ['all', 'All tasks'], ['attention', 'Needs attention'], ['overdue', 'Overdue'],
   ['unresolved', 'Unresolved'], ['blocked', 'Blocked'], ['completed', 'Completed'],
   ['cancelled', 'Cancelled'],
 ];
 
-function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock }) {
+function TaskWork({ task, mutate, busy, onLocate, onRecover, onFocus, recommendedBlock }) {
   const [report, setReport] = useState(null);
   const [start, setStart] = useState('');
   const [minutes, setMinutes] = useState('');
@@ -66,6 +67,11 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock })
     </p>
     {task.allocation_issue && <p className="work-error">{task.allocation_issue}</p>}
     {task.actual_effort_issue && <p className="work-error">{task.actual_effort_issue}</p>}
+    {task.status === 'open' && <button type="button" className="quiet-button" disabled={busy}
+      onClick={() => onFocus({ task_id: task.id, title: task.title })}>Focus on task</button>}
+    {task.unplanned_effort?.length > 0 && <p className="task-meta">
+      {minutesLabel(task.unplanned_effort.reduce((sum, report) => sum + report.minutes, 0))} confirmed outside work blocks
+    </p>}
     {task.allocations.length > 0 && <ul className="task-rows">
       {task.allocations.map(block => <li key={block.id} className="work-block">
         <button type="button" className="task-title" onClick={() => onLocate(block.start)}>{formatWindow(block.start, block.end)}</button>
@@ -87,6 +93,9 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock })
             disabled={busy} onClick={() => setReport({
               id: block.id, outcome: 'completed', actual: block.actual_minutes ?? '', remaining: '',
             })}>{block.outcome === 'completed' ? 'Correct effort' : 'Report work'}</button>}
+          {task.status === 'open' && wallInput(block.start) <= now && block.outcome === 'planned' &&
+            <button type="button" className="quiet-button" disabled={busy}
+              onClick={() => onFocus({ task_id: task.id, title: task.title, block_id: block.id })}>Focus on block</button>}
         </div>
         {report?.id === block.id && <form onSubmit={event => {
           event.preventDefault();
@@ -154,7 +163,7 @@ function TaskWork({ task, mutate, busy, onLocate, onRecover, recommendedBlock })
   </section>;
 }
 
-function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, onRecover }) {
+function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, onRecover, onFocus }) {
   const creating = !task.id;
   const [draft, setDraft] = useState({
     title: task.title, duration: task.duration, deadline: wallInput(task.deadline),
@@ -301,7 +310,7 @@ function TaskDetails({ task, tasks, projects, onClose, mutate, busy, onLocate, o
           <button type="submit" className="primary-button" disabled={busy || !draft.title.trim()}>{busy ? 'Saving…' : creating ? 'Add to inbox' : 'Save task'}</button>
         </footer>
       </form>
-      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} onRecover={onRecover}
+      {!creating && <TaskWork task={task} mutate={mutate} busy={busy} onLocate={onLocate} onRecover={onRecover} onFocus={onFocus}
         recommendedBlock={recommendedBlock} />}
     </Dialog>
   );
@@ -514,7 +523,7 @@ function PlanOptions({ proposal, preview, onSelect, busy }) {
 
 export default function PlanningPanel({
   events, pane, scope, onScope, onClose, onTasks, onRefresh, proposal, preview, onPreviewChange, onSelectPlan,
-  editingId, onEdit, onLocate, onUndo, canUndo, recoveryIds, onRecover,
+  editingId, onEdit, onLocate, onUndo, canUndo, recoveryIds, onRecover, onFocus,
 }) {
   const [tasks, setTasks] = useState([]);
   const [projects, setProjects] = useState([]);
@@ -529,6 +538,7 @@ export default function PlanningPanel({
   const [filters, setFilters] = useState({ query: '', project: '', category: '', priority: '', sort: '' });
   const [horizon, setHorizon] = useState(14);
   const [selection, setSelection] = useState(null);
+  const [bulkPriority, setBulkPriority] = useState('medium');
   const [busy, setBusy] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [planError, setPlanError] = useState('');
@@ -575,7 +585,7 @@ export default function PlanningPanel({
   } else if (filters.sort === 'schedule') {
     matches.sort((a, b) => Number(a.scheduled) - Number(b.scheduled) || b.unallocated_minutes - a.unallocated_minutes);
   }
-  const durationShortcut = !capture.duration && /^(.+?)\s+([1-9]\d{0,3})m$/i.exec(capture.title.trim());
+  const suggestion = captureSuggestion(capture, now.slice(0, 10));
   const captureField = event => setCapture(current => ({ ...current, [event.target.name]: event.target.value }));
   const filterField = event => setFilters(current => ({ ...current, [event.target.name]: event.target.value }));
   const toggleSelection = id => setSelection(current => current.includes(id)
@@ -633,7 +643,8 @@ export default function PlanningPanel({
     try {
       await mutate('/tasks', 'post', {
         ...newTask, title: capture.title.trim(), duration: Number(capture.duration || newTask.duration),
-        priority: capture.priority, deadline: capture.deadline || null, project_id: Number(capture.project_id) || null,
+        priority: capture.priority, earliest_start: capture.earliest_start || null,
+        deadline: capture.deadline || null, project_id: Number(capture.project_id) || null,
       });
       setCapture(emptyCapture);
       setFilters({ query: '', project: '', category: '', priority: '', sort: '' });
@@ -658,6 +669,19 @@ export default function PlanningPanel({
       }[kind], { id: 'task-feedback' });
     } catch (error) {
       toast.error(error.response?.data?.error || 'Could not update task.');
+    }
+  };
+  const applyPriorities = async () => {
+    try {
+      const { updated } = await mutate('/tasks/priorities', 'put', {
+        tasks: tasks.filter(task => selectedOpen.includes(task.id)).map(({ id, updated_at }) => ({ id, updated_at })),
+        priority: bulkPriority,
+      });
+      setSelection(null);
+      toast.success(updated ? `Updated priority for ${updated} task${updated === 1 ? '' : 's'}` : 'Selected tasks already have this priority');
+    } catch (error) {
+      toast.error(error.response?.data?.error || 'Could not change the selected priorities.');
+      setTaskRetry(previous => previous + 1);
     }
   };
   const generate = async () => {
@@ -732,14 +756,17 @@ export default function PlanningPanel({
               onChange={captureField} maxLength={200} readOnly={busy} />
             <button type="submit" className="quiet-button square-button" disabled={busy || !capture.title.trim()} aria-label="Add task">+</button>
           </div>
-          {durationShortcut && <button type="button" className="quiet-button duration-shortcut" disabled={busy}
-            onClick={() => setCapture({ ...capture, title: durationShortcut[1], duration: durationShortcut[2] })}>
-            Set duration to {durationShortcut[2]} min
+          {suggestion && <button type="button" className="quiet-button duration-shortcut" disabled={busy}
+            onClick={() => setCapture({ ...capture, ...suggestion.change })}>
+            {suggestion.label}
           </button>}
           <details className="capture-options">
-            <summary>{capture.duration ? `Task options · ${capture.duration} min` : 'Task options'}</summary>
+            <summary>Task options{capture.duration && ` · ${capture.duration} min`}
+              {capture.earliest_start && ` · From ${capture.earliest_start.slice(0, 10)}`}
+              {capture.deadline && ` · Due before ${capture.deadline.replace('T', ' ')}`}</summary>
             <fieldset disabled={busy} className="work-form-grid">
               <FormField label="Duration in minutes" type="number" min={1} placeholder="60" name="duration" value={capture.duration} onChange={captureField} />
+              <FormField label="Earliest start" type="datetime-local" name="earliest_start" value={capture.earliest_start} onChange={captureField} />
               <FormField label="Deadline" type="datetime-local" name="deadline" value={capture.deadline} onChange={captureField} />
               <FormField label="Priority" type="select" name="priority" value={capture.priority} options={PRIORITY_OPTIONS} onChange={captureField} />
               {projects.length > 0 && <FormField label="Project" type="select" name="project_id" value={capture.project_id}
@@ -775,6 +802,10 @@ export default function PlanningPanel({
               onClick={() => setSelection(selection ? null : [])}>{selection ? 'Stop selecting' : 'Select tasks'}</button>
             {selection && <button type="button" className="primary-button" disabled={!selectedOpen.length}
               onClick={() => { onRecover(selectedOpen); setSelection(null); }}>Plan selected ({selectedOpen.length})</button>}
+            {Boolean(selectedOpen?.length) && <FormField label="Selected task priority" type="select" value={bulkPriority}
+              options={PRIORITY_OPTIONS} onChange={event => setBulkPriority(event.target.value)} />}
+            {Boolean(selectedOpen?.length) && <button type="button" className="quiet-button"
+              disabled={busy || selectedOpen.length > 100} onClick={applyPriorities}>Apply priority to {selectedOpen.length}</button>}
           </div>
           {filtering ? <section className="task-group" aria-label="Task results">
             {matches.length ? renderRows(matches) : <p className="lane-empty">{taskLoading ? 'Loading tasks…' : 'No matching tasks.'}</p>}
@@ -844,7 +875,7 @@ export default function PlanningPanel({
       </>}
     </aside>}
     {selected && <TaskDetails key={selected.id} task={selected} tasks={tasks} projects={projects} onClose={closeDetails} busy={busy} mutate={mutate}
-      onLocate={onLocate} onRecover={onRecover} />}
+      onLocate={onLocate} onRecover={onRecover} onFocus={onFocus} />}
     {editingProject && <ProjectEditor project={editingProject} busy={busy} onClose={() => setEditingProject(null)}
       onSave={data => mutate(editingProject.id ? `/projects/${editingProject.id}` : '/projects', editingProject.id ? 'put' : 'post', data)} />}
     {editingId != null && !selected && <Dialog title="Task details" onClose={closeDetails}><p className="lane-empty" role="status">

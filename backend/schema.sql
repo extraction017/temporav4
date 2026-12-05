@@ -134,6 +134,8 @@ CREATE INDEX IF NOT EXISTS idx_task_history_time_choice ON task_history(json_ext
     WHERE undone_at IS NULL AND json_extract(snapshot, '$.time_choice.at') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_task_history_block_learning ON task_history(json_extract(snapshot, '$.block_learning_at'))
     WHERE undone_at IS NULL AND json_extract(snapshot, '$.block_learning_at') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_task_history_unplanned ON task_history(task_id)
+    WHERE undone_at IS NULL AND json_extract(snapshot, '$.unplanned_effort') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_completed_effort ON tasks(completed_at)
     WHERE status = 'completed' AND actual_duration IS NOT NULL AND original_duration IS NOT NULL;
 
@@ -191,6 +193,43 @@ CREATE TABLE IF NOT EXISTS personalization (
 );
 
 INSERT OR IGNORE INTO personalization (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS focus_session (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    id TEXT NOT NULL,
+    task_id INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    block_id INTEGER,
+    block_revision TEXT,
+    state TEXT NOT NULL CHECK(state IN ('active', 'paused', 'finished')),
+    started_at INTEGER NOT NULL,
+    wall_ms INTEGER NOT NULL,
+    awake_ms INTEGER,
+    uptime_ms INTEGER,
+    active_ms INTEGER NOT NULL DEFAULT 0 CHECK(active_ms >= 0),
+    sleep_ms INTEGER NOT NULL DEFAULT 0 CHECK(sleep_ms >= 0),
+    clock_changed INTEGER NOT NULL DEFAULT 0 CHECK(clock_changed IN (0, 1)),
+    gap_start INTEGER,
+    gap_end INTEGER,
+    boot TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_settings (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    onboarding TEXT NOT NULL DEFAULT 'new' CHECK(onboarding IN ('new', 'skipped', 'complete')),
+    reminders INTEGER NOT NULL DEFAULT 0 CHECK(reminders IN (0, 1)),
+    lead_minutes INTEGER NOT NULL DEFAULT 15 CHECK(lead_minutes BETWEEN 5 AND 120),
+    quiet_start TEXT,
+    quiet_end TEXT,
+    show_titles INTEGER NOT NULL DEFAULT 0 CHECK(show_titles IN (0, 1))
+);
+
+INSERT OR IGNORE INTO workspace_settings (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS reminder_receipts (
+    identity TEXT PRIMARY KEY,
+    delivered_at TEXT NOT NULL
+) WITHOUT ROWID;
 
 -- Event templates table for quick event creation
 CREATE TABLE IF NOT EXISTS event_templates (

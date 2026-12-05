@@ -24,7 +24,7 @@ from utils.scheduling_validation import CATEGORIES, positive_integer, validate_m
 
 BACKUP_LIMIT = 16 * 1024 * 1024
 FORMAT = "tempora-backup"
-BACKUP_VERSION = 3
+BACKUP_VERSION = 4
 RETIRED_TABLES = {"score_history", "goals"}
 # Parents precede children. Keep task history because it contains learning observations.
 TABLES = (
@@ -105,6 +105,8 @@ def _load_rows(conn, contents):
     conn.execute("PRAGMA defer_foreign_keys = ON")
     conn.execute("DELETE FROM planning_previews")
     conn.execute("DELETE FROM event_history")
+    conn.execute("DELETE FROM focus_session")
+    conn.execute("DELETE FROM reminder_receipts")
     for table in reversed(TABLES):
         conn.execute(f"DELETE FROM {table}")
     for table in TABLES:
@@ -286,6 +288,12 @@ def _verify_history(conn, owners):
         snapshot = json.loads(row["snapshot"])
         if not isinstance(snapshot, dict) or not 1 <= row["task_id"] <= counters.get("tasks", 0):
             raise InvalidBackup("Backup contains invalid task history")
+        if "unplanned_effort" in snapshot:
+            report = snapshot["unplanned_effort"]
+            if row["operation"] != "update" or not isinstance(report, dict) or report.keys() != {"at", "minutes"}:
+                raise InvalidBackup("Backup contains an invalid unplanned effort report")
+            _utc_timestamp(report["at"])
+            positive_integer(report["minutes"], "actual minutes")
         for field, operation in (("effort_learning_at", "complete"), ("block_learning_at", "update")):
             if field in snapshot:
                 _utc_timestamp(snapshot[field])
@@ -362,7 +370,7 @@ def validate_backup(raw):
         if not isinstance(contents, dict) or contents.get("format") != FORMAT:
             raise InvalidBackup("Choose a Tempora backup file")
         version = contents.get("schema_version")
-        if type(version) is not int or version not in (2, BACKUP_VERSION):
+        if type(version) is not int or version not in (2, 3, BACKUP_VERSION):
             raise InvalidBackup("This backup archive version is unsupported")
         if contents.keys() != {"format", "schema_version", "created_at", "tables", "sequences", "checksum"}:
             raise InvalidBackup("Backup metadata is incomplete")

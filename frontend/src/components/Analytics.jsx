@@ -1,5 +1,6 @@
 ﻿import Dialog from './Dialog';
 import './Analytics.css';
+import { ReviewAttention } from './WorkspaceDialogs';
 
 const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const dates = new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: 'short', day: 'numeric', year: 'numeric' });
@@ -9,7 +10,7 @@ const duration = value => {
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes} min`;
 };
 
-function WorkStatistics({ work, openWork, projects }) {
+function WorkStatistics({ work, openWork, projects, capacity, attention, onTask }) {
   return <>
     <h3>Work this week</h3>
     <dl className="stats-metrics">
@@ -17,11 +18,13 @@ function WorkStatistics({ work, openWork, projects }) {
       <div><dt>Actual effort dated to this week</dt><dd>{work.actual_minutes == null ? 'Unreported' : duration(work.actual_minutes)}</dd></div>
       {work.unattributed_minutes > 0 && <div><dt>Undated effort from this week’s completions</dt>
         <dd>{duration(work.unattributed_minutes)}</dd></div>}
-      {work.inconsistent_task_reports > 0 && <div><dt>Task totals below their block reports</dt>
+      {work.inconsistent_task_reports > 0 && <div><dt>Task totals below their dated reports</dt>
         <dd>{work.inconsistent_task_reports}</dd></div>}
       <div><dt>Tasks completed</dt><dd>{work.completed_tasks}</dd></div>
       <div><dt>Blocks reported completed</dt><dd>{work.completed_blocks}</dd></div>
       {work.missed_blocks > 0 && <div><dt>Blocks reported missed</dt><dd>{work.missed_blocks}</dd></div>}
+      {work.unconfirmed_blocks > 0 && <div><dt>Unconfirmed blocks</dt><dd>{work.unconfirmed_blocks}</dd></div>}
+      <div><dt>Available for planning</dt><dd>{duration(capacity.minutes)}</dd></div>
       {work.estimate_comparisons > 0 && <div><dt>Mean error from original estimate</dt>
         <dd>{duration(work.mean_absolute_error_minutes)} · {work.estimate_comparisons} {work.estimate_comparisons === 1 ? 'report' : 'reports'}</dd></div>}
     </dl>
@@ -34,6 +37,7 @@ function WorkStatistics({ work, openWork, projects }) {
         <div><dt>Unresolved tasks</dt><dd>{openWork.unresolved_tasks}</dd></div>
       </dl>
     </details>
+    <ReviewAttention entries={attention} onTask={onTask} />
     {projects.length > 0 && <details className="stats-details">
       <summary>Project progress</summary>
       <dl className="stats-metrics">{projects.map(project => <div key={project.id}>
@@ -43,7 +47,7 @@ function WorkStatistics({ work, openWork, projects }) {
   </>;
 }
 
-export default function Analytics({ statistics, onClose, onWeekChange, loading, error, onRetry }) {
+export default function Analytics({ statistics, onClose, onWeekChange, loading, error, onRetry, onTask }) {
   const totals = statistics?.summary;
   const values = days.map(day => statistics?.daily_breakdown?.[day]?.duration || 0);
   const max = Math.max(...values, 1);
@@ -67,7 +71,8 @@ export default function Analytics({ statistics, onClose, onWeekChange, loading, 
         {loading && <p role="status">Loading weekly statistics…</p>}
         {error && <p className="work-error" role="alert">{error} <button type="button" onClick={onRetry}>Retry</button></p>}
         {!loading && !error && statistics?.work && <WorkStatistics work={statistics.work}
-          openWork={statistics.open_work} projects={statistics.projects} />}
+          openWork={statistics.open_work} projects={statistics.projects} capacity={statistics.capacity}
+          attention={statistics.attention} onTask={onTask} />}
         {!loading && !error && !totals?.total_events && <p className="lane-empty">No scheduled events for this week.</p>}
         {!loading && !error && totals?.total_events > 0 && <>
           <div className="stats-totals">

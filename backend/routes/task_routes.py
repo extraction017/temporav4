@@ -6,6 +6,7 @@ from utils.scheduling_validation import positive_integer, validate_metadata
 from task_service import (
     correct_actual_effort, create_task, delete_task, get_task, list_tasks, report_work, schedule_task,
     transition_task, unschedule_task, update_task,
+    set_task_priorities,
 )
 
 
@@ -26,6 +27,19 @@ def add_task():
         return jsonify(create_task(json_object())), 201
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
+
+
+@tasks_bp.put("/tasks/priorities")
+def prioritize_tasks():
+    data = json_object()
+    if data.keys() != {"tasks", "priority"}:
+        return {"error": "Select tasks and a priority."}, 400
+    try:
+        return {"updated": set_task_priorities(data["tasks"], data["priority"])}
+    except EventConflictError as error:
+        return {"error": str(error)}, 409
+    except ValueError as error:
+        return {"error": str(error)}, 400
 
 
 @tasks_bp.route("/tasks/<int:task_id>", methods=["GET"])

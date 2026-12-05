@@ -93,6 +93,7 @@ export default function BackupDialog({ onClose }) {
             {summary.schema_version === 2 && <p>Legacy score and goal records are skipped. The original file keeps them.</p>}
             <p>{summary.tasks} tasks · {summary.events} calendar blocks and events · {summary.projects} projects</p>
             <p>Replace your current calendar with this backup? Tempora saves a recovery copy first.</p>
+            <p>Record any pending focus effort before restoring. Restore clears the current focus session.</p>
             <button type="button" className="primary-button" onClick={restore} disabled={busy}>Restore this backup</button>
           </> : <button type="button" className="quiet-button" onClick={validate} disabled={busy || !file}>Validate backup</button>}
         </section>

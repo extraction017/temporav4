@@ -68,7 +68,7 @@ function PersonalizationSettings() {
   </section>;
 }
 
-export default function SettingsModal({ isOpen, preferences, theme, onThemeChange, onPreferenceChange, onSave, onClose, busy }) {
+export default function SettingsModal({ isOpen, preferences, theme, onThemeChange, onPreferenceChange, onSave, onClose, busy, onSetup }) {
   if (!isOpen || !preferences) return null;
   const week = preferences.availability;
   const updateDay = (day, windows) => {
@@ -84,6 +84,8 @@ export default function SettingsModal({ isOpen, preferences, theme, onThemeChang
               onClick={() => onThemeChange(mode)}>{mode === 'light' ? 'Light' : 'Dark'}</button>)}
           </div>
         </section>
+        <p>Calendar and planning time zone is Europe/Berlin.</p>
+        <button type="button" className="quiet-button" disabled={busy} onClick={onSetup}>Set up Tempora</button>
         <section className="settings-section availability-settings">
           <h3>Weekly availability</h3>
           <button type="button" className="quiet-button copy-availability"
